@@ -1,0 +1,11 @@
+import test from 'node:test';import assert from 'node:assert/strict';import {validateNarration,resumeOffset,formatTime} from './src/utils/narration.js';
+const chapter={passages:['one','two']};const source={src:'/original-media/chapter-1-passage-1.mp3',type:'audio/mpeg'};const fixture={duration:4,cues:[{index:0,start:0,end:2,sources:[source]},{index:1,start:2,end:4,sources:[{...source,src:'/original-media/chapter-1-passage-2.mp3'}]}]};
+test('valid cumulative cues pass',()=>assert.equal(validateNarration(fixture,chapter),fixture));
+test('missing or wrong cue count rejected',()=>{assert.equal(validateNarration(null,chapter),null);assert.equal(validateNarration({...fixture,cues:[]},chapter),null)});
+test('gap and overflow rejected',()=>{assert.equal(validateNarration({...fixture,cues:[fixture.cues[0],{...fixture.cues[1],start:2.5}]},chapter),null);assert.equal(validateNarration({...fixture,duration:3},chapter),null)});
+test('unapproved URL and MIME rejected',()=>{assert.equal(validateNarration({...fixture,cues:[{...fixture.cues[0],sources:[{...source,src:'https://example.invalid/a.mp3'}]},fixture.cues[1]]},chapter),null);assert.equal(validateNarration({...fixture,cues:[{...fixture.cues[0],sources:[{...source,type:'video/mp4'}]},fixture.cues[1]]},chapter),null)});
+test('saved offset bounded to passage',()=>{assert.equal(resumeOffset(fixture.cues[0],1.2),1.2);assert.equal(resumeOffset(fixture.cues[0],2),0);assert.equal(resumeOffset(fixture.cues[0],-1),0);assert.equal(resumeOffset(fixture.cues[0],NaN),0)});
+test('chapter time formatting',()=>{assert.equal(formatTime(65.8),'1:05');assert.equal(formatTime(NaN),'0:00')});
+
+import {sampleChapters} from './src/utils/chapters.js';import {narrationFor} from './src/utils/narration.js';
+test('all seven approved chapters use exact distinct MP3 passage paths and cumulative duration',()=>{let seconds=0;const seen=new Set();for(const chapter of sampleChapters){const n=narrationFor(chapter);assert.ok(n);assert.equal(n.cues.length,3);seconds+=n.duration;for(const c of n.cues){assert.equal(c.sources.length,1);const s=c.sources[0];assert.equal(s.src,`/original-media/chapter-${chapter.chapter}-passage-${c.index+1}.mp3`);assert.equal(s.type,'audio/mpeg');assert.ok(!seen.has(s.src));seen.add(s.src);}}assert.equal(seen.size,21);assert.ok(Math.abs(seconds-66.275)<.001);});

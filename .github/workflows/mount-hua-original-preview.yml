@@ -27,6 +27,7 @@ jobs:
       - run: node release-gate.mjs
       - run: npm ci
       - run: npm run lint
+      - run: node --test narration.test.mjs
       - run: npm run build
       - run: node release-gate.mjs --dist
       - name: Check scoped Pages credentials

@@ -74,6 +74,7 @@ export default function HomePage() {
   const [chaptersMap, setChaptersMap] =
     useState({});
   const [catalogStatus,setCatalogStatus]=useState("loading");
+  const [winterFailed,setWinterFailed]=useState(false);
   const [showIntro,setShowIntro]=useState(()=>!introSeen&&!window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   const [catalogRetry,setCatalogRetry]=useState(0);
   const catalog=Object.values(chaptersMap).sort((a,b)=>a.chapter-b.chapter);
@@ -139,7 +140,7 @@ export default function HomePage() {
 
   }
 
-  useEffect(()=>{introSeen=true;if(!showIntro)return;const timer=setTimeout(()=>setShowIntro(false),1900);return()=>clearTimeout(timer);},[showIntro]);
+  useEffect(()=>{introSeen=true;if(!showIntro)return;const timer=setTimeout(()=>setShowIntro(false),3000);return()=>clearTimeout(timer);},[showIntro]);
   useEffect(()=>{const controller=new AbortController();let active=true;const timer=setTimeout(()=>controller.abort(),10000);loadChapters({signal:controller.signal}).then(chapters=>{if(!active)return;setChaptersMap(Object.fromEntries(chapters.map(c=>[c.chapter,c])));setCatalogStatus(chapters.length?"ready":"empty");}).catch(()=>{if(active)setCatalogStatus("error");}).finally(()=>clearTimeout(timer));return()=>{active=false;clearTimeout(timer);controller.abort();};},[catalogRetry]);
 
   function getChapterImage(
@@ -572,7 +573,7 @@ export default function HomePage() {
             max-w-[620px]
           ">
 
-            Original short passages in the reviewed Mount Hua interface. This reading demo has no novel text, audio or existing media.
+            Original short passages in the reviewed Mount Hua interface. This original sample contains no protected novel text or existing media. Narration is available only where marked.
 
           </p>
 
@@ -879,7 +880,7 @@ export default function HomePage() {
 
       </section>
 
-      {showIntro && catalogStatus !== "error" && <div className="mh-loading mh-intro" role="status" aria-live="polite"><div className="mh-intro-inner"><span className="mh-intro-mist"/><svg viewBox="0 0 160 160" className="mh-intro-crest" aria-hidden="true"><circle cx="80" cy="80" r="65" className="mh-intro-ring"/><path d="M26 113 55 76 69 92 94 43 134 113 M44 113 64 90 83 113 M94 43 104 65 94 60 85 70" className="mh-intro-peaks"/><g className="mh-intro-petals"><path d="M115 29q12 1 10 13q-11-2-10-13Z"/><path d="M133 52q10-1 10 10q-9-1-10-10Z"/><path d="M31 47q-10 2-7 11q9-3 7-11Z"/></g></svg><strong className="mh-intro-wordmark">MOUNT HUA</strong><span className="mh-intro-subtitle">THE MOUNTAIN AWAKENS</span><small>{catalogStatus === "loading" ? "Opening your chapter library" : "Welcome to the sanctuary"}</small></div></div>}
+      {showIntro && catalogStatus !== "error" && <div className="mh-loading mh-intro" role="status" aria-live="polite">{!winterFailed && <video className="mh-intro-video" src="/original-media/winter-intro.mp4" autoPlay muted playsInline preload="metadata" aria-hidden="true" onError={()=>setWinterFailed(true)}/>}<span className="mh-intro-video-shade" aria-hidden="true"/><div className="mh-intro-inner"><span className="mh-intro-mist"/><svg viewBox="0 0 160 160" className="mh-intro-crest" aria-hidden="true"><circle cx="80" cy="80" r="65" className="mh-intro-ring"/><path d="M26 113 55 76 69 92 94 43 134 113 M44 113 64 90 83 113 M94 43 104 65 94 60 85 70" className="mh-intro-peaks"/><g className="mh-intro-petals"><path d="M115 29q12 1 10 13q-11-2-10-13Z"/><path d="M133 52q10-1 10 10q-9-1-10-10Z"/><path d="M31 47q-10 2-7 11q9-3 7-11Z"/></g></svg><strong className="mh-intro-wordmark">MOUNT HUA</strong><span className="mh-intro-subtitle">THE MOUNTAIN AWAKENS</span><small>{catalogStatus === "loading" ? "Opening your chapter library" : "Welcome to the sanctuary"}</small></div></div>}
       {catalogStatus === "loading" && !showIntro && <p className="mh-loading-inline" role="status">Opening the chapter library...</p>}
     </div>
 
