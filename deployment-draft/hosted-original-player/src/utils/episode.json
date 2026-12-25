@@ -1,0 +1,386 @@
+{
+  "title": "The First Snow Bell",
+  "duration": 464.97,
+  "voice": "Kokoro am_adam narrator; role voices am_fenrir/am_michael/af_heart",
+  "provenance": "Standalone original fictional story, not a Mount Hua chapter or canon adaptation. Hosted pre-rendered audio showcase; no live TTS.",
+  "cues": [
+    {
+      "index": 1,
+      "start": 0.0,
+      "end": 8.45,
+      "text": "At the far end of Lantern Valley stood the village of Alderwick, a handful of stone houses sheltered by a crescent of tall mountains.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 2,
+      "start": 8.69,
+      "end": 18.065,
+      "text": "Above the village square hung an enormous bronze bell. Its voice carried from the mill to the orchards, and from the orchards to the highest goat pastures.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 3,
+      "start": 18.305,
+      "end": 26.58,
+      "text": "People heard it when bread was ready, when a traveler arrived, and when the first winter storm could be seen beyond the northern ridge.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 4,
+      "start": 26.82,
+      "end": 35.52,
+      "text": "On a cold morning at the end of autumn, a young carpenter named Tovin was repairing a door near the square when the bell keeper came to find him.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 5,
+      "start": 35.86,
+      "end": 45.36,
+      "text": "The weather flags have changed. We have perhaps one day before the snow closes the pass, and the bridge below the village needs your help.",
+      "speaker": "Master Iveran"
+    },
+    {
+      "index": 6,
+      "start": 45.7,
+      "end": 55.425,
+      "text": "The bell keeper, Master Iveran, had turned seventy that spring. His quiet voice seemed to belong to the stone houses, the old trees, and the bell itself.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 7,
+      "start": 55.665,
+      "end": 64.59,
+      "text": "Tovin left his tools on the doorstep and followed him to the ridge. Together they looked down at the long wooden bridge that crossed the Slate River.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 8,
+      "start": 64.83,
+      "end": 74.48,
+      "text": "One of its central beams had cracked during the previous night's rain. A section of the railing leaned toward the water, and the narrow deck bent under its own weight.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 9,
+      "start": 74.72,
+      "end": 83.02,
+      "text": "Beyond the bridge lay the winter storehouse, where villagers had stacked flour, dried apples, wool, and salt before the last harvest.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 10,
+      "start": 83.26,
+      "end": 91.185,
+      "text": "Without the bridge, those supplies would have to travel around the far end of the valley. The journey took two days in good weather.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 11,
+      "start": 91.525,
+      "end": 97.95,
+      "text": "I can make a new beam before noon, but there is no way for me to lift it across the river alone.",
+      "speaker": "Tovin"
+    },
+    {
+      "index": 12,
+      "start": 98.29,
+      "end": 107.115,
+      "text": "Then it is fortunate that Alderwick has more than one carpenter. The bell will call the village, and we shall find a way together.",
+      "speaker": "Master Iveran"
+    },
+    {
+      "index": 13,
+      "start": 107.455,
+      "end": 114.405,
+      "text": "Master Iveran walked back toward the square. He pulled the bell rope three times, with a pause between each note.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 14,
+      "start": 114.645,
+      "end": 123.37,
+      "text": "The sound traveled over the roofs. Women left their ovens, men came from the sheepfolds, and children peered from their classroom windows.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 15,
+      "start": 123.61,
+      "end": 133.835,
+      "text": "By the time Tovin returned, a small crowd had gathered. Among them stood Sela, the village weather keeper, carrying a blue notebook filled with drawings of clouds.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 16,
+      "start": 134.175,
+      "end": 143.0,
+      "text": "The western wind is already carrying snow. We can work until the shadows reach the stream, but we must finish before the light disappears.",
+      "speaker": "Sela"
+    },
+    {
+      "index": 17,
+      "start": 143.34,
+      "end": 152.59,
+      "text": "Tovin spread an old bridge plan across a table. He showed the villagers where the center beam had failed and where a temporary support could be placed.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 18,
+      "start": 152.83,
+      "end": 162.255,
+      "text": "Someone suggested using a fallen pine tree. Another offered a cart. The miller brought lengths of rope, and the weaver arrived with two warm blankets.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 19,
+      "start": 162.495,
+      "end": 169.345,
+      "text": "The village cook, who had no interest in discussing timber, announced that soup would be ready every two hours.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 20,
+      "start": 169.585,
+      "end": 180.31,
+      "text": "He chose a straight cedar trunk and measured its length. Two farmers rolled it toward his sawhorses while other volunteers began clearing the dangerous boards from the bridge.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 21,
+      "start": 180.55,
+      "end": 187.375,
+      "text": "Sela marked a line on one stone pier to show the height of the water. Each half hour, she returned to the mark.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 22,
+      "start": 187.715,
+      "end": 195.915,
+      "text": "The water has stopped rising. For now, the river is giving us room to work. Please keep the spare ropes above the waterline.",
+      "speaker": "Sela"
+    },
+    {
+      "index": 23,
+      "start": 196.255,
+      "end": 203.83,
+      "text": "Tovin began cutting the cedar beam, drawing his saw back and forth in even strokes. The wood smelled sweet and clean.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 24,
+      "start": 204.07,
+      "end": 212.27,
+      "text": "When the new beam was ready, Tovin marked the ends with charcoal. He had measured the old bridge carefully, but something still bothered him.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 25,
+      "start": 212.51,
+      "end": 220.985,
+      "text": "The original beam sat between two stone supports, both of which had been built by hand. Their surfaces were not perfectly level.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 26,
+      "start": 221.325,
+      "end": 229.825,
+      "text": "If we lower the cedar beam straight into place, one end may rest higher than the other. It could split under the weight of a loaded cart.",
+      "speaker": "Tovin"
+    },
+    {
+      "index": 27,
+      "start": 230.165,
+      "end": 236.89,
+      "text": "Master Iveran, who had been warming his hands around a cup of tea, studied the bridge plan and then the stones.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 28,
+      "start": 237.23,
+      "end": 245.38,
+      "text": "My father repaired this bridge when I was young. He fitted thin wooden wedges under the beam so it rested evenly.",
+      "speaker": "Master Iveran"
+    },
+    {
+      "index": 29,
+      "start": 245.72,
+      "end": 255.545,
+      "text": "The old man pointed toward a storage shed behind his house. There, beneath a pile of forgotten planks, Tovin found several small bundles of oak wedges.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 30,
+      "start": 255.785,
+      "end": 261.76,
+      "text": "Each was carefully cut, with a different thickness. They had been wrapped in oilcloth for decades.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 31,
+      "start": 262.0,
+      "end": 268.725,
+      "text": "He carried them to the bridge. The villagers placed the new beam on two carts and rolled it slowly toward the river.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 32,
+      "start": 268.965,
+      "end": 278.165,
+      "text": "At the edge of the bridge, they tied the miller's ropes around the cedar. One group stood on the near bank, and another crossed the remaining safe walkway.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 33,
+      "start": 278.405,
+      "end": 287.405,
+      "text": "Tovin checked each knot. Sela called out the distance between the beam and the stone support, and the rope holders moved with deliberate patience.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 34,
+      "start": 287.645,
+      "end": 294.495,
+      "text": "The first attempt brought the beam too close to the damaged railing. Tovin raised his hand, and everyone stopped.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 35,
+      "start": 294.835,
+      "end": 301.885,
+      "text": "Hold the ropes where they are. We don't have to hurry this part. A few minutes of care will save us an entire day.",
+      "speaker": "Tovin"
+    },
+    {
+      "index": 36,
+      "start": 302.225,
+      "end": 311.975,
+      "text": "They shifted the beam back onto the cart, moved the guiding ropes, and tried again. This time the cedar passed between the supports without touching either side.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 37,
+      "start": 312.215,
+      "end": 318.04,
+      "text": "Slowly, the new beam descended onto the oak wedges. A quiet cheer rose from the bridge.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 38,
+      "start": 318.28,
+      "end": 326.63,
+      "text": "Tovin checked the level with a small glass tube that held water and a single bubble. The bubble settled neatly between its two marks.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 39,
+      "start": 326.87,
+      "end": 335.87,
+      "text": "Sela walked to the western ridge and studied the sky. The clouds had thickened into a pale wall, but the sunlight still touched the village roofs.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 40,
+      "start": 336.21,
+      "end": 342.91,
+      "text": "We have a little more daylight. The snow may arrive earlier than I thought, but the wind has not turned yet.",
+      "speaker": "Sela"
+    },
+    {
+      "index": 41,
+      "start": 343.25,
+      "end": 350.575,
+      "text": "Master Iveran joined him with an old hammer. The two worked without speaking for a while, their movements slow and steady.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 42,
+      "start": 350.815,
+      "end": 359.965,
+      "text": "When the last railing post was secured, Tovin called for a small empty cart. The villagers guided it across the bridge, then brought it back.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 43,
+      "start": 360.205,
+      "end": 367.38,
+      "text": "Next they loaded the cart with sacks of flour. Tovin watched the cedar beam carefully as the wheels passed over it.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 44,
+      "start": 367.62,
+      "end": 375.37,
+      "text": "The bridge held firm. The glass bubble remained centered, and the new railing stood straight. Everyone breathed a little easier.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 45,
+      "start": 375.61,
+      "end": 383.585,
+      "text": "By then, the first soft flakes of snow were falling on the riverbank. Sela looked up, catching a flake in the palm of her hand.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 46,
+      "start": 383.925,
+      "end": 391.5,
+      "text": "We're finished just in time. The storehouse is safe, and tomorrow the children can watch the first snow from their windows.",
+      "speaker": "Sela"
+    },
+    {
+      "index": 47,
+      "start": 391.84,
+      "end": 401.14,
+      "text": "The carts began crossing the bridge, bringing supplies from the storehouse toward the village square. Lanterns glowed in the windows as evening gathered.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 48,
+      "start": 401.38,
+      "end": 409.455,
+      "text": "Master Iveran returned to the bell tower. He gave Tovin the rope and invited him to ring the bell for the first winter snowfall.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 49,
+      "start": 409.795,
+      "end": 419.02,
+      "text": "Remember what happened today. A village is not held together by its strongest beam, but by all the hands that know how to carry it.",
+      "speaker": "Master Iveran"
+    },
+    {
+      "index": 50,
+      "start": 419.36,
+      "end": 427.76,
+      "text": "Tovin pulled the rope once, then twice, then a third time. The bronze bell filled the valley with its warm, familiar sound.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 51,
+      "start": 428.0,
+      "end": 437.025,
+      "text": "Across the river, someone lifted a lantern in answer. The wind softened, and the first snow began to settle on the newly repaired bridge.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 52,
+      "start": 437.265,
+      "end": 445.065,
+      "text": "In the village square, the cook was serving soup. There were wet boots beside the fire and tired smiles around every table.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 53,
+      "start": 445.305,
+      "end": 455.13,
+      "text": "Tovin stood for a moment under the bell tower, looking at the lights below. He had learned a great deal about wood that day, but he had learned even more about people.",
+      "speaker": "Narrator"
+    },
+    {
+      "index": 54,
+      "start": 455.37,
+      "end": 464.97,
+      "text": "And when he finally went inside, the bell's last note seemed to float above the snow, reminding Alderwick that winter was a season they would face together.",
+      "speaker": "Narrator"
+    }
+  ]
+}
