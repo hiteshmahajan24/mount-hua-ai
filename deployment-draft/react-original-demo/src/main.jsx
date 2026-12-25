@@ -1,0 +1,10 @@
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import {BrowserRouter,Routes,Route,useNavigate,useSearchParams} from 'react-router-dom';
+import HomePage from './pages/HomePage';
+import {AudioContext} from './components/AudioContext';
+import {sampleChapters} from './utils/chapters';
+import {saveProgress} from './utils/progress';
+import './styles.css';
+function DemoReader(){const [query]=useSearchParams();const nav=useNavigate();const chapter=sampleChapters.find(c=>c.chapter===Number(query.get('chapter')))??sampleChapters[0];const page=Math.max(0,Math.min(chapter.passages.length-1,(Number(query.get('time'))||1)-1));function change(p){saveProgress(chapter.chapter,p+1,chapter.passages.length);nav(`/player?chapter=${chapter.chapter}&time=${p+1}`,{replace:true});}return <main className="min-h-screen bg-[#091a20] text-white p-6 sm:p-12"><div className="max-w-3xl mx-auto"><button className="bg-white/10 rounded-xl px-4 py-3" onClick={()=>{saveProgress(chapter.chapter,page+1,chapter.passages.length);nav('/');}}>← Library</button><p className="mt-12 text-emerald-200 text-sm uppercase tracking-widest">Original reading preview · Chapter {chapter.chapter}</p><h1 className="text-4xl font-bold mt-3">{chapter.title}</h1><p className="mt-8 rounded-xl bg-white/5 p-6 text-2xl leading-relaxed">{chapter.passages[page]}</p><p className="mt-5 text-sm text-zinc-300">Passage {page+1} of {chapter.passages.length} · No narration connected</p><div className="flex gap-3 mt-6"><button className="bg-white/10 px-5 py-3 rounded-xl disabled:opacity-40" disabled={page===0} onClick={()=>change(page-1)}>Previous</button><button className="bg-cyan-300 text-black px-5 py-3 rounded-xl disabled:opacity-40" disabled={page===chapter.passages.length-1} onClick={()=>change(page+1)}>Next</button></div></div></main>}
+ReactDOM.createRoot(document.getElementById('root')).render(<React.StrictMode><AudioContext.Provider value={{muted:true,toggleMute:()=>{},startAudio:async()=>{}}}><BrowserRouter><Routes><Route path="/" element={<HomePage/>}/><Route path="/player" element={<DemoReader/>}/></Routes></BrowserRouter></AudioContext.Provider></React.StrictMode>);

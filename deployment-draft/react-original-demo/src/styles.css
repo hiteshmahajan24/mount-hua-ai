@@ -1,0 +1,140 @@
+
+@import "tailwindcss";
+
+/* ============================================
+GLOBAL
+============================================ */
+html,
+body,
+#root {
+
+  margin: 0;
+  padding: 0;
+
+  width: 100%;
+  min-height: 100%;
+
+  background: black;
+
+  overflow-x: hidden;
+  overflow-y: auto;
+
+  font-family:
+    Inter,
+    system-ui,
+    sans-serif;
+
+  color: white;
+
+}
+/* ============================================
+SCROLLBAR
+============================================ */
+
+::-webkit-scrollbar {
+
+  width: 8px;
+  height: 8px;
+
+}
+
+::-webkit-scrollbar-track {
+
+  background: transparent;
+
+}
+
+::-webkit-scrollbar-thumb {
+
+  background:
+    rgba(34, 211, 238, 0.8);
+
+  border-radius: 999px;
+
+}
+
+/* ============================================
+FLOATING TITLE
+============================================ */
+
+@keyframes floaty {
+
+  0% {
+
+    transform:
+      translateY(0px);
+
+  }
+
+  50% {
+
+    transform:
+      translateY(-10px);
+
+  }
+
+  100% {
+
+    transform:
+      translateY(0px);
+
+  }
+
+}
+
+.floaty {
+
+  animation:
+    floaty 5s ease-in-out infinite;
+
+}
+
+/* ============================================
+CARD GLOW
+============================================ */
+
+.glow-hover {
+
+  transition:
+    all 0.3s ease;
+
+}
+
+.glow-hover:hover {
+
+  box-shadow:
+    0 0 35px
+    rgba(34,211,238,0.4);
+
+}
+
+/* ============================================
+SMOOTH BUTTONS
+============================================ */
+
+button {
+
+  cursor: pointer;
+
+}
+
+/* ============================================
+TEXT SELECTION
+============================================ */
+
+::selection {
+
+  background:
+    rgba(34,211,238,0.35);
+
+  color: white;
+
+}
+body {
+
+  scrollbar-width: thin;
+  scrollbar-color:
+    rgba(34,211,238,0.7)
+    transparent;
+
+}

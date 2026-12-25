@@ -1,0 +1,35 @@
+name: Mount Hua original React preview CI
+on:
+  push:
+    branches: [deployment/mount-hua-original-preview]
+permissions:
+  contents: read
+concurrency:
+  group: mount-hua-original-preview
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: deployment-draft/react-original-demo
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: deployment-draft/react-original-demo/package-lock.json
+      - run: node release-gate.mjs
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - run: node release-gate.mjs --dist
+  deployment-disabled:
+    if: ${{ false }}
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo 'Deployment is disabled pending approval.'
