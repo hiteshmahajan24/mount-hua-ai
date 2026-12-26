@@ -50,19 +50,29 @@ def validate_progress(doc):
 class MetadataDrive:
     """Read and conditionally update only preconfigured private metadata objects."""
     def __init__(self,backend):self.backend=backend
+    def _revision(self,object_id):
+        # v3 binary downloads omit ETags. v2 metadata returns a strong revision and
+        # v2 conditional media PUT is verified to reject a stale tag with 412.
+        with self.backend._request('GET','https://www.googleapis.com/drive/v2/files/'+_id(object_id),params={'fields':'etag'}) as r:
+            if r.status_code!=200:raise ArchiveError('Private revision unavailable')
+            tag=r.headers.get('ETag') or r.json().get('etag')
+            if not isinstance(tag,str) or not tag.startswith('"') or not tag.endswith('"') or len(tag)>512:raise ArchiveError('Strong private revision unavailable')
+            return tag
     def read(self,object_id):
         object_id=_id(object_id);self.backend.verify_folder();self.backend.verify_object(object_id)
+        tag=self._revision(object_id)
         with self.backend._request('GET',DRIVE+'/'+object_id,params={'alt':'media'},stream=True) as r:
             if r.status_code!=200:raise ArchiveError('Durable private metadata unavailable')
             data=bytearray()
             for chunk in r.iter_content(65536):
                 data.extend(chunk)
                 if len(data)>LIMIT+64:raise ArchiveError('Durable metadata too large')
-            return bytes(data),r.headers.get('ETag')
+        if self._revision(object_id)!=tag:raise ArchiveError('Private metadata changed during download; retry')
+        return bytes(data),tag
     def replace(self,object_id,data,etag):
-        if not isinstance(etag,str) or not etag.strip() or len(etag)>512:raise ArchiveError('Conditional metadata revision unavailable; no overwrite')
+        if not isinstance(etag,str) or not etag.startswith('"') or not etag.endswith('"') or len(etag)>512:raise ArchiveError('Conditional metadata revision unavailable; no overwrite')
         object_id=_id(object_id);self.backend.verify_folder();self.backend.verify_object(object_id)
-        with self.backend._request('PATCH',UPLOAD+'/'+object_id,params={'uploadType':'media'},data=data,headers={'Content-Type':'application/octet-stream','If-Match':etag}) as r:
+        with self.backend._request('PUT','https://www.googleapis.com/upload/drive/v2/files/'+object_id,params={'uploadType':'media'},data=data,headers={'Content-Type':'application/octet-stream','If-Match':etag}) as r:
             if r.status_code not in {200,201}:raise ArchiveError('Durable metadata revision was not saved')
 
 class DurableCatalog:
