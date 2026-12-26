@@ -1,369 +1,63 @@
+const formatTime = seconds => {
+  const t = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
+  return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`;
+};
+
 export default function Controls({
-
-  status,
-
-  togglePlayback,
-
-  seekAudio,
-
-  changeVolume,
-
-  changeSpeed,
-
-  previousChapter,
-
-  nextChapter,
-
-  autoNext,
-
-  toggleAutoNext,
-
-  toggleFullscreen
-
-}){
-
-  function formatTime(seconds) {
-
-    if (!seconds)
-      return "0:00";
-
-    const mins =
-      Math.floor(seconds / 60);
-
-    const secs =
-      Math.floor(seconds % 60);
-
-    return (
-      `${mins}:` +
-      `${secs.toString().padStart(2, "0")}`
-    );
-
-  }
-
+  status, preparing, togglePlayback, seekAudio, changeVolume, changeSpeed,
+  previousChapter, nextChapter, autoNext, toggleAutoNext, toggleFullscreen,
+  extrasOpen, setExtrasOpen, optionsButtonRef, children
+}) {
+  const playing = status.playing && !status.paused;
+  const duration = Number.isFinite(status.duration) ? status.duration : 0;
+  const time = Math.min(Math.max(0, status.current_time || 0), duration);
   return (
-
-    <div className="
-      px-6
-      py-3
-
-      flex
-      flex-col
-
-      gap-2
-
-      bg-black/20
-      backdrop-blur-md
-    ">
-
-      <div className="
-        flex
-        justify-between
-
-        text-zinc-300
-        text-sm
-      ">
-
-        <span>
-
-          {formatTime(
-            status.current_time
-          )}
-
-        </span>
-
-        <span>
-
-          {formatTime(
-            status.duration
-          )}
-
-        </span>
-
+    <div className="player-dock" aria-label="Chapter playback controls">
+      <div className="player-seek-row">
+        <span aria-label="Elapsed time">{formatTime(time)}</span>
+        <input type="range" aria-label="Seek chapter" min="0" max={duration}
+          step="0.25" value={time} disabled={!duration}
+          onChange={event => seekAudio(Number(event.target.value))} />
+        <span aria-label="Chapter duration">{formatTime(duration)}</span>
       </div>
-
-      <input
-
-        type="range"
-
-        min="0"
-
-        max={
-          status.duration || 0
-        }
-
-        value={
-          status.current_time || 0
-        }
-
-        onChange={(e) =>
-
-          seekAudio(
-            e.target.value
-          )
-
-        }
-
-        className="w-full"
-
-      />
-
-      <div className="
-        flex
-        flex-col md:flex-row
-        items-center
-        justify-between
-        gap-4 md:gap-6
-      ">
-
-        <div className="
-          flex
-          flex-wrap
-          items-center
-          justify-center
-          gap-3
-        ">
-
-  <button
-
-    onClick={
-      previousChapter
-    }
-
-    className="
-      w-12
-      h-12
-
-      rounded-full
-
-      bg-zinc-900
-
-      hover:bg-zinc-800
-
-      transition-all
-    "
-  >
-
-    ⏮
-
-  </button>
-
-  <button
-
-    onClick={
-      togglePlayback
-    }
-
-    className="
-      w-14
-      h-14
-
-      rounded-full
-
-      bg-white
-
-      text-black
-
-      text-xl
-
-      hover:scale-105
-
-      transition-all
-    "
-  >
-
-    {
-
-      status.playing
-
-      &&
-
-      !status.paused
-
-      ?
-
-      "⏸"
-
-      :
-
-      "▶"
-
-    }
-
-  </button>
-
-  <button
-
-    onClick={
-      nextChapter
-    }
-
-    className="
-      w-12
-      h-12
-
-      rounded-full
-
-      bg-zinc-900
-
-      hover:bg-zinc-800
-
-      transition-all
-    "
-  >
-
-    ⏭
-
-  </button>
-
-  <select
-
-    onChange={(e) =>
-      changeSpeed(
-        e.target.value
-      )
-    }
-
-    defaultValue="1"
-
-    className="
-      bg-zinc-900
-      px-3
-      py-2
-      rounded-xl
-    "
-
-  >
-
-    <option value="0.9">
-      0.9x
-    </option>
-
-    <option value="1">
-      1x
-    </option>
-
-    <option value="1.25">
-      1.25x
-    </option>
-
-    <option value="1.5">
-      1.5x
-    </option>
-
-    <option value="2">
-      2x
-    </option>
-
-  </select>
-
-  <button
-
-    onClick={
-      toggleAutoNext
-    }
-
-    className={`
-
-      px-4
-      py-2
-
-      rounded-xl
-
-      transition-all
-
-      ${
-
-        autoNext
-
-        ?
-
-        "bg-cyan-500 text-black"
-
-        :
-
-        "bg-zinc-900 text-white"
-
-      }
-
-    `}
-  >
-
-    ⟳ Auto
-
-  </button>
-
-</div>
-
-  <div className="
-    flex
-    items-center
-    justify-center
-    gap-4
-    w-full md:w-auto
-    mt-2 md:mt-0
-  ">
-
-  <span>
-
-    🔊
-
-  </span>
-
-  <input
-
-    type="range"
-
-    min="0"
-
-    max="300"
-
-    value={
-      status.volume
-    }
-
-    onChange={(e) =>
-      changeVolume(
-        e.target.value
-      )
-    }
-
-    className="
-      w-[100px] xs:w-[130px] sm:w-[180px]
-    "
-
-  />
-
-  <button
-
-    onClick={
-      toggleFullscreen
-    }
-
-    className="
-      w-10
-      h-10
-
-      rounded-lg
-
-      bg-zinc-900
-
-      hover:bg-zinc-800
-
-      transition-all
-    "
-
-  >
-
-    ⛶
-
-  </button>
-
-</div>
-
+      <div className="player-transport">
+        <button type="button" className="player-control" aria-label="Previous chapter" onClick={previousChapter}>
+          <span aria-hidden="true">⏮</span>
+        </button>
+        <button type="button" className="player-control player-play" disabled={preparing}
+          aria-label={preparing ? 'Preparing chapter' : playing ? 'Pause chapter' : 'Play chapter'} onClick={togglePlayback}>
+          <span aria-hidden="true">{preparing ? '…' : playing ? '⏸' : '▶'}</span>
+        </button>
+        <button type="button" className="player-control" aria-label="Next chapter" onClick={nextChapter}>
+          <span aria-hidden="true">⏭</span>
+        </button>
+        <button ref={optionsButtonRef} type="button" className="player-control player-options-toggle"
+          aria-label={extrasOpen ? 'Close player options' : 'Player options'}
+          aria-expanded={extrasOpen} aria-controls="player-options"
+          onClick={() => setExtrasOpen(value => !value)}>
+          <span aria-hidden="true">⚙</span><span>Options</span>
+        </button>
       </div>
-
+      <section id="player-options" className="player-options" aria-label="Player options" hidden={!extrasOpen}>
+        <div className="player-options-grid">
+          <label className="player-option-field">
+            <span>Playback speed</span>
+            <select aria-label="Playback speed" value={status.speed || 1} onChange={e => changeSpeed(Number(e.target.value))}>
+              {[0.9, 1, 1.25, 1.5, 2].map(value => <option key={value} value={value}>{value}×</option>)}
+            </select>
+          </label>
+          <label className="player-option-field">
+            <span>Narration volume</span>
+            <input type="range" aria-label="Narration volume" min="0" max="300" value={status.volume}
+              onChange={e => changeVolume(Number(e.target.value))} />
+          </label>
+          <button type="button" className="player-option-button" aria-pressed={autoNext} onClick={toggleAutoNext}>
+            Auto next: {autoNext ? 'ON' : 'OFF'}
+          </button>
+          <button type="button" className="player-option-button" aria-label="Full screen" onClick={toggleFullscreen}>⛶ Full screen</button>
+        </div>
+        {children}
+      </section>
     </div>
-
   );
-
 }

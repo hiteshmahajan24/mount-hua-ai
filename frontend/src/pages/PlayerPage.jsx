@@ -7,6 +7,7 @@ import {
 
 from "../utils/progress";
 import { useCallback, useRef } from "react";
+import "./PlayerPage.css";
 import {
   useSearchParams
 }
@@ -68,9 +69,73 @@ const [backgroundIndex, setBackgroundIndex] =
   const channelRef = useRef(null);
   const playerRef = useRef(null);
 
-  const [sidebarOpen, setSidebarOpen] =
-  useState(window.innerWidth > 768);
-  useEffect(()=>{const media=window.matchMedia("(max-width: 768px)");const adjust=e=>{if(e.matches)setSidebarOpen(false);};media.addEventListener("change",adjust);return()=>media.removeEventListener("change",adjust);},[]);
+  const compactQuery = "(max-width: 900px), (max-height: 520px)";
+  const [sidebarOpen, setSidebarOpen] = useState(() => !window.matchMedia(compactQuery).matches);
+  const [controlsHidden, setControlsHidden] = useState(false);
+  const [extrasOpen, setExtrasOpen] = useState(false);
+  const chaptersButtonRef = useRef(null);
+  const drawerCloseRef = useRef(null);
+  const focusDrawerRef = useRef(false);
+  const optionsButtonRef = useRef(null);
+  const hideControlsRef = useRef(null);
+  const restoreControlsRef = useRef(null);
+  const shouldFocusControls = useRef(false);
+
+  useEffect(() => {
+    const media = window.matchMedia(compactQuery);
+    const adjust = event => {
+      if (!event.matches) return;
+      if (document.getElementById('chapter-library')?.contains(document.activeElement)) chaptersButtonRef.current?.focus();
+      setSidebarOpen(false);
+    };
+    media.addEventListener("change", adjust);
+    return () => media.removeEventListener("change", adjust);
+  }, [compactQuery]);
+
+  useLayoutEffect(() => {
+    if (sidebarOpen && focusDrawerRef.current) {
+      focusDrawerRef.current = false;
+      drawerCloseRef.current?.focus();
+    }
+  }, [sidebarOpen]);
+
+  function toggleChapters() {
+    setExtrasOpen(false);
+    if (!sidebarOpen && window.matchMedia(compactQuery).matches) focusDrawerRef.current = true;
+    setSidebarOpen(value => !value);
+  }
+
+  function closeChapters() {
+    setSidebarOpen(false);
+    chaptersButtonRef.current?.focus();
+  }
+
+  function toggleControls() {
+    shouldFocusControls.current = true;
+    setSidebarOpen(false);
+    setExtrasOpen(false);
+    setControlsHidden(value => !value);
+  }
+
+  useLayoutEffect(() => {
+    if (!shouldFocusControls.current) return;
+    shouldFocusControls.current = false;
+    (controlsHidden ? restoreControlsRef : hideControlsRef).current?.focus();
+  }, [controlsHidden]);
+
+  useEffect(() => {
+    function onEscape(event) {
+      if (event.key !== 'Escape' || document.fullscreenElement) return;
+      if (sidebarOpen) { setSidebarOpen(false); chaptersButtonRef.current?.focus(); }
+      else if (extrasOpen) { setExtrasOpen(false); optionsButtonRef.current?.focus(); }
+      else if (controlsHidden) {
+        shouldFocusControls.current = true;
+        setControlsHidden(false);
+      }
+    }
+    window.addEventListener('keydown', onEscape);
+    return () => window.removeEventListener('keydown', onEscape);
+  }, [sidebarOpen, extrasOpen, controlsHidden]);
 
   const [autoNext, setAutoNext] =
 useState(
@@ -449,20 +514,14 @@ function toggleAutoNext() {
 
 }
 
-function toggleFullscreen() {
-
-  if (!document.fullscreenElement) {
-
-    playerRef.current?.requestFullscreen();
-
+async function toggleFullscreen() {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen?.();
+    else if (playerRef.current?.requestFullscreen) await playerRef.current.requestFullscreen();
+    else setPlayerError('Full screen is unavailable on this browser. You can still hide the controls.');
+  } catch {
+    setPlayerError('Full screen is unavailable. You can still hide the controls.');
   }
-
-  else {
-
-    document.exitFullscreen();
-
-  }
-
 }
   // ========================================
   // PLAY / PAUSE TOGGLE
@@ -570,18 +629,11 @@ function changeVolume(value) {
   // SPEED
   // ========================================
 function changeSpeed(value) {
-
-  if (
-
-    narrationRef.current
-
-  ) {
-
-    narrationRef.current.playbackRate =
-      value;
-
+  if (narrationRef.current) {
+    narrationRef.current.defaultPlaybackRate = value;
+    narrationRef.current.playbackRate = value;
   }
-
+  setStatus(prev => ({...prev, speed: Number(value)}));
 }
 
 
@@ -646,459 +698,81 @@ useEffect(() => {
 
 
 
-//top right buttons
-const topButtonClass = `
-  w-10 sm:w-14
-  h-10 sm:h-14
-
-  rounded-full
-
-  bg-black/40
-
-  backdrop-blur-xl
-
-  border
-  border-white/10
-
-  flex
-  items-center
-  justify-center
-
-  text-sm sm:text-xl
-
-  hover:scale-105
-  hover:bg-white/10
-
-  transition-all
-  duration-300
-`;
-
+  const selectChapter = newChapter => {
+    changeChapter(newChapter);
+    if (window.matchMedia(compactQuery).matches) closeChapters();
+  };
 
   return (
-
-   <div
-
-      ref={playerRef}
-
-      className="
-        w-screen
-        h-screen
-        flex
-        bg-black
-        text-white
-        overflow-hidden
-      "
-
-    >
-
-      <div
-
-  className="
-    absolute
-    top-4 sm:top-6
-    right-4 sm:right-6
-
-    z-50
-
-    flex
-    items-center
-    gap-2 sm:gap-3
-  "
-
->
-
-  {/* wallpaper */}
-   <button
-
-  onClick={() =>
-
-    setBackgroundMode(
-
-      prev =>
-
-        prev === "video"
-
-          ? "image"
-
-          : "video"
-
-    )
-
-  }
-
-  className={`
-    ${topButtonClass}
-
-    ${
-      backgroundMode === "image"
-
-        ? "bg-cyan-500/30 border-cyan-400"
-
-        : ""
-    }
-  `}
-
->
-
-  🖼
-
-</button>
-  {/* previous */}
-
-   <button
-
-  onClick={previousBackground}
-
-  className={topButtonClass}
-
->
-
-  ❮
-
-</button>
-
-  {/* next */}
-
-     <button
-
-  onClick={nextBackground}
-
-  className={topButtonClass}
-
->
-
-  ❯
-
-</button>
-  {/* subtitles */}
-       <button
-
-  onClick={() =>
-
-    setSubtitlesEnabled(
-      prev => !prev
-    )
-
-  }
-
-  className={`
-    ${topButtonClass}
-
-    font-bold
-    text-sm
-
-    ${
-      subtitlesEnabled
-
-        ? "bg-cyan-500/30 border-cyan-400"
-
-        : ""
-    }
-  `}
-
->
-
-  CC
-
-</button>
-
-
-  {/* audio */}
-  <button
-
-  onClick={toggleMute}
-
-  className={`
-    ${topButtonClass}
-
-    ${
-      !muted
-
-        ? "bg-cyan-500/30 border-cyan-400"
-
-        : ""
-    }
-  `}
-
->
-
-  {
-
-    muted
-
-      ? "🔇"
-
-      : "🔊"
-
-  }
-
-</button>
-
-</div>
-
-
-
-
-
-
-
-
-      {/* SIDEBAR */}
-
-      <div className={`
-        fixed md:relative
-        top-0
-        left-0
-        h-full
-        z-50 md:z-auto
-        transition-all
-        duration-300
-        ${sidebarOpen ? "w-[280px] md:w-[320px]" : "w-0"}
-      `}>
-
-  {
-
-    sidebarOpen && (
-
-      <Sidebar
-
-        chapter={chapter}
-        setChapter={
-          changeChapter
-        }
-
-        search={search}
-        setSearch={setSearch}
-
-        chaptersMap={
-          chaptersMap
-        }
-
-      />
-
-    )
-
-  }
-
-  <button
-
-    onClick={() =>
-
-      setSidebarOpen(
-        prev => !prev
-      )
-
-    }
-
-    className="
-      absolute
-      top-1/2
-      -right-4
-
-      -translate-y-1/2
-
-      z-50
-
-      w-8
-      h-20
-
-      rounded-r-xl
-
-      bg-cyan-500
-
-      text-black
-
-      font-bold
-
-      shadow-lg
-    "
-
-  >
-
-    {
-
-      sidebarOpen
-
-        ? "◀"
-
-        : "▶"
-
-    }
-
-  </button>
-
-</div>
-
-      {/* PLAYER */}
-
-      <div className="
-        flex-1
-        relative
-        overflow-hidden
-      ">
-
-        {
-
-  backgroundMode === "video"
-
-  ? (
-
-      <BackgroundVideo />
-
-    )
-
-  : (
-
-      <img
-
-        src={
-          backgrounds[
-            backgroundIndex
-          ]
-        }
-
-        alt="background"
-
-        className="
-          absolute
-          inset-0
-          w-full
-          h-full
-          object-cover
-        "
-
-      />
-
-    )
-
-}
-
+    <div ref={playerRef} className="player-shell">
+      {sidebarOpen && !controlsHidden && <>
+        <button className="chapter-backdrop" type="button" tabIndex={-1} aria-hidden="true" onClick={closeChapters} />
+        <aside id="chapter-library" className="player-sidebar" aria-label="Chapter library">
+          <Sidebar chapter={chapter} setChapter={selectChapter} search={search} setSearch={setSearch}
+            chaptersMap={chaptersMap} onClose={closeChapters} closeRef={drawerCloseRef} />
+        </aside>
+      </>}
+      <main className="player-stage">
+        {backgroundMode === "video" ? <BackgroundVideo /> : <img
+          src={backgrounds[backgroundIndex]} alt="" className="absolute inset-0 w-full h-full object-cover" />}
         {activeStory && <StoryArtLayer
           key={`${activeStory.chapter}:${activeStory.version}`}
-          chapter={activeStory.chapter}
-          version={activeStory.version}
-          audioRef={narrationRef}
-          onStatus={setStoryArtStatus}
-        />}
-
-        <div
-
-          className={`
-            absolute
-            inset-0
-            transition-all
-            duration-500
-            ${
-              subtitlesEnabled
-                ? "bg-black/55"
-                : "bg-black/30"
-            }
-          `}
-
-        />
-
-        <div className="
-          relative
-          z-10
-          w-full
-          h-full
-          flex
-          flex-col
-        ">
-
-          {/* HEADER */}
-
-
-
-
-         <div className="
-            absolute
-            top-4 sm:top-6
-            left-4 sm:left-8
-            z-40
-            max-w-[calc(100%-150px)] sm:max-w-none
-            ">
-
-              <h1 className="
-                text-lg sm:text-2xl md:text-4xl
-                font-bold
-                truncate sm:whitespace-normal
-              ">
-                {chaptersMap[chapter]?.title}
-              </h1>
-
-              <p className="
-                text-xs sm:text-zinc-300
-                mt-0.5 sm:mt-1
-              ">
-                Chapter {chapter}
-              </p>
-
-            </div>
-          {/* SUBTITLE */}
-
-          <div className="
-            flex-1
-
-            flex
-            items-center
-            justify-center
-
-            min-h-0
-
-            px-8
-          ">
-
-            <SubtitleOverlay
-
-            enabled={
-              subtitlesEnabled
-            }
-
-            previousSubtitle={
-
-              currentSubtitleIndex > 0
-
-                ?
-
-                timestamps[
-                  currentSubtitleIndex - 1
-                ]
-
-                :
-
-                null
-
-            }
-
-            subtitle={
-              currentSubtitle
-            }
-
-            nextSubtitle={
-
-              currentSubtitleIndex <
-              timestamps.length - 1
-
-                ?
-
-                timestamps[
-                  currentSubtitleIndex + 1
-                ]
-
-                :
-
-                null
-
-            }
-
-          />
+          chapter={activeStory.chapter} version={activeStory.version}
+          audioRef={narrationRef} onStatus={setStoryArtStatus} />}
+        <div className={`absolute inset-0 transition-colors duration-500 ${subtitlesEnabled ? "bg-black/55" : "bg-black/30"}`} />
+        <div className={`player-content ${controlsHidden ? 'player-immersive' : ''}`}>
+          {!controlsHidden ? (
+            <header className="player-header">
+              <button ref={chaptersButtonRef} type="button" className="player-control player-chapters-toggle"
+                aria-label="Chapters" aria-expanded={sidebarOpen} aria-controls={sidebarOpen ? 'chapter-library' : undefined}
+                onClick={toggleChapters}>
+                <span aria-hidden="true">☰</span>
+              </button>
+              <div className="player-heading">
+                <p>Chapter {chapter}</p><h1 title={chaptersMap[chapter]?.title || ''}>{chaptersMap[chapter]?.title || 'Loading chapter…'}</h1>
+              </div>
+              <button ref={hideControlsRef} type="button" className="player-control player-hide-controls"
+                aria-label="Hide controls" onClick={toggleControls}>
+                <span aria-hidden="true">⌄</span><span>Hide controls</span>
+              </button>
+            </header>
+          ) : (
+            <button ref={restoreControlsRef} type="button" className="player-restore-controls"
+              aria-label="Show controls" onClick={toggleControls}><span aria-hidden="true">⌃</span> Show controls</button>
+          )}
+          <div className="player-caption-stage">
+            {(!controlsHidden || subtitlesEnabled) && <SubtitleOverlay
+              enabled={subtitlesEnabled}
+              previousSubtitle={currentSubtitleIndex > 0 ? timestamps[currentSubtitleIndex - 1] : null}
+              subtitle={currentSubtitle}
+              nextSubtitle={currentSubtitleIndex < timestamps.length - 1 ? timestamps[currentSubtitleIndex + 1] : null} />}
           </div>
-
-          {/* CONTROLS */}
-
-          <div className="mx-4 mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-white/80">
-            <button type="button" aria-pressed={storyArtEnabled} onClick={toggleStoryArt}
+          {(preparing || playerError) && <div className="player-messages">
+            {playerError && <p role="alert">{playerError}</p>}
+            {preparing && <p role="status">Preparing chapter {chapter}…</p>}
+          </div>}
+          {!controlsHidden && <Controls
+            status={status} preparing={preparing} togglePlayback={togglePlayback}
+            seekAudio={seekAudio} changeVolume={changeVolume} changeSpeed={changeSpeed}
+            previousChapter={previousChapter} nextChapter={nextChapter}
+            autoNext={autoNext} toggleAutoNext={toggleAutoNext} toggleFullscreen={toggleFullscreen}
+            extrasOpen={extrasOpen} setExtrasOpen={setExtrasOpen} optionsButtonRef={optionsButtonRef}>
+            <div className="player-visual-options" aria-label="Visual and theme settings">
+              <button type="button" className="player-option-button"
+                aria-label="Image background" aria-pressed={backgroundMode === "image"}
+                onClick={() => setBackgroundMode(previous => previous === 'video' ? 'image' : 'video')}>
+                🖼 {backgroundMode === "image" ? 'Image' : 'Video'}
+              </button>
+              <button type="button" className="player-option-button" aria-label="Previous background" onClick={previousBackground}>❮ Art</button>
+              <button type="button" className="player-option-button" aria-label="Next background" onClick={nextBackground}>Art ❯</button>
+              <button type="button" className="player-option-button"
+                aria-label="Subtitles" aria-pressed={subtitlesEnabled}
+                onClick={() => setSubtitlesEnabled(value => !value)}>CC</button>
+              <button type="button" className="player-option-button" aria-label={muted ? 'Unmute theme audio' : 'Mute theme audio'}
+                aria-pressed={!muted} onClick={toggleMute}>{muted ? '🔇 Theme' : '🔊 Theme'}</button>
+            </div>
+          <div className="player-story-art">
+            <button type="button" aria-label="Story art" aria-pressed={storyArtEnabled} onClick={toggleStoryArt}
               className={`rounded-lg border px-3 py-1.5 font-semibold ${storyArtEnabled ? 'border-cyan-300 bg-cyan-900/70 text-white' : 'border-white/25 bg-black/60'}`}>
               Story art: {storyArtEnabled ? 'ON' : 'OFF'}
             </button>
@@ -1106,23 +780,12 @@ const topButtonClass = `
               (typeof storyArtStatus === 'object' && storyArtStatus !== null ? ({queued:'Queued for approved art worker',running:`Illustrations ${storyArtStatus.done}/${storyArtStatus.total}`,review_required:'Candidates ready - visual review pending',failed:'Art generation needs retry',complete:'Checking approved art'}[storyArtStatus.state] || 'Original background') : ({loading:'Checking approved illustrations',loading_image:'Loading illustration',ready:'Synced to chapter audio',not_ready:'No approved art yet - original background',image_unavailable:'Image unavailable - original background'}[storyArtStatus] || 'Original background'))}</span>}
           </div>
 
-          {playerError && (
-            <div role="alert" className="mx-4 mb-3 rounded-lg bg-red-950/90 px-4 py-2 text-sm text-white">
-              {playerError}
-            </div>
-          )}
-          {preparing && (
-            <p role="status" className="mx-4 mb-3 text-sm text-white">
-              Preparing chapter {chapter}…
-
-            </p>
-          )}
           {windowState?.center === Number(chapter) && (
-            <details className="mx-4 mb-2 rounded-lg border border-white/15 bg-black/65 px-3 py-2 text-xs text-white">
+            <details className="player-nearby">
               <summary className="cursor-pointer select-none font-medium">
                 Nearby chapters &amp; GPU · {windowState.chapters.filter(c => ['cached_verified','archived_verified'].includes(c.state)).length}/{windowState.chapters.length} ready
               </summary>
-              <div className="mt-2 grid grid-cols-2 gap-1 sm:grid-cols-5" aria-label="Nearby chapter render status">
+              <div className="mt-2 grid grid-cols-2 gap-1" aria-label="Nearby chapter render status">
                 {windowState.chapters.map(c => {
                   const labels = {cached_verified:'Cached', archived_verified:'In Drive', queued:'Waiting for GPU', running:'Rendering', failed:'Failed — retry', missing_render:'Not rendered', source_unanalyzed:'Analysis needed', source_attribution_review:'Speaker review needed', source_attribution_invalid:'Source verification failed', source_missing:'No source', worker_status_unavailable:'Status unavailable', complete:'Completed'};
                   const detail = c.state === 'source_attribution_review' && Number.isInteger(c.unresolved) ? ' (' + c.unresolved + ' cues)' : c.state === 'running' && c.total > 0 ? ` · ${c.done || 0}/${c.total}` : '';
@@ -1132,49 +795,11 @@ const topButtonClass = `
               <p className="mt-1 text-white/70">{windowState.worker_connected ? 'GPU worker configured; free runtime availability varies.' : 'GPU worker unavailable.'}</p>
             </details>
           )}
-          <Controls
-          status={status}
-
-          togglePlayback={togglePlayback}
-
-          seekAudio={seekAudio}
-
-          changeVolume={changeVolume}
-
-          changeSpeed={changeSpeed}
-
-          chapter={chapter}
-
-          previousChapter={
-            previousChapter
-          }
-
-          nextChapter={
-            nextChapter
-          }
-
-          autoNext={
-            autoNext
-          }
-
-          toggleAutoNext={
-            toggleAutoNext
-          }
-          toggleFullscreen={
-          toggleFullscreen
-        }
-/>
-
+          </Controls>}
         </div>
-
-      </div>
-      <audio
-  ref={narrationRef}
-  onError={() => {if(lifecycleRef.current.current){preparingRef.current=false;setPreparing(false);setPlayerError("Chapter audio could not be loaded.");}}}
-/>
-
+      </main>
+      <audio ref={narrationRef}
+        onError={() => {if(lifecycleRef.current.current){preparingRef.current=false;setPreparing(false);setPlayerError("Chapter audio could not be loaded.");}}} />
     </div>
-
   );
-
 }
