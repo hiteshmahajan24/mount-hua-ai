@@ -6,3 +6,10 @@
 !backend/hosted_reader.py
 !backend/services/
 !backend/services/private_archive.py
+!frontend/
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/index.html
+!frontend/vite.config.js
+!frontend/src/
+!frontend/src/**

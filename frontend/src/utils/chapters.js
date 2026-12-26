@@ -1,13 +1,7 @@
-const API =
-  `http://${window.location.hostname}:8000`;
-
-export async function loadChapters() {
-
-  const res =
-    await fetch(
-      `${API}/chapters`
-    );
-
-  return res.json();
-
+import {loadCatalog} from "./hostedApi";
+import {hydrateCloudProgress} from "./progress";
+export async function loadChapters(options={}) {
+  const data=await loadCatalog(options);
+  hydrateCloudProgress(data);
+  return data.chapters.map(row=>({...row,rendered:true,analyzed:true}));
 }

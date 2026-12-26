@@ -1,0 +1,84 @@
+/* Scoped Mount Hua landing styling */
+.mount-home nav{gap:10px}.mount-home nav>img{max-width:48vw}.mount-home nav button{flex-shrink:0}.mount-home h1{letter-spacing:-.055em!important;line-height:.98!important;font-size:clamp(2.6rem,7vw,6.2rem)!important}.mount-home button:disabled{opacity:.45;cursor:not-allowed;transform:none!important}.mount-home button:focus-visible{outline:2px solid #9be9df;outline-offset:3px}.mount-home .mh-library{padding-inline:clamp(16px,5vw,72px)!important}.mh-empty{display:grid;gap:4px;max-width:450px;padding:20px 24px;background:#132e32c0;border:1px solid #8fd8cf33;border-radius:14px;color:#e4f3ed}.mh-empty p{color:#bbd0d1;font-size:.9rem}.mh-alert{margin-top:16px;display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:12px 15px;background:#3e2b23c9;border:1px solid #b8956555;border-radius:12px;color:#ffdfb0}.mh-alert button{padding:7px 12px;background:#6b5740;border-radius:8px;color:white}.mh-loading{position:fixed;inset:0;z-index:100;background-color:#071215;background-position:center;background-size:cover;display:grid;place-items:center;text-align:center;padding:24px}.mh-loading>div{display:flex;flex-direction:column;align-items:center;gap:11px}.mh-loading img{max-width:58vw;width:250px;max-height:160px;object-fit:contain;filter:drop-shadow(0 0 22px #9bded655)}.mh-loading strong{font-size:clamp(.98rem,3vw,1.3rem);letter-spacing:.03em;color:#effbf5}.mh-loading small{color:#a5bdbc}.mh-loading-mark{display:flex;gap:8px;margin:10px 0}.mh-loading-mark i{width:9px;height:9px;background:#a8f6df;transform:rotate(45deg);border-radius:2px;animation:mh-pulse 1.3s ease-in-out infinite}.mh-loading-mark i:nth-child(2){animation-delay:.15s}.mh-loading-mark i:nth-child(3){animation-delay:.3s}@keyframes mh-pulse{0%,100%{opacity:.3;transform:rotate(45deg) scale(.75)}50%{opacity:1;transform:rotate(45deg) scale(1.15)}}
+@media(max-width:600px){.mount-home h1{font-size:clamp(2.25rem,9vw,3.4rem)!important}.mount-home nav{padding-inline:15px!important}.mount-home nav>img{max-width:110px;height:64px!important}.mount-home nav button{width:35px!important;height:35px!important}.mount-home section:first-of-type{min-height:63vh!important;padding-top:12px!important}.mount-home .mh-library{margin-top:8px!important}.mount-home .mh-library h2{font-size:1.4rem}.mount-home .mh-library>div>div:last-child{gap:12px!important;scroll-snap-type:x mandatory}.mount-home .mh-library>div>div:last-child>div{min-width:190px!important;height:210px!important;scroll-snap-align:start}.mount-home .mh-library>div>div:last-child>div h2{font-size:1.1rem!important}}
+@media(prefers-reduced-motion:reduce){.mount-home .mh-loading-mark i{animation:none}}
+
+/* Distinct featured and exploration art cards while retaining row navigation. */
+.mount-home .mh-library>div>div:last-child>div[role="button"]{flex:1 0 30%;max-width:460px;min-width:240px;border:1px solid #ffffff24;box-shadow:0 12px 35px #0006;border-radius:18px!important;outline-offset:3px}.mount-home .mh-library>div>div:last-child>div[role="button"]:focus-visible{outline:2px solid #9be9df}.mount-home .mh-library>div:nth-child(2)>div:last-child>div[role="button"]{height:clamp(205px,24vw,320px);border-color:#c7a17355}.mount-home .mh-library>div:nth-child(2)>div:last-child>div[role="button"] p:first-child{color:#ffd6a2}.mount-home .mh-library>div:nth-child(3)>div:last-child>div[role="button"]{height:clamp(190px,20vw,285px);border-color:#c1a5d055}.mount-home .mh-library>div:nth-child(3)>div:last-child>div[role="button"]>img{filter:saturate(.82) contrast(1.04)}.mount-home .mh-library>div:nth-child(3)>div:last-child>div[role="button"] p:first-child{color:#ead0e8}@media(max-width:600px){.mount-home .mh-library>div>div:last-child>div[role="button"]{flex:0 0 75%;min-width:190px!important;height:210px!important}}
+
+/* Original procedural winter mountain intro, with geometric poster fallback; once per full load. */
+.mh-intro{
+  background-color:#050b0e;
+  background-image:linear-gradient(0deg,#040b0fef,#132527ab 48%,#071014dc),url("../assets/ui/intro_mountain.svg");
+  background-position:center;background-size:cover;overflow:hidden;
+  isolation:isolate;animation:mh-intro-out .35s cubic-bezier(.4,0,.2,1) 2.65s both;
+}
+.mh-intro-video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center;z-index:-2;pointer-events:none;filter:saturate(.85)}
+.mh-intro-video[hidden]{display:none!important}
+.mh-intro::before{
+  content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;
+  background:linear-gradient(0deg,#040b0fb8,#1020234d 50%,#07101468),radial-gradient(ellipse at 50% 45%,#040b0f78 0%,#18323820 54%,#050b0e00 75%);
+  animation:mh-intro-light 1.45s ease-out both;
+}
+.mh-intro::after{
+  content:"";position:absolute;inset:clamp(12px,3vw,36px);z-index:-1;pointer-events:none;
+  border:1px solid #e3c9a51b;border-radius:2px;
+  background:linear-gradient(#e7cfa88c,#e7cfa88c) left top/23px 1px no-repeat,
+    linear-gradient(#e7cfa88c,#e7cfa88c) left top/1px 23px no-repeat,
+    linear-gradient(#e7cfa88c,#e7cfa88c) right bottom/23px 1px no-repeat,
+    linear-gradient(#e7cfa88c,#e7cfa88c) right bottom/1px 23px no-repeat;
+  animation:mh-intro-border 1.4s .25s both;
+}
+.mh-intro-inner{position:relative;isolation:isolate;max-width:100%;gap:5px!important}
+.mh-intro-mist{
+  position:absolute;inset:-36px -65px;z-index:-1;pointer-events:none;
+  background:radial-gradient(ellipse at 50% 45%,#a5eadb1e,transparent 67%);filter:blur(20px);
+  animation:mh-intro-light 1.35s ease-out both;
+}
+.mh-intro-crest{
+  width:min(83vw,440px);max-height:46vh;min-width:0;height:auto;overflow:visible;
+  transform-origin:50% 60%;filter:drop-shadow(0 1px 10px #acd9c43a);
+  animation:mh-intro-perspective 1.38s cubic-bezier(.12,.78,.18,1) both;
+}
+.mh-intro-orbits{fill:none;stroke:#9ed6c3;stroke-width:.6;opacity:0;animation:mh-intro-lines-in 1s .14s both}
+.mh-intro-seal{fill:none;stroke:#dec29a;stroke-width:.8;opacity:.65}
+.mh-intro-seal circle{stroke-dasharray:1;stroke-dashoffset:1;animation:mh-intro-trace 1.2s .1s cubic-bezier(.25,.7,.25,1) forwards}
+.mh-intro-seal>path{stroke:#e4ca9c;opacity:0;animation:mh-intro-lines-in .45s .62s both}
+.mh-intro-depth{fill:none;stroke:#82b7a8;stroke-width:.75;opacity:0;animation:mh-intro-lines-in .75s .15s both}
+.mh-intro-ridge-lines{fill:none;stroke:#d1eadf;stroke-width:1.35;stroke-linecap:round;stroke-linejoin:round}
+.mh-intro-ridge-lines path{stroke-dasharray:1;stroke-dashoffset:1;animation:mh-intro-trace 1.05s .18s cubic-bezier(.25,.7,.25,1) forwards}
+.mh-intro-ridge-lines path+path{stroke:#caa87c;stroke-width:.82;animation-delay:.38s}
+.mh-intro-facets polygon{stroke:#c6e0cd20;stroke-width:.38;transform-box:fill-box;transform-origin:center;animation:mh-intro-facet .73s cubic-bezier(.14,.7,.26,1) both}
+.mh-intro-facets polygon:nth-child(1){animation-delay:.22s}.mh-intro-facets polygon:nth-child(2){animation-delay:.34s}
+.mh-intro-facets polygon:nth-child(3){animation-delay:.45s}.mh-intro-facets polygon:nth-child(4){animation-delay:.56s}
+.mh-intro-facets polygon:nth-child(5){animation-delay:.43s}.mh-intro-facets polygon:nth-child(6){animation-delay:.58s}
+.mh-intro-facets polygon:nth-child(7){animation-delay:.68s}.mh-intro-facets polygon:nth-child(8){animation-delay:.79s}
+.mh-intro-facets polygon:nth-child(9){animation-delay:.62s}
+.mh-intro-stars{fill:#f4e0b7;opacity:0;animation:mh-intro-stars-in .58s .66s ease both}
+.mh-intro-petals{fill:#e6b6c4}
+.mh-intro-petals path{transform-box:fill-box;transform-origin:center;animation:mh-intro-petal .9s .62s cubic-bezier(.21,.62,.34,1) both}
+.mh-intro-petals path:nth-child(even){animation-delay:.79s}.mh-intro-petals path:nth-child(3n){animation-delay:.93s}
+.mh-intro-wordmark{
+  font:500 clamp(1.7rem,6.8vw,3.05rem)/1.08 Georgia,serif!important;letter-spacing:.22em!important;
+  margin-left:.22em;color:#f6ebd5!important;text-shadow:0 2px 20px #001412;
+  animation:mh-intro-type .67s .84s cubic-bezier(.2,.72,.3,1) both;
+}
+.mh-intro-subtitle{font-size:clamp(.59rem,2.4vw,.72rem);letter-spacing:.29em;margin-left:.29em;color:#c7b892;animation:mh-intro-type .57s 1.02s both}
+.mh-intro small{font-size:.72rem;color:#c0d1c8;margin-top:14px;animation:mh-intro-type .45s 1.16s both}
+.mh-loading-inline{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);z-index:60;border-radius:99px;padding:9px 16px;background:#132c32e0;border:1px solid #8fd8cf33;color:#d4f0e8;font-size:.8rem;white-space:nowrap}
+@keyframes mh-intro-perspective{
+  from{opacity:0;transform:perspective(880px) rotateX(36deg) rotateY(-25deg) translateY(25px) scale(.66)}
+  35%{opacity:1}
+  to{opacity:1;transform:perspective(880px) rotateX(0deg) rotateY(0deg) translateY(0) scale(1)}
+}
+@keyframes mh-intro-trace{to{stroke-dashoffset:0}}
+@keyframes mh-intro-facet{from{opacity:0;transform:translateY(19px) scale(.64)}to{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes mh-intro-lines-in{from{opacity:0;transform:translateY(8px)}to{opacity:.55;transform:translateY(0)}}
+@keyframes mh-intro-stars-in{0%{opacity:0}45%{opacity:1}100%{opacity:.84}}
+@keyframes mh-intro-petal{from{opacity:0;transform:translate(-14px,21px) rotate(-30deg) scale(.3)}to{opacity:.8;transform:translate(0,-3px) rotate(9deg) scale(1)}}
+@keyframes mh-intro-type{from{opacity:0;transform:translateY(11px);filter:blur(4px)}to{opacity:1;transform:translateY(0);filter:blur(0)}}
+@keyframes mh-intro-light{from{opacity:0;transform:scale(.92)}to{opacity:1;transform:scale(1)}}
+@keyframes mh-intro-border{from{opacity:0;transform:scale(.98)}to{opacity:1;transform:scale(1)}}
+@keyframes mh-intro-out{from{opacity:1}to{opacity:0;pointer-events:none}}
+@media(max-height:520px){.mh-intro-crest{max-height:41vh;width:min(64vw,350px)}.mh-intro small{margin-top:5px}}
+@media(prefers-reduced-motion:reduce){.mh-intro-video{display:none!important}.mh-intro,.mh-intro::before,.mh-intro::after,.mh-intro *{animation:none!important;transform:none!important;opacity:1!important}.mh-intro-ring,.mh-intro-seal circle,.mh-intro-ridge-lines path{stroke-dashoffset:0!important}}

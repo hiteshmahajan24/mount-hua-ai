@@ -15,11 +15,15 @@ export default function AnimeCard({
 
     <div
 
+      role="button"
+      tabIndex={onClick ? 0 : -1}
+      aria-label={`${title}, Chapter ${chapter}`}
+      onKeyDown={event=>{if(onClick&&(event.key==="Enter"||event.key===" ")){event.preventDefault();onClick();}}}
       onClick={onClick}
 
       className="
-        min-w-[320px]
-        h-[200px]
+        min-w-[260px] xs:min-w-[300px]
+        h-[300px] xs:h-[240px]
 
         rounded-3xl
         overflow-hidden
@@ -43,6 +47,9 @@ export default function AnimeCard({
       <img
 
         src={image}
+        alt=""
+        loading="lazy"
+        decoding="async"
 
         className="
           absolute

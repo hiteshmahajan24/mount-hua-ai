@@ -1,3 +1,4 @@
+import introVideo from "../assets/ui/mount_hua_winter_intro.mp4";
 
 export default function BackgroundVideo() {
 
@@ -5,6 +6,7 @@ export default function BackgroundVideo() {
 
     <video
 
+      playsInline
       autoPlay
       muted
       loop
@@ -25,7 +27,7 @@ export default function BackgroundVideo() {
 
       <source
 
-        src="/mounthua.mp4"
+        src={introVideo}
 
         type="video/mp4"
 

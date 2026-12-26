@@ -6,17 +6,11 @@ import {
 }
 
 from "../utils/progress";
-import { useRef } from "react";
+import { useCallback, useRef } from "react";
 import {
   useSearchParams
 }
 from "react-router-dom";
-
-import chapter285 from "../assets/chapters/chapter_285.jpg";
-import chapter286 from "../assets/chapters/chapter_286.jpg";
-import chapter287 from "../assets/chapters/chapter_287.jpg";
-import chapter288 from "../assets/chapters/chapter_288.jpg";
-
 
 import bg1 from "../assets/player/player_bg_blossoms2.jpg";
 import bg2 from "../assets/player/player_bg_skytemple.jpg";
@@ -24,16 +18,17 @@ import bg3 from "../assets/player/player_bg_night.jpg";
 import bg4 from "../assets/player/player_bg_blossoms.jpg";
 import bg5 from "../assets/player/player_bg_training.jpg";
 
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 
 import BackgroundVideo from "../components/BackgroundVideo";
 import SubtitleOverlay from "../components/SubtitleOverlay";
 import Controls from "../components/Controls";
 import Sidebar from "../components/Sidebar";
 import { useGlobalAudio }
-from "../components/AudioProvider";
+from "../components/AudioContext";
 
 
+import { prepareChapter } from "../utils/hostedApi";
 import { loadChapters }
 from "../utils/chapters";
 
@@ -59,16 +54,17 @@ export default function Player() {
 ];
 
 const [backgroundMode, setBackgroundMode] =
-  useState("video");
+  useState(() => localStorage.getItem("backgroundMode") || "video");
 
 const [backgroundIndex, setBackgroundIndex] =
-  useState(0);
+  useState(() => Number(localStorage.getItem("backgroundIndex")) || 0);
 
   const narrationRef = useRef(null);
   const playerRef = useRef(null);
 
   const [sidebarOpen, setSidebarOpen] =
-  useState(true);
+  useState(window.innerWidth > 768);
+  useEffect(()=>{const media=window.matchMedia("(max-width: 768px)");const adjust=e=>{if(e.matches)setSidebarOpen(false);};media.addEventListener("change",adjust);return()=>media.removeEventListener("change",adjust);},[]);
 
   const [autoNext, setAutoNext] =
 useState(
@@ -116,48 +112,44 @@ const [chaptersMap, setChaptersMap] =
   const [timestamps, setTimestamps] =
   useState([]);
 
+  const [playerError, setPlayerError] = useState("");
+  const [preparing, setPreparing] = useState(false);
+  const loadedChapter = useRef(null);
+  const preparingRef = useRef(false);
+
 const [currentSubtitle, setCurrentSubtitle] =
   useState(null);
 
   const [currentSubtitleIndex, setCurrentSubtitleIndex] =
   useState(-1);
 
-    
+
   const {
 
     muted,
-    toggleMute,
-    startAudio
+    toggleMute
 
   } = useGlobalAudio();
 
 
 
-  const API =
-  `http://${window.location.hostname}:8000`;
-  //const API = "http://127.0.0.1:8000";  
-  
- // const API =
-  //"http://192.168.31.242:8000";
-
-  // const API =
-  // `http://${window.location.hostname}:8000`;
-
-
-const chapterImages = {
-
-  285: chapter285,
-  286: chapter286,
-  287: chapter287,
-  288: chapter288,
-
-};
-
+  const API = "";
 const firstLoadRef =
   useRef(true);
 
 const shouldAutoPlayRef =
-  useRef(false);
+  useRef(autoPlayFromUrl);
+
+const saveCurrentProgress = useCallback(() => {
+  const audio = narrationRef.current;
+  if (audio && audio.duration) {
+    saveProgress(chapter, audio.currentTime, audio.duration,true);
+  }
+}, [chapter]);
+
+const playRequestedChapter = useEffectEvent(() => {
+  void togglePlayback();
+});
 
 useEffect(() => {
 
@@ -192,30 +184,6 @@ useEffect(() => {
 
 }, []);
 
-
-useEffect(() => {
-
-  const savedMode =
-    localStorage.getItem(
-      "backgroundMode"
-    );
-
-  const savedIndex =
-    localStorage.getItem(
-      "backgroundIndex"
-    );
-
-  if (savedMode)
-    setBackgroundMode(
-      savedMode
-    );
-
-  if (savedIndex)
-    setBackgroundIndex(
-      Number(savedIndex)
-    );
-
-}, []);
 
 useEffect(() => {
 
@@ -308,15 +276,13 @@ useEffect(() => {
       shouldAutoPlayRef.current =
       true;
 
-      setChapter(
-        prev => prev + 1
-      );
+      const next=Object.keys(chaptersMap).map(Number).sort((a,b)=>a-b).find(c=>c>chapter);if(next)setChapter(next);
 
     }
 
   };
 
-}, [autoNext]);
+}, [autoNext, saveCurrentProgress, chapter, chaptersMap]);
 
 
 useEffect(() => {
@@ -340,7 +306,7 @@ useEffect(() => {
 
   }
 
-  fetchChapters();
+  fetchChapters().catch(()=>setPlayerError("Private chapter library unavailable."));
 
 }, []);
 
@@ -354,6 +320,7 @@ useEffect(() => {
 
   audio.pause();
 
+  loadedChapter.current=null;
   audio.removeAttribute("src");
 
   audio.load();
@@ -391,7 +358,7 @@ useEffect(() => {
 
     setTimeout(() => {
 
-      togglePlayback();
+      playRequestedChapter();
 
     }, 200);
 
@@ -437,6 +404,7 @@ function previousBackground() {
 }
 
 function changeChapter(newChapter) {
+  if(preparingRef.current || !chaptersMap[newChapter])return;
 
   const audio =
     narrationRef.current;
@@ -458,20 +426,6 @@ function changeChapter(newChapter) {
 if (!duration)
   return;
 
-const progress =
-  Math.floor(
-
-    (
-      narrationRef.current
-        .currentTime
-
-      /
-
-      duration
-
-    ) * 100
-
-  );
    saveProgress(
 
   chapter,
@@ -495,29 +449,8 @@ const progress =
 
 }
 
-function previousChapter() {
-
-  if (chapter <= 285)
-    return;
-
-  shouldAutoPlayRef.current =
-    true;
-
-  setChapter(
-    chapter - 1
-  );
-
-}
-function nextChapter() {
-
-  shouldAutoPlayRef.current =
-    true;
-
-  setChapter(
-    chapter + 1
-  );
-
-}
+function previousChapter(){const prev=Object.keys(chaptersMap).map(Number).sort((a,b)=>b-a).find(c=>c<chapter);if(prev)changeChapter(prev);}
+function nextChapter(){const next=Object.keys(chaptersMap).map(Number).sort((a,b)=>a-b).find(c=>c>chapter);if(next)changeChapter(next);}
 function toggleAutoNext() {
 
   const next =
@@ -554,7 +487,9 @@ function toggleFullscreen() {
   // PLAY / PAUSE TOGGLE
   // ========================================
 async function togglePlayback() {
+  if (preparingRef.current) return;
   saveCurrentProgress();
+  setPlayerError("");
 
   const audio = narrationRef.current;
 
@@ -565,15 +500,17 @@ async function togglePlayback() {
 
   if (
 
-  audio.src.endsWith(
-    `/audio/${chapter}`
-  )
+  loadedChapter.current === chapter && !!audio.getAttribute("src")
 
 ) {
 
-    if (audio.paused)
-      await audio.play();
-    else
+    if (audio.paused) {
+      try {
+        await audio.play();
+      } catch {
+        setPlayerError("Playback was blocked. Press play again to retry.");
+      }
+    } else
       audio.pause();
 
     return;
@@ -584,31 +521,30 @@ async function togglePlayback() {
 
   // New chapter selected
 
-  const res = await fetch(
-    `${API}/prepare/${chapter}`,
-    {
-      method: "POST"
-    }
-  );
+  preparingRef.current = true;
+  setPreparing(true);
 
-  
-  const data =
-    await res.json();
+  try {
+    const data = await prepareChapter(chapter);
 
-        const subtitleRes =
-      await fetch(
-        API + data.timestamps_url
-      );
+    const subtitleRes = await fetch(API + data.timestamps_url);
+    if (!subtitleRes.ok) throw new Error("Subtitles could not be loaded.");
+    const subtitleData = await subtitleRes.json();
+    if (!Array.isArray(subtitleData)) throw new Error("Subtitle data is invalid.");
+    setTimestamps(subtitleData);
+    loadedChapter.current=chapter;
+    audio.src = API + data.audio_url;
+  } catch (error) {
+    setPlayerError(error instanceof TypeError
+      ? "Could not retrieve the private chapter. Please retry."
+      : error.message);
+    return;
+  } finally {
 
-    const subtitleData =
-      await subtitleRes.json();
+    preparingRef.current = false;
+    setPreparing(false);
 
-    setTimestamps(
-      subtitleData
-    );
-
-  audio.src =
-  API + data.audio_url;
+  }
 
 audio.onloadedmetadata =
 async () => {
@@ -672,20 +608,11 @@ async () => {
 
   }
 
-  if (
-
-  autoPlayFromUrl
-
-) {
-
-  shouldAutoPlayRef.current =
-    true;
-
-} {
-
-  await audio.play();
-
-}
+  try {
+    await audio.play();
+  } catch {
+    setPlayerError("Playback was blocked. Press play again to retry.");
+  }
 
 };
   }
@@ -753,29 +680,6 @@ function changeSpeed(value) {
 }
 
 
-function saveCurrentProgress() {
-
-  const audio =
-    narrationRef.current;
-
-  if (!audio)
-    return;
-
-  if (!audio.duration)
-    return;
-
-  saveProgress(
-
-    chapter,
-
-    audio.currentTime,
-
-    audio.duration
-
-  );
-
-}
-
   //AUTO SAVE PROGRESS
 useEffect(() => {
 
@@ -784,22 +688,6 @@ useEffect(() => {
 
   const interval =
     setInterval(() => {
-
-      const progress =
-        Math.floor(
-
-          (
-            narrationRef.current
-              ?.currentTime
-
-            /
-
-            narrationRef.current
-              ?.duration
-
-          ) * 100
-
-        );
 
       saveProgress(
 
@@ -822,7 +710,7 @@ useEffect(() => {
 }, [
 
   chapter,
-  chaptersMap
+  status.duration
 ]);
 
 
@@ -846,20 +734,16 @@ useEffect(() => {
       handler
     );
 
-}, [
-
-  chapter,
-  chaptersMap
-]);
+}, [saveCurrentProgress]);
 
 
 
 
 
-//top right buttons 
+//top right buttons
 const topButtonClass = `
-  w-14
-  h-14
+  w-10 sm:w-14
+  h-10 sm:h-14
 
   rounded-full
 
@@ -874,7 +758,7 @@ const topButtonClass = `
   items-center
   justify-center
 
-  text-xl
+  text-sm sm:text-xl
 
   hover:scale-105
   hover:bg-white/10
@@ -905,14 +789,14 @@ const topButtonClass = `
 
   className="
     absolute
-    top-6
-    right-6
+    top-4 sm:top-6
+    right-4 sm:right-6
 
     z-50
 
     flex
     items-center
-    gap-3
+    gap-2 sm:gap-3
   "
 
 >
@@ -954,7 +838,7 @@ const topButtonClass = `
 
 </button>
   {/* previous */}
-  
+
    <button
 
   onClick={previousBackground}
@@ -968,7 +852,7 @@ const topButtonClass = `
 </button>
 
   {/* next */}
-  
+
      <button
 
   onClick={nextBackground}
@@ -1045,17 +929,26 @@ const topButtonClass = `
 </button>
 
 </div>
-    
 
 
-     
 
 
-   
+
+
+
 
       {/* SIDEBAR */}
 
-      <div className="relative">
+      <div className={`
+        fixed md:relative
+        top-0
+        left-0
+        h-full
+        z-50 md:z-auto
+        transition-all
+        duration-300
+        ${sidebarOpen ? "w-[280px] md:w-[320px]" : "w-0"}
+      `}>
 
   {
 
@@ -1201,26 +1094,28 @@ const topButtonClass = `
 
           {/* HEADER */}
 
-        
+
 
 
          <div className="
             absolute
-            top-6
-            left-8
+            top-4 sm:top-6
+            left-4 sm:left-8
             z-40
+            max-w-[calc(100%-150px)] sm:max-w-none
             ">
 
               <h1 className="
-                text-4xl
+                text-lg sm:text-2xl md:text-4xl
                 font-bold
+                truncate sm:whitespace-normal
               ">
                 {chaptersMap[chapter]?.title}
               </h1>
 
               <p className="
-                text-zinc-300
-                mt-1
+                text-xs sm:text-zinc-300
+                mt-0.5 sm:mt-1
               ">
                 Chapter {chapter}
               </p>
@@ -1288,6 +1183,17 @@ const topButtonClass = `
 
           {/* CONTROLS */}
 
+          {playerError && (
+            <div role="alert" className="mx-4 mb-3 rounded-lg bg-red-950/90 px-4 py-2 text-sm text-white">
+              {playerError}
+            </div>
+          )}
+          {preparing && (
+            <p role="status" className="mx-4 mb-3 text-sm text-white">
+              Preparing chapter {chapter}…
+
+            </p>
+          )}
           <Controls
           status={status}
 
@@ -1326,6 +1232,7 @@ const topButtonClass = `
       </div>
       <audio
   ref={narrationRef}
+  onError={() => setPlayerError("Chapter audio could not be loaded.")}
 />
 
     </div>

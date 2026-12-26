@@ -109,17 +109,19 @@ export default function Controls({
 
       <div className="
         flex
+        flex-col md:flex-row
         items-center
         justify-between
-          gap-6
-
+        gap-4 md:gap-6
       ">
 
         <div className="
-  flex
-  items-center
-  gap-3
-">
+          flex
+          flex-wrap
+          items-center
+          justify-center
+          gap-3
+        ">
 
   <button
 
@@ -293,10 +295,13 @@ export default function Controls({
 </div>
 
   <div className="
-  flex
-  items-center
-  gap-4
-">
+    flex
+    items-center
+    justify-center
+    gap-4
+    w-full md:w-auto
+    mt-2 md:mt-0
+  ">
 
   <span>
 
@@ -323,7 +328,7 @@ export default function Controls({
     }
 
     className="
-      w-[180px]
+      w-[100px] xs:w-[130px] sm:w-[180px]
     "
 
   />

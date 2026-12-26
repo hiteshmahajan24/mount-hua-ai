@@ -21,7 +21,7 @@ export default function SubtitleOverlay({
       ">
 
         <p className="
-          text-4xl
+          text-xl sm:text-2xl md:text-4xl
           font-semibold
           leading-relaxed
           text-white
@@ -110,91 +110,77 @@ export default function SubtitleOverlay({
       {/* PREVIOUS */}
 
       <div className="
-        min-h-[70px]
-
+        min-h-[40px] md:min-h-[70px]
         flex
         items-center
         justify-center
       ">
 
-        <p className="
-          text-3xl
+          <p className="
+            text-base sm:text-xl md:text-3xl
+            italic
+            text-zinc-300
+            opacity-50
+          ">
 
-          italic
+            {previousText}
 
-          text-zinc-300
-
-          opacity-50
-        ">
-
-          {previousText}
-
-        </p>
+          </p>
 
       </div>
 
       {/* CURRENT */}
 
       <div className="
-        min-h-[180px]
-
+        min-h-[100px] md:min-h-[180px]
         flex
         items-center
         justify-center
       ">
 
-        <p
+          <p
 
-          key={
-            subtitle?.start
-          }
+            key={
+              subtitle?.start
+            }
 
-          className="
-            text-5xl
+            className="
+              text-xl sm:text-2xl md:text-4xl
+              font-bold
+              leading-relaxed
+              text-white
+              drop-shadow-[0_4px_14px_rgba(0,0,0,1)]
+              transition-all
+              duration-500
+            "
 
-            font-bold
+          >
 
-            leading-relaxed
+            {currentText}
 
-            text-white
-
-            drop-shadow-[0_4px_14px_rgba(0,0,0,1)]
-
-            transition-all
-            duration-500
-          "
-
-        >
-
-          {currentText}
-
-        </p>
+          </p>
 
       </div>
 
       {/* NEXT */}
 
       <div className="
-        min-h-[70px]
-
+        min-h-[40px] md:min-h-[70px]
         flex
         items-center
         justify-center
       ">
 
-        <p className="
-          text-3xl
+          <p className="
+            text-base sm:text-xl md:text-3xl
+            italic
+            text-zinc-300
+            opacity-50
+          ">
 
-          italic
+            {nextText}
 
-          text-zinc-300
-
-          opacity-50
-        ">
-
-          {nextText}
-
-        </p>
+          </p>
 
       </div>
 

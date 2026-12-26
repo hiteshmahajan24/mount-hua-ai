@@ -1,131 +1,19 @@
-const STORAGE_KEY =
-  "mount_hua_progress";
-
-// ======================================
-// LOAD ALL
-// ======================================
-
-export function getProgressMap() {
-
-  const data =
-    localStorage.getItem(
-      STORAGE_KEY
-    );
-
-  return data
-    ? JSON.parse(data)
-    : {};
-
+import {pushProgress,catalogRow} from "./hostedApi";
+const STORAGE_KEY="mount_hua_progress";
+let map={};const pending=new Map(), lastPush=new Map();
+try{map=JSON.parse(localStorage.getItem(STORAGE_KEY)||"{}");}catch{}
+function persist(){localStorage.setItem(STORAGE_KEY,JSON.stringify(map));}
+export function hydrateCloudProgress(data){
+  const next={};
+  for(const row of data.chapters){const p=data.progress.positions[String(row.chapter)];if(p&&p.version===row.version)next[row.chapter]={time:p.seconds,duration:row.duration,progress:Math.floor(100*p.seconds/row.duration),updatedAt:p.updated*1000,version:row.version};if(map[row.chapter]?.version===row.version&&(!next[row.chapter]||map[row.chapter].updatedAt>next[row.chapter].updatedAt))next[row.chapter]=map[row.chapter];}
+  map=next;persist();
 }
-
-// ======================================
-// SAVE ONE CHAPTER
-// ======================================
-
-export function saveProgress(
-
-  chapter,
-
-  currentTime,
-
-  duration
-
-) {
-
-  if (!duration)
-    return;
-
-  const progressMap =
-    getProgressMap();
-
-  progressMap[chapter] = {
-
-    time:
-      currentTime,
-
-    duration,
-
-    progress:
-      Math.floor(
-        (
-          currentTime
-          /
-          duration
-        ) * 100
-      ),
-
-    updatedAt:
-      Date.now()
-
-  };
-
-  localStorage.setItem(
-
-    STORAGE_KEY,
-
-    JSON.stringify(
-      progressMap
-    )
-
-  );
-
-}
-
-// ======================================
-// GET CHAPTER
-// ======================================
-
-export function getChapterProgress(
-  chapter
-) {
-
-  const progressMap =
-    getProgressMap();
-
-  return (
-
-    progressMap[
-      chapter
-    ]
-
-    ||
-
-    null
-
-  );
-
-}
-
-// ======================================
-// CONTINUE WATCHING
-// ======================================
-
-export function getContinueWatching() {
-
-  const progressMap =
-    getProgressMap();
-
-  return Object.entries(
-    progressMap
-  )
-
-  .map(([chapter, data]) => ({
-
-    chapter:
-      Number(chapter),
-
-    ...data
-
-  }))
-
-  .sort(
-    (a, b) =>
-
-      b.updatedAt -
-      a.updatedAt
-
-  )
-
-  .slice(0, 10);
-
+export function getProgressMap(){return map;}
+export function getChapterProgress(chapter){return map[chapter]||null;}
+export function getContinueWatching(){return Object.entries(map).map(([chapter,data])=>({chapter:Number(chapter),...data})).sort((a,b)=>b.updatedAt-a.updatedAt).slice(0,10);}
+export function saveProgress(chapter,currentTime,duration,force=false){
+  if(!Number.isFinite(duration)||duration<=0||!Number.isFinite(currentTime))return;
+  const time=Math.max(0,Math.min(duration,currentTime));map[chapter]={...map[chapter],time,duration,progress:Math.floor(time/duration*100),updatedAt:Date.now(),version:catalogRow(chapter)?.version};persist();
+  pending.set(chapter,time);
+  if(force||Date.now()-(lastPush.get(chapter)||0)>30000){lastPush.set(chapter,Date.now());const seconds=pending.get(chapter);pending.delete(chapter);void pushProgress(chapter,seconds).catch(()=>{pending.set(chapter,seconds);lastPush.delete(chapter);});}
 }

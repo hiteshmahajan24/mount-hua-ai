@@ -11,10 +11,7 @@ export default function Sidebar({
 
 }) {
 
-  const chapters = Array.from(
-    { length: 989 },
-    (_, i) => 285 + i
-  );
+  const chapters=Object.keys(chaptersMap).map(Number).sort((a,b)=>a-b);
 
   const filtered = chapters.filter(
 
@@ -29,7 +26,7 @@ export default function Sidebar({
   return (
 
     <div className="
-      w-[320px]
+      w-full
       h-full
       bg-zinc-950
       border-r
@@ -37,8 +34,9 @@ export default function Sidebar({
       p-6
       flex
       flex-col
+      shadow-2xl md:shadow-none
     ">
-      
+
 
       {/* HEADER */}
 
@@ -116,7 +114,7 @@ export default function Sidebar({
 
       />
 
-<div className="
+      <div className="
   mb-6
 
   p-4
@@ -129,7 +127,7 @@ export default function Sidebar({
   border-cyan-500/30
 ">
 
-  <p className="
+        <p className="
     text-xs
     uppercase
     tracking-widest
@@ -139,40 +137,40 @@ export default function Sidebar({
     mb-2
   ">
 
-    Now Playing
+          Now Playing
 
-  </p>
+        </p>
 
-  <h2 className="
+        <h2 className="
     text-lg
     font-bold
   ">
 
-    Chapter {chapter}
+          Chapter {chapter}
 
-  </h2>
+        </h2>
 
-  <p className="
+        <p className="
     text-zinc-300
     text-sm
     mt-1
   ">
 
-    {
+          {
 
-      chaptersMap[
-        chapter
-      ]?.title
+            chaptersMap[
+              chapter
+            ]?.title
 
-      ||
+            ||
 
-      "Loading..."
+            "Loading..."
 
-    }
+          }
 
-  </p>
+        </p>
 
-</div>
+      </div>
       {/* CHAPTERS */}
 
       <div className="
@@ -198,8 +196,7 @@ export default function Sidebar({
               transition-all
               border
 
-              ${
-                chapter === c
+              ${chapter === c
 
                 ?
 
