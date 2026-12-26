@@ -1,0 +1,40 @@
+// The server exposes only approved, rendition-bound image timing. Keep this
+// validation independent of React so wrong chapters/URLs can be tested cheaply.
+export function validateStoryArt(data, chapter, version) {
+  if (!data || !Number.isInteger(chapter) || chapter < 1 || chapter > 999999 ||
+      !/^[a-f0-9]{32}$/.test(version) || data.chapter !== chapter ||
+      data.audio_version !== version || data.state !== 'ready' ||
+      !/^[a-f0-9]{32}$/.test(data.art_revision) ||
+      !Array.isArray(data.scenes) || !data.scenes.length) return null;
+  const prefix = `/art/${chapter}/${version}/${data.art_revision}/`;
+  let previousEnd = null;
+  for (const [index, scene] of data.scenes.entries()) {
+    const id = `scene-${String(index + 1).padStart(3, '0')}`;
+    if (!scene || scene.id !== id || scene.url !== `${prefix}${id}.webp` ||
+        !Number.isFinite(scene.start) || !Number.isFinite(scene.end) ||
+        scene.start < 0 || scene.end <= scene.start || scene.end > 3600 ||
+        (previousEnd !== null && scene.start !== previousEnd)) return null;
+    previousEnd = scene.end;
+  }
+  return data;
+}
+
+export function sceneAt(manifest, time) {
+  if (!manifest || !Number.isFinite(time)) return null;
+  // Half-open intervals prevent showing the previous scene at a cue boundary.
+  return manifest.scenes.find(scene => time >= scene.start && time < scene.end) ?? null;
+}
+
+export function matchesNarration(audio, chapter, version) {
+  return Boolean(audio && audio.readyState > 0 && !audio.ended && !audio.error &&
+    audio.getAttribute('src') === `/media/${chapter}/${version}/audio.mp3`);
+}
+
+export async function loadStoryArt(chapter, version, signal) {
+  if (!Number.isInteger(chapter) || !/^[a-f0-9]{32}$/.test(version)) return null;
+  const response = await fetch(`/api/art/${chapter}/${version}`, {
+    signal, cache:'no-store', credentials:'same-origin'
+  });
+  if (!response.ok) return null;
+  return validateStoryArt(await response.json(), chapter, version);
+}

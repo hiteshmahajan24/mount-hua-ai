@@ -138,7 +138,7 @@ READER_HTML='''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="
 STYLE='''*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 85% 0%,#365653 0%,#17292e 35%,#111d24 72%);color:#eef3ef;font:16px/1.6 system-ui,sans-serif}main{max-width:800px;margin:auto;padding:clamp(20px,5vw,60px)}header{display:flex;align-items:center;justify-content:space-between;gap:16px}h1{font:clamp(38px,8vw,65px)/1.1 Georgia,serif;margin:.2em 0}.eyebrow{letter-spacing:.18em;color:#b5cec1;font-size:12px}section{margin:35px 0;background:#1c3038;border:1px solid #39545c;padding:24px;border-radius:12px}label{display:block}select,audio{display:block;width:100%;margin:12px 0;border-radius:6px}select,button{font:inherit;padding:10px;color:#102327;background:#c4e3d5;border:0;border-radius:6px}a{color:#bdebdc;margin-right:18px}pre{white-space:pre-wrap;font:16px/1.7 Georgia,serif}#notice{min-height:1.6em;color:#e4ce99}button{cursor:pointer}.controls{display:flex;gap:12px;flex-wrap:wrap;align-items:center}.controls select{display:inline-block;width:auto;margin:0}.controls label{display:flex;align-items:center;gap:7px}.controls button:disabled{opacity:.45;cursor:default}#subtitle{min-height:3em;font-size:19px;text-align:center;color:#dcebe6}button,select{min-height:48px}button:focus-visible,select:focus-visible{outline:3px solid #e2c08d;outline-offset:3px}pre{overflow-wrap:anywhere}.controls{min-width:0}section{min-width:0}@media(max-width:520px){main{padding:18px}header{align-items:flex-start;flex-wrap:wrap}header h1{font-size:42px}section{margin:18px 0;padding:15px}.controls{gap:8px}.controls button{flex:1 1 120px}.controls label{flex-wrap:wrap}#subtitle{font-size:17px}.links{display:flex;flex-wrap:wrap;gap:8px}}'''
 JS='''(()=>{let csrf='',rows=[],progress={},selected=null,last=0,busy=false,ready=false,cues=[];const $=id=>document.getElementById(id),p=$('player');async function api(path,options={}){const r=await fetch(path,{...options,headers:{...(options.headers||{}),'X-CSRF-Token':csrf}});if(!r.ok)throw Error(r.status===401?'Session expired. Sign in again.':'Private storage unavailable. Retry shortly.');return r.json();}function msg(v){$('notice').textContent=v}function nav(){const i=rows.indexOf(selected);$('previous').disabled=i<=0;$('next').disabled=i<0||i>=rows.length-1}function captions(){if(!$('subtitleToggle').checked){$('subtitle').textContent='';return}const cue=cues.find(c=>p.currentTime>=c.start&&p.currentTime<c.end);$('subtitle').textContent=cue?`${cue.speaker||''}${cue.speaker?': ':''}${cue.text||''}`:''}async function choose(id){const row=rows.find(x=>String(x.chapter)===String(id));if(!row)return;ready=false;last=0;selected=row;cues=[];captions();$('chapters').value=row.chapter;nav();const base=`/media/${row.chapter}/${row.version}`;p.src=base+'/audio.mp3';$('captions').href=base+'/captions.srt';$('captions').hidden=false;$('source').hidden=!row.source_text_authorized;$('source').href=base+'/source.txt';$('readtext').textContent='';msg('Loading verified chapter…');try{const r=await fetch(base+'/timestamps.json');if(r.ok&&selected===row){const data=await r.json();if(selected===row&&Array.isArray(data))cues=data.filter(c=>Number.isFinite(c.start)&&Number.isFinite(c.end)&&typeof c.text==='string');}}catch{}if(row.source_text_authorized){try{const r=await fetch(base+'/source.txt');if(r.ok&&selected===row){const text=await r.text();if(selected===row)$('readtext').textContent=text}}catch{}}}p.addEventListener('loadedmetadata',()=>{const saved=selected&&progress[String(selected.chapter)];if(saved&&saved.version===selected.version&&saved.seconds<=p.duration)p.currentTime=saved.seconds;p.playbackRate=Number($('speed').value);ready=true;msg('Ready to play');});p.addEventListener('error',()=>{ready=false;msg('Chapter unavailable. Retry when private storage returns.')});async function save(force=false){if(!ready||!selected||!Number.isFinite(p.currentTime)||busy||!force&&Date.now()-last<30000)return;busy=true;const row=selected;try{const data=await api('/api/progress',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chapter:row.chapter,version:row.version,seconds:p.currentTime})});progress=data.positions;last=Date.now();}catch(e){msg('Progress not saved. '+e.message)}finally{busy=false}}async function go(id){await save(true);p.pause();await choose(id)}p.addEventListener('timeupdate',()=>{captions();if(!p.paused)void save()});p.addEventListener('pause',()=>void save(true));p.addEventListener('ended',()=>void save(true));$('chapters').addEventListener('change',e=>go(e.target.value));$('previous').addEventListener('click',()=>{const row=rows[rows.indexOf(selected)-1];if(row)void go(row.chapter)});$('next').addEventListener('click',()=>{const row=rows[rows.indexOf(selected)+1];if(row)void go(row.chapter)});$('speed').addEventListener('change',()=>{p.playbackRate=Number($('speed').value)});$('subtitleToggle').addEventListener('change',captions);$('logout').addEventListener('click',async()=>{try{const r=await fetch('/logout',{method:'POST',headers:{'X-CSRF-Token':csrf}});if(!r.ok)throw Error('Sign-out failed. Retry.');location.href='/login'}catch(e){msg(e.message)}});(async()=>{try{const d=await api('/api/catalog');csrf=d.csrf;rows=d.chapters;progress=d.progress.positions;$('chapters').replaceChildren();for(const row of rows){const o=document.createElement('option');o.value=row.chapter;o.textContent=row.title;$('chapters').append(o)}if(!rows.length){nav();msg('No verified chapters have been published to your private catalog yet.');return}const first=rows.find(x=>String(x.chapter)===d.progress.current)||rows[0];await choose(first.chapter)}catch(e){nav();msg(e.message)}})();})();'''
 
-def create_app(config=None,reader=None,frontend=None,theme=None):
+def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
     frontend=Path(frontend).resolve() if frontend is not None else None
     if frontend is not None and not (frontend/"index.html").is_file():return create_app()
     app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None,debug=False)
@@ -199,6 +199,36 @@ def create_app(config=None,reader=None,frontend=None,theme=None):
         from hosted_theme import NAMES
         if theme is None or name not in NAMES or name not in theme.records:raise HTTPException(404)
         return FileResponse(theme.resolve(name),media_type=NAMES[name])
+    # Optional story art remains independent of audio and theme. No art provider
+    # is configured by default and there is no public art/static directory.
+    def verified_story_art(chapter,version):
+        from hosted_story_art import validate_manifest,asset_bytes,MAX_CUE_BYTES,ArtError
+        reader.entry(chapter,version)
+        if art is None:return None
+        try:
+            manifest=art.get_manifest(chapter,version)
+            if manifest is None:return None
+            path,lease=reader.lease(chapter,version,'timestamps.json')
+            try:
+                with path.open('rb') as stream:blob=stream.read(MAX_CUE_BYTES+1)
+            finally:lease.__exit__(None,None,None)
+            verified=validate_manifest(manifest,chapter,version,blob)
+            # No partially published art: every scene must have verified bytes.
+            for scene in verified['scenes']:asset_bytes(art,verified,scene['id'])
+            return verified
+        except (ArtError,ArchiveError,OSError):return None
+    @app.get('/api/art/{chapter}/{version}')
+    def story_art_index(chapter:int,version:str):
+        from hosted_story_art import public_manifest
+        verified=verified_story_art(chapter,version)
+        return public_manifest(verified) if verified else {'chapter':chapter,'audio_version':version,'state':'not_ready','scenes':[]}
+    @app.api_route('/art/{chapter}/{version}/{revision}/{scene_id}.webp',methods=['GET','HEAD'])
+    def story_art_asset(chapter:int,version:str,revision:str,scene_id:str):
+        from hosted_story_art import asset_bytes,ArtError
+        verified=verified_story_art(chapter,version)
+        if not verified or verified['art_revision']!=revision:raise HTTPException(404,'Approved story art unavailable')
+        try:return Response(asset_bytes(art,verified,scene_id),media_type='image/webp')
+        except (ArtError,ArchiveError,OSError):raise HTTPException(404,'Approved story art unavailable') from None
     @app.get('/api/catalog')
     def catalog(request:Request):
         rows=reader.catalog()['chapters'];progress=reader.store.progress()

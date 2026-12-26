@@ -21,6 +21,7 @@ import bg5 from "../assets/player/player_bg_training.jpg";
 import { useEffect, useEffectEvent, useLayoutEffect, useState } from "react";
 
 import BackgroundVideo from "../components/BackgroundVideo";
+import StoryArtLayer from "../components/StoryArtLayer";
 import SubtitleOverlay from "../components/SubtitleOverlay";
 import Controls from "../components/Controls";
 import Sidebar from "../components/Sidebar";
@@ -116,6 +117,16 @@ const [chaptersMap, setChaptersMap] =
 
   const [timestamps, setTimestamps] =
   useState([]);
+
+  const [storyArtEnabled, setStoryArtEnabled] = useState(() => localStorage.getItem("mount_hua_story_art") === "true");
+  const [storyRendition, setStoryRendition] = useState(null);
+  const [storyArtStatus, setStoryArtStatus] = useState("loading");
+  function toggleStoryArt() {
+    const enabled = !storyArtEnabled;
+    localStorage.setItem("mount_hua_story_art", String(enabled));
+    setStoryArtEnabled(enabled);
+  }
+  const activeStory = storyArtEnabled && storyRendition?.chapter === chapter ? storyRendition : null;
 
   const [playerError, setPlayerError] = useState("");
   const [preparing, setPreparing] = useState(false);
@@ -353,6 +364,7 @@ useEffect(() => {
     preparingRef.current = false;
     shouldAutoPlayRef.current = false;
     playbackClaim.current = data.claim;
+    setStoryRendition(null);
     setPreparing(false);
     setStatus(prev => ({...prev,playing:false,paused:true}));
   };
@@ -413,6 +425,7 @@ function changeChapter(newChapter) {
   setCurrentSubtitle(null);
   setCurrentSubtitleIndex(-1);
   setTimestamps([]);
+  setStoryRendition(null);
   setPlayerError('');
   setChapter(newChapter);
 }
@@ -471,6 +484,7 @@ async function togglePlayback() {
   }
   claimPlayback();
   const token = lifecycle.begin(audio);
+  setStoryRendition(null);
   preparingRef.current = true;
   setPreparing(true);
   const current = () => lifecycle.isCurrent(token) && narrationRef.current === audio;
@@ -497,6 +511,7 @@ async function togglePlayback() {
       if (!savedTime) savedTime = getChapterProgress(chapter)?.time || 0;
       if (savedTime > 0 && savedTime < audio.duration) audio.currentTime = savedTime;
       loadedChapter.current = chapter;
+      setStoryRendition({ chapter, version: data.version });
       try { await audio.play(); }
       catch { if (current()) setPlayerError('Playback was blocked. Press play again to retry.'); }
       finally {finish();}
@@ -958,6 +973,14 @@ const topButtonClass = `
 
 }
 
+        {activeStory && <StoryArtLayer
+          key={`${activeStory.chapter}:${activeStory.version}`}
+          chapter={activeStory.chapter}
+          version={activeStory.version}
+          audioRef={narrationRef}
+          onStatus={setStoryArtStatus}
+        />}
+
         <div
 
           className={`
@@ -1073,6 +1096,15 @@ const topButtonClass = `
           </div>
 
           {/* CONTROLS */}
+
+          <div className="mx-4 mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-white/80">
+            <button type="button" aria-pressed={storyArtEnabled} onClick={toggleStoryArt}
+              className={`rounded-lg border px-3 py-1.5 font-semibold ${storyArtEnabled ? 'border-cyan-300 bg-cyan-900/70 text-white' : 'border-white/25 bg-black/60'}`}>
+              Story art: {storyArtEnabled ? 'ON' : 'OFF'}
+            </button>
+            {storyArtEnabled && <span role="status">{!activeStory ? 'Waiting for chapter audio' :
+              ({loading:'Checking approved illustrations',loading_image:'Loading illustration',ready:'Synced to chapter audio',not_ready:'No approved art yet - original background',image_unavailable:'Image unavailable - original background'}[storyArtStatus] || 'Original background')}</span>}
+          </div>
 
           {playerError && (
             <div role="alert" className="mx-4 mb-3 rounded-lg bg-red-950/90 px-4 py-2 text-sm text-white">
