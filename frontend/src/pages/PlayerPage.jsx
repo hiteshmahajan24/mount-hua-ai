@@ -18,7 +18,7 @@ import bg3 from "../assets/player/player_bg_night.jpg";
 import bg4 from "../assets/player/player_bg_blossoms.jpg";
 import bg5 from "../assets/player/player_bg_training.jpg";
 
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useState } from "react";
 
 import BackgroundVideo from "../components/BackgroundVideo";
 import SubtitleOverlay from "../components/SubtitleOverlay";
@@ -29,6 +29,7 @@ from "../components/AudioContext";
 
 
 import { prepareChapter,loadWindow } from "../utils/hostedApi";
+import { NarrationLifecycle } from "../utils/narrationLifecycle";
 import { loadChapters }
 from "../utils/chapters";
 
@@ -60,6 +61,10 @@ const [backgroundIndex, setBackgroundIndex] =
   useState(() => Number(localStorage.getItem("backgroundIndex")) || 0);
 
   const narrationRef = useRef(null);
+  const lifecycleRef = useRef(null);
+  if (!lifecycleRef.current) lifecycleRef.current = new NarrationLifecycle();
+  const playbackClaim = useRef(null);
+  const channelRef = useRef(null);
   const playerRef = useRef(null);
 
   const [sidebarOpen, setSidebarOpen] =
@@ -144,7 +149,7 @@ const shouldAutoPlayRef =
 
 const saveCurrentProgress = useCallback(() => {
   const audio = narrationRef.current;
-  if (audio && audio.duration) {
+  if (audio && loadedChapter.current === chapter && audio.duration) {
     saveProgress(chapter, audio.currentTime, audio.duration,true);
   }
 }, [chapter]);
@@ -261,30 +266,17 @@ useEffect(() => {
 }, [timestamps]);
 
 
+const automaticAdvance = useEffectEvent(() => {
+  if (!autoNext) return;
+  const next=Object.keys(chaptersMap).map(Number).sort((a,b)=>a-b).find(c=>c>chapter);
+  if(next)changeChapter(next);
+});
 useEffect(() => {
-
-  const audio =
-    narrationRef.current;
-
-  if (!audio)
-    return;
-
-  audio.onended = () => {
-
-    saveCurrentProgress();
-
-    if (autoNext) {
-
-      shouldAutoPlayRef.current =
-      true;
-
-      const next=Object.keys(chaptersMap).map(Number).sort((a,b)=>a-b).find(c=>c>chapter);if(next)setChapter(next);
-
-    }
-
-  };
-
-}, [autoNext, saveCurrentProgress, chapter, chaptersMap]);
+  const audio = narrationRef.current;
+  if (!audio) return;
+  audio.onended = () => {saveCurrentProgress();automaticAdvance();};
+  return () => { audio.onended = null; };
+}, [saveCurrentProgress]);
 
 
 useEffect(() => {
@@ -312,62 +304,66 @@ useEffect(() => {
 
 }, []);
 
-useEffect(() => {
-
-  const audio =
-    narrationRef.current;
-
-  if (!audio)
-    return;
-
-  audio.pause();
-
-  loadedChapter.current=null;
-  audio.removeAttribute("src");
-
-  audio.load();
-
-  setStatus(prev => ({
-
-    ...prev,
-
-    current_time: 0,
-    duration: 0,
-
-    playing: false,
-    paused: true
-
-  }));
-
-  setCurrentSubtitle(null);
-
-  setCurrentSubtitleIndex(-1);
-
-  setTimestamps([]);
-
+// Capture the real media element for cleanup on route exit, not the ref
+// after React has detached it. Layout cleanup invalidates fetch/metadata first.
+useLayoutEffect(() => {
+  const audio = narrationRef.current;
+  const lifecycle = lifecycleRef.current;
+  if (!audio) return;
+  lifecycle.stop();
+  loadedChapter.current = null;
+  preparingRef.current = false;
+  const release = () => {
+    if (loadedChapter.current === chapter && Number.isFinite(audio.duration) && audio.duration > 0) {
+      saveProgress(chapter, audio.currentTime, audio.duration, true);
+    }
+    lifecycle.stop();
+    audio.onloadedmetadata = null;
+    audio.pause();
+    loadedChapter.current = null;
+    preparingRef.current = false;
+  };
+  window.addEventListener('pagehide', release);
+  return () => { window.removeEventListener('pagehide', release); release(); };
 }, [chapter]);
 
 useEffect(() => {
-
-  if (
-
-    shouldAutoPlayRef.current
-
-  ) {
-
-    shouldAutoPlayRef.current =
-      false;
-
-    setTimeout(() => {
-
-      playRequestedChapter();
-
-    }, 200);
-
-  }
-
+  if (!shouldAutoPlayRef.current) return;
+  const timer = setTimeout(() => {
+    if (!shouldAutoPlayRef.current) return;
+    shouldAutoPlayRef.current = false;
+    playRequestedChapter();
+  }, 200);
+  return () => clearTimeout(timer);
 }, [chapter]);
 
+// Same-origin tabs should never narrate different chapters simultaneously.
+useEffect(() => {
+  if (typeof BroadcastChannel === 'undefined') return;
+  const channel = new BroadcastChannel('mount-hua-narration');
+  channelRef.current = channel;
+  channel.onmessage = ({data}) => {
+    if (data?.type !== 'claim' || typeof data.claim !== 'string') return;
+    if (playbackClaim.current && data.claim <= playbackClaim.current) return;
+    const audio = narrationRef.current;
+    if (!audio) return;
+    saveCurrentProgress();
+    lifecycleRef.current.stop();
+    loadedChapter.current = null;
+    preparingRef.current = false;
+    shouldAutoPlayRef.current = false;
+    playbackClaim.current = data.claim;
+    setPreparing(false);
+    setStatus(prev => ({...prev,playing:false,paused:true}));
+  };
+  return () => { channel.close(); if (channelRef.current === channel) channelRef.current = null; };
+}, [saveCurrentProgress]);
+
+function claimPlayback() {
+  const claim = `${Date.now().toString().padStart(13,'0')}-${Math.random().toString(36).slice(2)}`;
+  playbackClaim.current = claim;
+  channelRef.current?.postMessage({type:'claim',claim});
+}
 
 function nextBackground() {
 
@@ -406,49 +402,19 @@ function previousBackground() {
 }
 
 function changeChapter(newChapter) {
-  if(preparingRef.current || !chaptersMap[newChapter])return;
-
-  const audio =
-    narrationRef.current;
-
-  if (
-
-    audio
-
-    &&
-
-    audio.duration > 0
-
-  ) {
-
-   const duration =
-  narrationRef.current
-    ?.duration || 0;
-
-if (!duration)
-  return;
-
-   saveProgress(
-
-  chapter,
-
-  narrationRef.current
-    ?.currentTime || 0,
-
-  narrationRef.current
-    ?.duration || 0
-
-);
-
-  }
-
-  shouldAutoPlayRef.current =
-  true;
-
-  setChapter(
-    newChapter
-  );
-
+  if (newChapter === chapter || !chaptersMap[newChapter]) return;
+  saveCurrentProgress();
+  lifecycleRef.current.stop();
+  loadedChapter.current = null;
+  preparingRef.current = false;
+  shouldAutoPlayRef.current = true;
+  setPreparing(false);
+  setStatus(prev => ({...prev,current_time:0,duration:0,playing:false,paused:true}));
+  setCurrentSubtitle(null);
+  setCurrentSubtitleIndex(-1);
+  setTimestamps([]);
+  setPlayerError('');
+  setChapter(newChapter);
 }
 
 function previousChapter(){const prev=Object.keys(chaptersMap).map(Number).sort((a,b)=>b-a).find(c=>c<chapter);if(prev)changeChapter(prev);}
@@ -491,135 +457,57 @@ function toggleFullscreen() {
 async function togglePlayback() {
   if (preparingRef.current) return;
   saveCurrentProgress();
-  setPlayerError("");
-
+  setPlayerError('');
   const audio = narrationRef.current;
-
-  if (!audio)
+  if (!audio) return;
+  const lifecycle = lifecycleRef.current;
+  if (loadedChapter.current === chapter && audio.getAttribute('src')) {
+    if (!audio.paused) { audio.pause(); return; }
+    claimPlayback();
+    const token = lifecycle.current;
+    try {await audio.play();}
+    catch {if (token && lifecycle.isCurrent(token)) setPlayerError('Playback was blocked. Press play again to retry.');}
     return;
-
-  // Same chapter already loaded
-
-  if (
-
-  loadedChapter.current === chapter && !!audio.getAttribute("src")
-
-) {
-
-    if (audio.paused) {
-      try {
-        await audio.play();
-      } catch {
-        setPlayerError("Playback was blocked. Press play again to retry.");
-      }
-    } else
-      audio.pause();
-
-    return;
-
   }
-
-
-
-  // New chapter selected
-
+  claimPlayback();
+  const token = lifecycle.begin(audio);
   preparingRef.current = true;
   setPreparing(true);
-
+  const current = () => lifecycle.isCurrent(token) && narrationRef.current === audio;
+  const finish = () => {if (current()) {preparingRef.current=false;setPreparing(false);}};
   try {
-    const data = await prepareChapter(chapter);
-
-    const subtitleRes = await fetch(API + data.timestamps_url);
-    if (!subtitleRes.ok) throw new Error("Subtitles could not be loaded.");
+    const data = await prepareChapter(chapter,{signal:token.signal});
+    if (!current()) return;
+    const subtitleRes = await fetch(API + data.timestamps_url,{signal:token.signal});
+    if (!current()) return;
+    if (!subtitleRes.ok) throw new Error('Subtitles could not be loaded.');
     const subtitleData = await subtitleRes.json();
-    if (!Array.isArray(subtitleData)) throw new Error("Subtitle data is invalid.");
+    if (!current()) return;
+    if (!Array.isArray(subtitleData)) throw new Error('Subtitle data is invalid.');
     setTimestamps(subtitleData);
-    loadedChapter.current=chapter;
+    // Register before assigning src; a warm cache can emit metadata immediately.
+    audio.onloadedmetadata = async () => {
+      if (!current()) return;
+      audio.onloadedmetadata = null;
+      let savedTime = 0;
+      if (firstLoadRef.current) {
+        savedTime = Number(searchParams.get('time')) || 0;
+        firstLoadRef.current = false;
+      }
+      if (!savedTime) savedTime = getChapterProgress(chapter)?.time || 0;
+      if (savedTime > 0 && savedTime < audio.duration) audio.currentTime = savedTime;
+      loadedChapter.current = chapter;
+      try { await audio.play(); }
+      catch { if (current()) setPlayerError('Playback was blocked. Press play again to retry.'); }
+      finally {finish();}
+    };
     audio.src = API + data.audio_url;
   } catch (error) {
-    setPlayerError(error instanceof TypeError
-      ? "Could not retrieve the private chapter. Please retry."
-      : error.message);
-    return;
-  } finally {
-
-    preparingRef.current = false;
-    setPreparing(false);
-
+    if (!current()) return;
+    setPlayerError(error instanceof TypeError ? 'Could not retrieve the private chapter. Please retry.' : error.message);
+    finish();
   }
-
-audio.onloadedmetadata =
-async () => {
-
-  let savedTime = 0;
-
-  if (
-
-    firstLoadRef.current
-
-  ) {
-
-    savedTime =
-      Number(
-
-        searchParams.get(
-          "time"
-        )
-
-      ) || 0;
-
-    firstLoadRef.current =
-      false;
-
-  }
-
-  if (!savedTime) {
-
-    const saved =
-      getChapterProgress(
-        chapter
-      );
-
-    savedTime =
-      saved?.time || 0;
-
-    console.log(
-      "RESTORE:",
-      saved
-    );
-
-  }
-
-  if (
-
-    savedTime > 0
-
-    &&
-
-    savedTime < audio.duration
-
-  ) {
-
-    audio.currentTime =
-      savedTime;
-
-      console.log(
-        "AFTER SEEK:",
-        audio.currentTime
-      );
-
-  }
-
-  try {
-    await audio.play();
-  } catch {
-    setPlayerError("Playback was blocked. Press play again to retry.");
-  }
-
-};
-  }
-
-
+}
 
   // ========================================
   // SEEK
@@ -691,6 +579,7 @@ useEffect(() => {
   const interval =
     setInterval(() => {
 
+      if (loadedChapter.current !== chapter) return;
       saveProgress(
 
   chapter,
@@ -1249,7 +1138,7 @@ const topButtonClass = `
       </div>
       <audio
   ref={narrationRef}
-  onError={() => setPlayerError("Chapter audio could not be loaded.")}
+  onError={() => {if(lifecycleRef.current.current){preparingRef.current=false;setPreparing(false);setPlayerError("Chapter audio could not be loaded.");}}}
 />
 
     </div>

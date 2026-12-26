@@ -8,9 +8,9 @@ export async function loadCatalog({signal}={}) {
   catalog=data;csrf=data.csrf;return data;
 }
 export function catalogRow(chapter){return catalog?.chapters?.find(c=>c.chapter===Number(chapter));}
-export async function prepareChapter(chapter){
-  const data=await loadCatalog();const row=data.chapters.find(c=>c.chapter===Number(chapter));
-  if(!row){const result=await requestRender(chapter);throw Error(result.state==="source_unanalyzed"?"Source is stored but analysis is not ready.":result.state==="source_missing"?"Source is not available.":"Chapter queued for Colab rendering. Check progress below and play when ready.");}
+export async function prepareChapter(chapter,{signal}={}){
+  const data=await loadCatalog({signal});const row=data.chapters.find(c=>c.chapter===Number(chapter));
+  if(!row){const result=await requestRender(chapter,{signal});throw Error(result.state==="source_unanalyzed"?"Source is stored but analysis is not ready.":result.state==="source_missing"?"Source is not available.":"Chapter queued for Colab rendering. Check progress below and play when ready.");}
   const base="/media/"+row.chapter+"/"+row.version;
   return {version:row.version,audio_url:base+"/audio.mp3",timestamps_url:base+"/timestamps.json"};
 }
@@ -26,6 +26,6 @@ export async function signOut(){
   if(!r.ok)throw Error("Sign out failed");location.assign("/login");
 }
 
-export async function requestRender(chapter){if(!csrf)await loadCatalog();const r=await fetch("/api/render/"+Number(chapter),{method:"POST",credentials:"same-origin",headers:{"X-CSRF-Token":csrf}});if(!r.ok)throw Error("Remote render worker unavailable. Try again later.");return r.json();}
+export async function requestRender(chapter,{signal}={}){if(!csrf)await loadCatalog({signal});const r=await fetch("/api/render/"+Number(chapter),{signal,method:"POST",credentials:"same-origin",headers:{"X-CSRF-Token":csrf}});if(!r.ok)throw Error("Remote render worker unavailable. Try again later.");return r.json();}
 export async function loadWindow(chapter){const r=await fetch("/api/window/"+Number(chapter),{cache:"no-store",credentials:"same-origin"});if(!r.ok)throw Error("Window status unavailable");return r.json();}
-export async function loadSourceIndex(signal){try{const r=await fetch("/api/source-index",{signal,credentials:"same-origin",cache:"no-store"});if(r.ok)return (await r.json()).chapters||[];}catch{}return [];}
+export async function loadSourceIndex(signal){try{const r=await fetch("/api/source-index",{signal,credentials:"same-origin",cache:"no-store"});if(r.ok)return (await r.json()).chapters||[];}catch{/* The optional source index may be unavailable; rendered chapters still work. */}return [];}

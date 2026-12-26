@@ -1,7 +1,7 @@
 import {pushProgress,catalogRow} from "./hostedApi";
 const STORAGE_KEY="mount_hua_progress";
 let map={};const pending=new Map(), lastPush=new Map();
-try{map=JSON.parse(localStorage.getItem(STORAGE_KEY)||"{}");}catch{}
+try{map=JSON.parse(localStorage.getItem(STORAGE_KEY)||"{}");}catch{/* Invalid or unavailable local storage starts with an empty map. */}
 function persist(){localStorage.setItem(STORAGE_KEY,JSON.stringify(map));}
 export function hydrateCloudProgress(data){
   const next={};
