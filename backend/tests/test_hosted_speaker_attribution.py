@@ -95,5 +95,11 @@ class TestSpeakerAttribution(unittest.TestCase):
         self.assertEqual(a.render_plan(1),[old('Alice','Wait.')])
         self.assertTrue(a.review_summary(1)['legacy_fallback'])
         self.assertEqual(a.review_summary(1)['unresolved'],1)
+
+    def test_known_site_footer_is_not_narrated(self):
+        raw='Alice said, “Wait.”\\n\\nReturn of the Mount Hua Sect\\n\\nSupported formats: .png, .jpg, .jpeg, .webp, .gifAllowed hosts: postimg.cc, imgur.com\\n\\nHelp us keep the community safe\\n\\nThis action cannot be undone\\n\\nAre you sure you want to delete this comment? This will permanently remove the comment and all its replies if any.'.replace('\\n','\n')
+        plan=archive(raw,[old('Alice','Wait.')]).plan(1)
+        self.assertFalse(any('Supported formats' in x['text'] for x in plan))
+        self.assertFalse(any('Return of the Mount Hua Sect' in x['text'] for x in plan))
 if __name__=='__main__':unittest.main()
 

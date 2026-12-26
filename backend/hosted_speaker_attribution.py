@@ -13,6 +13,12 @@ from services.private_archive import ArchiveError
 NARRATOR='narrator'
 UNKNOWN='Unknown speaker'
 HEADER='Tap the text to show or hide reading controls.'
+# Exact site chrome copied into existing authorized text files. Exclude only
+# this complete terminal UI signature, never a similar story sentence.
+FOOTER=('Return of the Mount Hua Sect\n\n'
+        'Supported formats: .png, .jpg, .jpeg, .webp, .gifAllowed hosts: postimg.cc, imgur.com\n\n'
+        'Help us keep the community safe\n\nThis action cannot be undone\n\n'
+        'Are you sure you want to delete this comment? This will permanently remove the comment and all its replies if any.')
 ALIASES={
     'cheongmyeong':'Chung Myung','cheong myeong':'Chung Myung',
     'chungmyung':'Chung Myung','chung myung':'Chung Myung',
@@ -61,6 +67,10 @@ def story_start(raw):
     m=re.match(r'^\s*'+re.escape(HEADER)+r'\s*',raw)
     return m.end() if m else 0
 
+def story_end(raw):
+    tail=raw.rstrip()
+    return len(tail)-len(FOOTER) if tail.endswith(FOOTER) else len(raw)
+
 def trim_span(raw,start,end):
     while start<end and raw[start].isspace():start+=1
     while start<end and raw[end-1].isspace():end-=1
@@ -68,10 +78,10 @@ def trim_span(raw,start,end):
 
 def partition(raw):
     """Quote spans, then exact narration paragraphs, with bounded chunks."""
-    start=story_start(raw)
-    quotes=list(QUOTE.finditer(raw,start))
+    start=story_start(raw);end=story_end(raw)
+    quotes=list(QUOTE.finditer(raw,start,end))
     # A stray double quote should fail before consuming a GPU, not become prose.
-    remaining=raw[start:]
+    remaining=raw[start:end]
     for m in reversed(quotes):
         if m.group()[0] in '"“':
             a,b=m.start()-start,m.end()-start;remaining=remaining[:a]+remaining[b:]
@@ -104,7 +114,7 @@ def partition(raw):
         # Keep the delimiters in subtitle/source spans; do not pronounce them.
         append('dialogue' if m.group()[0] in '"“' else 'thought',m.start(),m.end())
         cursor=m.end()
-    narration(cursor,len(raw))
+    narration(cursor,end)
     if not out or len(out)>301:raise ArchiveError('Verified source exceeds supported render cue bound')
     return out
 
@@ -298,5 +308,5 @@ def verify(raw,plan,names):
             found,evidence=direct(raw,sa,sb,k,names)
             if k=='narration' or not evidence or key(found)!=key(speaker) or abs(j-i)>8 or abs(sa-a)>700 or (evidence['start'],evidence['end'])!=(att['start'],att['end']):raise ArchiveError('Unverified contextual speaker claim')
         else:raise ArchiveError('Speaker claim has no verified evidence')
-    if raw[pos:].strip():raise ArchiveError('Trailing source text lost')
+    if raw[pos:story_end(raw)].strip():raise ArchiveError('Trailing source text lost')
 
