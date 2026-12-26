@@ -1,0 +1,218 @@
+"""Separate, model-free, owner-only reader for an ephemeral Render Free instance."""
+import base64,hashlib,hmac,json,math,os,secrets,time,threading,tempfile
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import parse_qs,urlparse
+from dataclasses import dataclass
+from fastapi import FastAPI,Request,HTTPException
+from fastapi.responses import HTMLResponse,JSONResponse,PlainTextResponse,RedirectResponse,FileResponse,Response
+from starlette.concurrency import run_in_threadpool
+from services.private_archive import PrivateArchive,ArchiveError,atomic,MEDIA,SOURCE,_version
+from hosted_catalog import DurableCatalog,MetadataDrive
+
+COOKIE='__Host-mh_session'; LOGIN_COOKIE='__Host-mh_login'; SESSION_SECONDS=8*3600
+
+def b64(data):return base64.urlsafe_b64encode(data).decode().rstrip('=')
+def unb64(value):return base64.b64decode(value+'='*(-len(value)%4),altchars=b'-_',validate=True)
+
+def hash_password(password,salt=None):
+    if not isinstance(password,str) or not 12<=len(password)<=256:raise ValueError('Use a password of 12 or more characters')
+    salt=secrets.token_bytes(16) if salt is None else salt
+    key=hashlib.scrypt(password.encode(),salt=salt,n=2**15,r=8,p=1,dklen=32,maxmem=64*1024*1024)
+    return 'scrypt-v1$'+b64(salt)+'$'+b64(key)
+
+@dataclass(frozen=True)
+class Config:
+    origin:str
+    password_hash:str
+    session_key:bytes
+    def __post_init__(self):
+        p=urlparse(self.origin)
+        if p.scheme!='https' or not p.hostname or p.path or p.params or p.query or p.fragment or p.username or p.password or not isinstance(self.session_key,bytes) or len(self.session_key)<32:raise ValueError('Invalid hosted auth configuration')
+        parts=self.password_hash.split('$')
+        if len(parts)!=3 or parts[0]!='scrypt-v1' or len(unb64(parts[1]))<16 or len(unb64(parts[2]))!=32:raise ValueError('Invalid password hash')
+    def verify(self,password):
+        valid=isinstance(password,str) and 12<=len(password)<=256
+        _,salt,expected=self.password_hash.split('$')
+        actual=hash_password(password if valid else 'invalid password',unb64(salt)).split('$')[2]
+        return bool(valid and hmac.compare_digest(actual,expected))
+    def issue(self,purpose,seconds):
+        payload={'purpose':purpose,'aud':self.origin,'exp':int(time.time())+seconds,'csrf':secrets.token_urlsafe(24)}
+        body=b64(json.dumps(payload,separators=(',',':')).encode());sig=b64(hmac.new(self.session_key,body.encode(),hashlib.sha256).digest())
+        return body+'.'+sig,payload
+    def parse(self,token,purpose):
+        if not isinstance(token,str) or len(token)>2048:return None
+        try:
+            body,sig=token.split('.')
+            if not hmac.compare_digest(b64(hmac.new(self.session_key,body.encode(),hashlib.sha256).digest()),sig):return None
+            p=json.loads(unb64(body))
+            if p.get('purpose')!=purpose or p.get('aud')!=self.origin or type(p.get('exp')) is not int or p['exp']<=time.time() or not isinstance(p.get('csrf'),str):return None
+            return p
+        except (ValueError,TypeError,UnicodeError,AttributeError):return None
+
+class Reader:
+    def __init__(self,archive,store):
+        self.archive=archive;self.store=store;self.lock=threading.RLock();self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='reader-prefetch');self.task=None;self.cached=None;self.checked=0
+    def catalog(self):
+        with self.lock:
+            if self.cached is None or time.monotonic()-self.checked>12:self.cached=self.store.catalog();self.checked=time.monotonic()
+            return self.cached
+    def entry(self,ch,v=None):
+        row=self.catalog()['chapters'].get(str(ch))
+        if row is None or v is not None and row['version']!=v:raise HTTPException(404,'Chapter rendition not available')
+        return row
+    def prepare(self,ch,row):
+        # Only records from authenticated encrypted catalog become ephemeral local cache pointers.
+        version=row['version'];archive=self.archive
+        old=archive._read_record(ch,version)
+        if old is not None and old!=row['archive']:raise ArchiveError('Archive catalog changed for immutable rendition')
+        atomic(archive._record(ch,version),row['archive'])
+        atomic(archive.root/str(ch)/'current.json',{'version':version,'duration':row['duration'],'private':True})
+    def select(self,ch):
+        snapshot=self.catalog()
+        with self.lock:
+            before=self.archive.window();self.archive.set_window(ch)
+            for adjacent in self.archive.window():
+                row=snapshot['chapters'].get(str(adjacent))
+                if row:self.prepare(adjacent,row)
+            if self.task is None or self.task.done():
+                if before!=self.archive.window():self.task=self.pool.submit(self._prefetch)
+    def _prefetch(self):
+        try:
+            while True:
+                snapshot=self.archive.window();self.archive.prefetch();self.archive.prune()
+                if self.archive.window()==snapshot:break
+        except ArchiveError:pass
+    def lease(self,ch,v,name):
+        row=self.entry(ch,v)
+        if name not in MEDIA|{SOURCE} or name==SOURCE and not row['source_text_authorized']:raise HTTPException(404,'Artifact not available')
+        self.prepare(ch,row)
+        context=self.archive.lease(ch,v);folder=context.__enter__()
+        try:
+            path=folder/name
+            if not path.is_file() or path.is_symlink():raise HTTPException(404,'Artifact not available')
+            if name=='audio.mp3':self.select(ch)
+            return path,context
+        except BaseException:
+            context.__exit__(None,None,None);raise
+
+class LeasedResponse(FileResponse):
+    def __init__(self,*args,lease,**kwargs):super().__init__(*args,**kwargs);self.lease=lease
+    async def __call__(self,scope,receive,send):
+        try:await super().__call__(scope,receive,send)
+        finally:self.lease.__exit__(None,None,None)
+
+async def bounded_body(request):
+    data=bytearray()
+    async for part in request.stream():
+        data.extend(part)
+        if len(data)>16384:raise HTTPException(413,'Request too large')
+    return bytes(data)
+
+LOGIN_HTML='''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Private sign-in</title><main><h1>Private sign-in</h1><p>Authorized owner access only.</p><form action="/login" method="post"><label>Password <input type="password" name="password" required autocomplete="current-password"></label><input type="hidden" name="csrf" value="{csrf}"><button>Sign in</button></form></main></html>'''
+READER_HTML='''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Private Mount Hua Reader</title><link rel="stylesheet" href="/assets/style.css"><main><header><div><p class="eyebrow">YOUR PRIVATE LIBRARY</p><h1>Mount Hua</h1><p>Continue your journey through your private audiobook library.</p></div><button id="logout">Sign out</button></header><section><label for="chapters">Chapter</label><select id="chapters"><option>Loading…</option></select><p id="notice" role="status"></p><div class="controls"><button id="previous">Previous chapter</button><button id="next">Next chapter</button><label>Speed <select id="speed"><option value="0.8">0.8×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label><label><input type="checkbox" id="subtitleToggle" checked> Synchronized subtitles</label></div><audio id="player" controls preload="metadata"></audio><p id="subtitle"></p><div class="links"><a id="captions" hidden>Captions</a><a id="source" hidden>Authorized source text</a></div><pre id="readtext"></pre></section></main><script src="/assets/reader.js" defer></script></html>'''
+STYLE='''*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 85% 0%,#365653 0%,#17292e 35%,#111d24 72%);color:#eef3ef;font:16px/1.6 system-ui,sans-serif}main{max-width:800px;margin:auto;padding:clamp(20px,5vw,60px)}header{display:flex;align-items:center;justify-content:space-between;gap:16px}h1{font:clamp(38px,8vw,65px)/1.1 Georgia,serif;margin:.2em 0}.eyebrow{letter-spacing:.18em;color:#b5cec1;font-size:12px}section{margin:35px 0;background:#1c3038;border:1px solid #39545c;padding:24px;border-radius:12px}label{display:block}select,audio{display:block;width:100%;margin:12px 0;border-radius:6px}select,button{font:inherit;padding:10px;color:#102327;background:#c4e3d5;border:0;border-radius:6px}a{color:#bdebdc;margin-right:18px}pre{white-space:pre-wrap;font:16px/1.7 Georgia,serif}#notice{min-height:1.6em;color:#e4ce99}button{cursor:pointer}.controls{display:flex;gap:12px;flex-wrap:wrap;align-items:center}.controls select{display:inline-block;width:auto;margin:0}.controls label{display:flex;align-items:center;gap:7px}.controls button:disabled{opacity:.45;cursor:default}#subtitle{min-height:3em;font-size:19px;text-align:center;color:#dcebe6}'''
+JS='''(()=>{let csrf='',rows=[],progress={},selected=null,last=0,busy=false,ready=false,cues=[];const $=id=>document.getElementById(id),p=$('player');async function api(path,options={}){const r=await fetch(path,{...options,headers:{...(options.headers||{}),'X-CSRF-Token':csrf}});if(!r.ok)throw Error(r.status===401?'Session expired. Sign in again.':'Private storage unavailable. Retry shortly.');return r.json();}function msg(v){$('notice').textContent=v}function nav(){const i=rows.indexOf(selected);$('previous').disabled=i<=0;$('next').disabled=i<0||i>=rows.length-1}function captions(){if(!$('subtitleToggle').checked){$('subtitle').textContent='';return}const cue=cues.find(c=>p.currentTime>=c.start&&p.currentTime<c.end);$('subtitle').textContent=cue?`${cue.speaker||''}${cue.speaker?': ':''}${cue.text||''}`:''}async function choose(id){const row=rows.find(x=>String(x.chapter)===String(id));if(!row)return;ready=false;last=0;selected=row;cues=[];captions();$('chapters').value=row.chapter;nav();const base=`/media/${row.chapter}/${row.version}`;p.src=base+'/audio.mp3';$('captions').href=base+'/captions.srt';$('captions').hidden=false;$('source').hidden=!row.source_text_authorized;$('source').href=base+'/source.txt';$('readtext').textContent='';msg('Loading verified chapter…');try{const r=await fetch(base+'/timestamps.json');if(r.ok&&selected===row){const data=await r.json();if(selected===row&&Array.isArray(data))cues=data.filter(c=>Number.isFinite(c.start)&&Number.isFinite(c.end)&&typeof c.text==='string');}}catch{}if(row.source_text_authorized){try{const r=await fetch(base+'/source.txt');if(r.ok&&selected===row){const text=await r.text();if(selected===row)$('readtext').textContent=text}}catch{}}}p.addEventListener('loadedmetadata',()=>{const saved=selected&&progress[String(selected.chapter)];if(saved&&saved.version===selected.version&&saved.seconds<=p.duration)p.currentTime=saved.seconds;p.playbackRate=Number($('speed').value);ready=true;msg('Ready to play');});p.addEventListener('error',()=>{ready=false;msg('Chapter unavailable. Retry when private storage returns.')});async function save(force=false){if(!ready||!selected||!Number.isFinite(p.currentTime)||busy||!force&&Date.now()-last<30000)return;busy=true;const row=selected;try{const data=await api('/api/progress',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chapter:row.chapter,version:row.version,seconds:p.currentTime})});progress=data.positions;last=Date.now();}catch(e){msg('Progress not saved. '+e.message)}finally{busy=false}}async function go(id){await save(true);p.pause();await choose(id)}p.addEventListener('timeupdate',()=>{captions();if(!p.paused)void save()});p.addEventListener('pause',()=>void save(true));p.addEventListener('ended',()=>void save(true));$('chapters').addEventListener('change',e=>go(e.target.value));$('previous').addEventListener('click',()=>{const row=rows[rows.indexOf(selected)-1];if(row)void go(row.chapter)});$('next').addEventListener('click',()=>{const row=rows[rows.indexOf(selected)+1];if(row)void go(row.chapter)});$('speed').addEventListener('change',()=>{p.playbackRate=Number($('speed').value)});$('subtitleToggle').addEventListener('change',captions);$('logout').addEventListener('click',async()=>{try{const r=await fetch('/logout',{method:'POST',headers:{'X-CSRF-Token':csrf}});if(!r.ok)throw Error('Sign-out failed. Retry.');location.href='/login'}catch(e){msg(e.message)}});(async()=>{try{const d=await api('/api/catalog');csrf=d.csrf;rows=d.chapters;progress=d.progress.positions;$('chapters').replaceChildren();for(const row of rows){const o=document.createElement('option');o.value=row.chapter;o.textContent=row.title;$('chapters').append(o)}if(!rows.length){nav();msg('No verified chapters have been published to your private catalog yet.');return}const first=rows.find(x=>String(x.chapter)===d.progress.current)||rows[0];await choose(first.chapter)}catch(e){nav();msg(e.message)}})();})();'''
+
+def create_app(config=None,reader=None):
+    app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None,debug=False)
+    attempts=deque();attempt_lock=threading.Lock()
+    @app.middleware('http')
+    async def authorize(request,call_next):
+        if config is None or reader is None:response=PlainTextResponse('Private reader not configured.',503)
+        elif request.headers.get('host','').lower()!=urlparse(config.origin).netloc.lower():response=PlainTextResponse('Access denied.',403)
+        elif request.url.path=='/login' and request.method in {'GET','POST'}:response=await call_next(request)
+        else:
+            session=config.parse(request.cookies.get(COOKIE),'session')
+            if session is None:response=RedirectResponse('/login',303) if request.method=='GET' and request.url.path=='/' else PlainTextResponse('Authentication required.',401)
+            elif request.method not in {'GET','HEAD'} and (request.headers.get('origin')!=config.origin or not hmac.compare_digest(request.headers.get('x-csrf-token',''),session['csrf'])):response=PlainTextResponse('Request verification failed.',403)
+            else:request.state.session=session;response=await call_next(request)
+        response.headers.update({'Cache-Control':'private, no-store','Pragma':'no-cache','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Strict-Transport-Security':'max-age=31536000','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; media-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"})
+        return response
+    @app.exception_handler(ArchiveError)
+    async def archive_failed(request,exc):return JSONResponse({'error':'Private storage unavailable or verification failed.'},status_code=503)
+    @app.get('/login')
+    def login_page():
+        token,payload=config.issue('login',600);r=HTMLResponse(LOGIN_HTML.format(csrf=payload['csrf']));r.set_cookie(LOGIN_COOKIE,token,max_age=600,secure=True,httponly=True,samesite='strict',path='/');return r
+    @app.post('/login')
+    async def login(request:Request):
+        cookie=config.parse(request.cookies.get(LOGIN_COOKIE),'login')
+        if request.headers.get('origin')!=config.origin or cookie is None:return PlainTextResponse('Request verification failed.',403)
+        try:form=parse_qs((await bounded_body(request)).decode(),max_num_fields=4,strict_parsing=True)
+        except (ValueError,UnicodeError):return PlainTextResponse('Invalid credentials.',400)
+        if not hmac.compare_digest(form.get('csrf',[''])[0],cookie['csrf']):return PlainTextResponse('Request verification failed.',403)
+        with attempt_lock:
+            now=time.monotonic()
+            while attempts and now-attempts[0]>600:attempts.popleft()
+            if len(attempts)>=8:return PlainTextResponse('Too many attempts. Try later.',429)
+            attempts.append(now)
+        if not await run_in_threadpool(config.verify,form.get('password',[''])[0]):return PlainTextResponse('Invalid credentials.',401)
+        with attempt_lock:attempts.clear()
+        token,_=config.issue('session',SESSION_SECONDS);r=RedirectResponse('/',303);r.set_cookie(COOKIE,token,max_age=SESSION_SECONDS,secure=True,httponly=True,samesite='strict',path='/');r.delete_cookie(LOGIN_COOKIE,path='/',secure=True,httponly=True,samesite='strict');return r
+    @app.post('/logout')
+    def logout():
+        r=JSONResponse({'signed_out':True});r.delete_cookie(COOKIE,path='/',secure=True,httponly=True,samesite='strict');return r
+    @app.get('/')
+    def home():return HTMLResponse(READER_HTML)
+    @app.get('/assets/reader.js')
+    def javascript():return Response(JS,media_type='text/javascript')
+    @app.get('/assets/style.css')
+    def stylesheet():return Response(STYLE,media_type='text/css')
+    @app.get('/api/catalog')
+    def catalog(request:Request):
+        rows=reader.catalog()['chapters'];progress=reader.store.progress()
+        return {'chapters':[{'chapter':int(ch),**{k:row[k] for k in ('title','version','duration','source_text_authorized')}} for ch,row in sorted(rows.items(),key=lambda k:int(k[0]))],'progress':progress,'csrf':request.state.session['csrf']}
+    @app.post('/api/progress')
+    async def save(request:Request):
+        try:
+            data=json.loads(await bounded_body(request))
+            if not isinstance(data,dict) or set(data)!={'chapter','version','seconds'} or type(data['chapter']) is not int:raise ValueError()
+            return await run_in_threadpool(reader.store.save,data['chapter'],data['version'],data['seconds'])
+        except (ValueError,TypeError,KeyError):raise HTTPException(400,'Invalid progress request') from None
+    @app.api_route('/media/{chapter}/{version}/{name}',methods=['GET','HEAD'])
+    def media(chapter:int,version:str,name:str):
+        path,lease=reader.lease(chapter,version,name)
+        return LeasedResponse(path,lease=lease,media_type={'audio.mp3':'audio/mpeg','captions.srt':'application/x-subrip','timestamps.json':'application/json','manifest.json':'application/json','source.txt':'text/plain; charset=utf-8'}[name])
+    return app
+
+def _secret_files():
+    # Render secret-file permissions can differ by builder/runtime. Permit explicit secret ENV
+    # values and materialize owner-only disposable files; never write project files or print values.
+    variants={'MOUNT_HUA_DRIVE_OAUTH_FILE':'MOUNT_HUA_DRIVE_OAUTH_B64','MOUNT_HUA_ARCHIVE_KEY_FILE':'MOUNT_HUA_ARCHIVE_KEY_B64','MOUNT_HUA_SESSION_KEY_FILE':'MOUNT_HUA_SESSION_KEY_B64'}
+    pending={name:os.environ[env] for name,env in variants.items() if not os.environ.get(name) and os.environ.get(env)}
+    if not pending:return
+    folder=Path(tempfile.mkdtemp(prefix='mount-hua-secrets-'))
+    if os.name!='nt':os.chmod(folder,0o700)
+    for name,value in pending.items():
+        data=base64.b64decode(value,validate=True)
+        if name=='MOUNT_HUA_DRIVE_OAUTH_FILE':
+            if len(data)>65536:raise ValueError('invalid OAuth secret')
+        else:
+            if len(data)!=32:raise ValueError('invalid encryption or signing key')
+            data=base64.b64encode(data)
+        path=folder/name
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        with os.fdopen(fd,'wb') as f:f.write(data)
+        os.environ[name]=str(path)
+
+def configured_app():
+    if os.environ.get('MOUNT_HUA_HOSTED_MODE')!='1':return create_app()
+    try:
+        _secret_files()
+        config=Config(os.environ['MOUNT_HUA_HOSTED_ORIGIN'],os.environ['MOUNT_HUA_OWNER_PASSWORD_HASH'],base64.b64decode(Path(os.environ['MOUNT_HUA_SESSION_KEY_FILE']).read_bytes().strip(),validate=True))
+        root=Path(os.environ.get('MOUNT_HUA_HOSTED_CACHE','/tmp/mount-hua-private-cache')).resolve();archive=PrivateArchive.from_env(root)
+        if archive is None:raise ValueError('archive disabled')
+        store=DurableCatalog(MetadataDrive(archive.backend),os.environ['MOUNT_HUA_CATALOG_ID'],os.environ['MOUNT_HUA_PROGRESS_ID'],archive.key)
+        return create_app(config,Reader(archive,store))
+    except (ArchiveError,OSError,KeyError,ValueError,TypeError):return create_app()
+
+app=configured_app()
+
+if __name__=='__main__':
+    import argparse,getpass
+    p=argparse.ArgumentParser();p.add_argument('--password-hash',action='store_true');a=p.parse_args()
+    if a.password_hash:
+        password=getpass.getpass('Owner password: ')
+        if password!=getpass.getpass('Confirm: '):raise SystemExit('Passwords do not match')
+        print(hash_password(password))

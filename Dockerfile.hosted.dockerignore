@@ -1,0 +1,8 @@
+**
+!Dockerfile.hosted
+!requirements-hosted.txt
+!backend/
+!backend/hosted_catalog.py
+!backend/hosted_reader.py
+!backend/services/
+!backend/services/private_archive.py
