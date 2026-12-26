@@ -33,4 +33,20 @@ class TestJobs(unittest.TestCase):
   doc={'schema':1,'raw':{'2':{'text':'synthetic test'}},'plans':{}}
   cipher=encode_sources(doc,self.key);self.assertNotIn(b'synthetic test',cipher);self.assertEqual(decode_sources(cipher,self.key),doc)
   with self.assertRaises(ArchiveError):decode_sources(cipher[:-1]+bytes([cipher[-1]^1]),self.key)
+ def test_shadow_vs_enforce_on_real_source_archive(self):
+  from hosted_sources import SourceArchive
+  raw='“Wait.”'
+  prior=[{'speaker':'Alice','text':'Wait.','spoken_text':'Wait.','voice':'am_fenrir','emotion':'neutral','speed':1.0}]
+  doc={'schema':1,'raw':{'295':{'text':raw}},'plans':{'295':prior}}
+  source=SourceArchive(None,self.key,'source_id',mode='enforce');source.cached=doc
+  self.broker.source=source
+  blocked=self.broker.queue(295)
+  self.assertEqual(blocked['state'],'source_attribution_review')
+  self.assertEqual(blocked['unresolved'],1)
+  self.assertIsNone(self.broker._claim())
+  source.mode='shadow'
+  row=self.broker.queue(295)
+  self.assertEqual(row['state'],'queued')
+  self.assertTrue(self.broker.status(295)['attribution_audit']['legacy_fallback'])
+  self.assertEqual(source.render_plan(295),prior)
 if __name__=='__main__':unittest.main()

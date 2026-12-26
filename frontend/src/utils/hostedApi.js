@@ -10,7 +10,7 @@ export async function loadCatalog({signal}={}) {
 export function catalogRow(chapter){return catalog?.chapters?.find(c=>c.chapter===Number(chapter));}
 export async function prepareChapter(chapter,{signal}={}){
   const data=await loadCatalog({signal});const row=data.chapters.find(c=>c.chapter===Number(chapter));
-  if(!row){const result=await requestRender(chapter,{signal});throw Error(result.state==="source_unanalyzed"?"Source is stored but analysis is not ready.":result.state==="source_missing"?"Source is not available.":"Chapter queued for Colab rendering. Check progress below and play when ready.");}
+  if(!row){const result=await requestRender(chapter,{signal});throw Error(result.state==="source_unanalyzed"?"Source is stored but analysis is not ready.":result.state==="source_missing"?"Source is not available.":result.state==="source_attribution_review"?"Speaker attribution requires review ("+(result.unresolved??"some")+" uncertain cues). No GPU render was started.":result.state==="source_attribution_invalid"?"Source quotation/attribution could not be verified. Review the source before rendering.":"Chapter queued for source/voice checks and Colab rendering. Check progress below and play when ready.");}
   const base="/media/"+row.chapter+"/"+row.version;
   return {version:row.version,audio_url:base+"/audio.mp3",timestamps_url:base+"/timestamps.json"};
 }

@@ -1,0 +1,125 @@
+"""Opt-in durable speaker review before any new GPU allocation.
+
+One external request per exact source+legacy analysis+reviewer content hash.
+Reservation is persisted before network access; uncertain crash is not retried.
+All model evidence receipts remain in the existing encrypted job ledger.
+"""
+import hashlib,json,os,time
+from hosted_speaker_review import MODEL,apply_artifact,review_gemini
+from services.private_archive import ArchiveError
+
+def content_hash(raw,legacy):
+    return hashlib.sha256(json.dumps({'source':raw,'legacy':legacy,'model':MODEL,'review_schema':1},sort_keys=True,separators=(',',':'),ensure_ascii=False).encode('utf8')).hexdigest()
+
+class DurableSpeakerReviewer:
+    def __init__(self,ledger,provider,clock=time.time):
+        self.ledger=ledger;self.provider=provider;self.clock=clock
+    def reserve(self,digest,ch):
+        now=self.clock()
+        def op(doc):
+            attempts=doc.setdefault('speaker_attempts',{})
+            if not isinstance(attempts,dict):raise ArchiveError('Invalid speaker attempt ledger')
+            old=attempts.get(digest)
+            if old is not None:return False,dict(old)
+            if now<float(doc.get('speaker_review_next_allowed',0)):return False,{'status':'cooldown'}
+            # Durable claim first, so concurrent or lost responses do not retry.
+            attempts[digest]={'status':'reserved','chapter':ch,'at':now}
+            doc['speaker_review_next_allowed']=now+60
+            return True,{'status':'start'}
+        return self.ledger.mutate(op)
+    def finish(self,digest,receipt=None):
+        now=self.clock()
+        def op(doc):
+            row=doc.get('speaker_attempts',{}).get(digest)
+            if not row or row.get('status')!='reserved':raise ArchiveError('Speaker attempt identity changed')
+            row['status']='complete' if receipt is not None else 'unavailable'
+            row['finished_at']=now
+            if receipt is not None:row['receipt']=receipt
+            else:doc['speaker_review_next_allowed']=max(float(doc.get('speaker_review_next_allowed',0)),now+300)
+            return True,dict(row)
+        return self.ledger.mutate(op)
+    def resolve(self,source,ch):
+        if ch<getattr(source,'min_chapter',1):
+            return {'plan':source.render_plan(ch),'deferred':False,'audit':{'review_status':'outside_requested_scope','legacy_fallback':False}}
+        plan=source.plan(ch)
+        count=sum(c['attribution']['confidence']=='unresolved' for c in plan)
+        if not count:return {'plan':plan,'deferred':False,'audit':{'review_status':'verified','unresolved':0,'total':len(plan),'legacy_fallback':False}}
+        doc=source.get();legacy=doc['plans'][str(ch)]
+        if source.has_review(ch):return {'plan':None,'deferred':False,'audit':{'review_status':'reviewed_receipt_incomplete','unresolved':count,'total':len(plan),'legacy_fallback':False}}
+        raw=doc['raw'][str(ch)];raw=raw.get('text') if isinstance(raw,dict) else raw
+        digest=content_hash(raw,legacy)
+        attempt=self.reserve(digest,ch)
+        if attempt.get('status')=='cooldown':
+            return {'plan':None,'deferred':True,'audit':{'review_status':'cooldown','unresolved':count,'total':len(plan),'legacy_fallback':False}}
+        if attempt.get('status')=='start':
+            try:
+                receipt=self.provider(raw,legacy,plan)
+                apply_artifact(raw,legacy,plan,receipt)
+            except Exception:
+                # No response/error bodies or keys enter the ledger/logs.
+                attempt=self.finish(digest)
+            else:attempt=self.finish(digest,receipt)
+        if attempt.get('status')=='complete':
+            plan=apply_artifact(raw,legacy,plan,attempt['receipt'])
+            count=sum(c['attribution']['confidence']=='unresolved' for c in plan)
+            if not count:return {'plan':plan,'deferred':False,'audit':{'review_status':'verified','unresolved':0,'total':len(plan),'legacy_fallback':False}}
+            status='partial'
+        else:status='provider_unavailable' if attempt.get('status')=='unavailable' else 'attempt_already_reserved'
+        shadow=source.mode=='shadow'
+        return {'plan':legacy if shadow else None,'deferred':False,
+                'audit':{'review_status':status,'unresolved':count,'total':len(plan),'legacy_fallback':shadow}}
+
+def configured_reviewer(ledger):
+    """No external call nor credential copying unless all owner-confirmed flags exist."""
+    key=os.environ.get('MOUNT_HUA_GEMINI_REVIEW_KEY')
+    if not key or os.environ.get('MOUNT_HUA_GEMINI_REVIEW_FREE_CONFIRMED')!='1' or os.environ.get('MOUNT_HUA_GEMINI_REVIEW_TEXT_CONSENT')!='1':return None
+    def provider(raw,legacy,plan):
+        return review_gemini(raw,legacy,plan,key,free_confirmed=True,text_consent=True)
+    return DurableSpeakerReviewer(ledger,provider)
+
+
+def nearby_collisions(plan):
+    """Conservative proxy for a dialogue scene; report, never guess a new actor."""
+    from hosted_cast_review import qwen_voice_for
+    from hosted_speaker_attribution import key,UNKNOWN
+    pairs=set()
+    for i,a in enumerate(plan):
+        if a.get('kind') not in ('dialogue','thought','remembered_dialogue') or key(a['speaker'])==key(UNKNOWN):continue
+        for b in plan[i+1:]:
+            if b['source_start']-a['source_end']>1000:break
+            if b.get('kind') not in ('dialogue','thought','remembered_dialogue') or key(b['speaker'])==key(UNKNOWN) or key(a['speaker'])==key(b['speaker']):continue
+            if qwen_voice_for(a)==qwen_voice_for(b):pairs.add(tuple(sorted((key(a['speaker']),key(b['speaker'])))))
+    return pairs
+
+def future_cast(ledger,plan,ch):
+    """Preserve incumbent voices; reserve one profile-backed rival preset only
+    when every nearby speaking scene can use it without a new collision."""
+    from copy import deepcopy
+    from hosted_speaker_attribution import key
+    actor='jin geum ryong';incumbent='baek cheon'
+    revised=deepcopy(plan)
+    registry=ledger.read()[0].get('speaker_cast_registry',{})
+    if not isinstance(registry,dict):raise ArchiveError('Invalid private cast registry')
+    existing=registry.get(actor)
+    if existing:
+        if existing.get('voice')!='Aiden' or existing.get('profile')!='elite_prodigy':raise ArchiveError('Unverified persisted voice profile')
+        for c in revised:
+            if key(c['speaker'])==actor:c['qwen_voice']='Aiden'
+    pairs=nearby_collisions(revised)
+    if tuple(sorted((actor,incumbent))) in pairs and not existing:
+        candidate=deepcopy(revised)
+        for c in candidate:
+            if key(c['speaker'])==actor:c['qwen_voice']='Aiden'
+        newpairs=nearby_collisions(candidate)
+        if not any(actor in x for x in newpairs):
+            def op(doc):
+                casts=doc.setdefault('speaker_cast_registry',{})
+                old=casts.get(actor)
+                entry={'voice':'Aiden','profile':'elite_prodigy','from_chapter':ch}
+                if old:
+                    if old.get('voice')!='Aiden' or old.get('profile')!='elite_prodigy':raise ArchiveError('Persisted cast changed')
+                    return False,None
+                casts[actor]=entry;return True,None
+            ledger.mutate(op);revised=candidate;pairs=newpairs
+    return revised,{'cast_collisions':len(pairs),'cast_review_required':bool(pairs)}
+

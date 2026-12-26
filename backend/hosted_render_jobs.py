@@ -6,6 +6,7 @@ from services.private_archive import ArchiveError,PrivateArchive,atomic,validate
 from hosted_catalog import MetadataDrive,encode,decode,validate_catalog
 from hosted_sources import SourceArchive
 from hosted_qwen_render import render
+from hosted_speaker_auto import configured_reviewer,future_cast
 from hosted_colab_client import eligible_t4,call
 import hosted_colab_connection as colab
 class JobLedger:
@@ -24,12 +25,16 @@ class JobLedger:
                 if actual!=doc:raise ArchiveError("Render ledger revision not verified")
             return result
 class RenderBroker:
-    def __init__(self,archive,store,source,ledger):
-        self.archive=archive;self.store=store;self.source=source;self.ledger=ledger
+    def __init__(self,archive,store,source,ledger,reviewer=None):
+        self.archive=archive;self.store=store;self.source=source;self.ledger=ledger;self.reviewer=reviewer
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='colab-render');self.lock=threading.RLock();self.task=None;self.last_window=None
     def queue(self,ch,retry=False):
         if str(ch) in self.store.catalog()['chapters']:return {'chapter':ch,'state':'archived_verified'}
-        if self.source.status(ch)!='analyzed_ready':return {'chapter':ch,'state':self.source.status(ch)}
+        state=self.source.status(ch)
+        if state!='analyzed_ready' and not (state=='source_attribution_review' and self.reviewer and not self.source.has_review(ch)):
+            result={'chapter':ch,'state':state}
+            if state=='source_attribution_review':result.update(self.source.review_summary(ch))
+            return result
         def op(doc):
             old=doc['jobs'].get(str(ch))
             if old and (old['state'] in ('queued','running','complete') or not retry):return False,dict(old)
@@ -51,9 +56,17 @@ class RenderBroker:
     def status(self,ch):
         source=self.source.status(ch)
         row=self.ledger.read()[0]['jobs'].get(str(ch),None)
+        if source in ('source_attribution_review','source_attribution_invalid') and (not row or row.get('state')!='running') and not (row and row.get('attribution_audit')) and not (self.reviewer and row and row.get('state')=='queued'):
+            result={'state':source}
+            if source=='source_attribution_review':result.update(self.source.review_summary(ch))
+            return result
         if row:
-            return {k:row[k] for k in ('state','phase','done','total','updated') if k in row}
-        return {'state': 'missing_render' if source=='analyzed_ready' else source}
+            result={k:row[k] for k in ('state','phase','done','total','updated','attribution_audit') if k in row}
+        else:result={'state': 'missing_render' if source=='analyzed_ready' else source}
+        if source=='analyzed_ready' and getattr(self.source,'mode',None)=='shadow' and 'attribution_audit' not in result:
+            audit=self.source.review_summary(ch)
+            if audit.get('legacy_fallback'):result['attribution_audit']=audit
+        return result
     def wake(self):
         with self.lock:
             if self.task is None or self.task.done():self.task=self.pool.submit(self._drain)
@@ -64,11 +77,13 @@ class RenderBroker:
             if not rows:return False,None
             row=rows[0];row.update(state='running',phase='checking_source',updated=time.time());return True,dict(row)
         return self.ledger.mutate(op)
-    def _mark(self,ch,jid,phase,done,total,state='running'):
+    def _mark(self,ch,jid,phase,done,total,state='running',audit=None):
         def op(doc):
             row=doc['jobs'].get(str(ch))
             if not row or row['job']!=jid:raise ArchiveError("Render job identity changed")
-            row.update(state=state,phase=phase,done=done,total=total,updated=time.time());return True,None
+            row.update(state=state,phase=phase,done=done,total=total,updated=time.time())
+            if audit is not None:row['attribution_audit']=audit
+            return True,None
         return self.ledger.mutate(op)
     def _drain(self):
         while True:
@@ -86,7 +101,31 @@ class RenderBroker:
                 # Recheck durable catalog to skip any intervening import.
                 if str(ch) in self.store.catalog()['chapters']:
                     self._mark(ch,jid,'already_archived',0,0,'complete');continue
-                plan=self.source.plan(ch)
+                try:
+                    if self.reviewer and ch>=getattr(self.source,'min_chapter',1):
+                        self._mark(ch,jid,'speaker_review',0,0)
+                        outcome=self.reviewer.resolve(self.source,ch);audit=outcome['audit']
+                        if outcome['deferred']:
+                            self._mark(ch,jid,'speaker_review_cooldown',0,0,'queued',audit);return
+                        plan=outcome['plan']
+                        if plan is None:
+                            self._mark(ch,jid,'speaker_attribution_review_required',0,0,'failed',audit);continue
+                        self._mark(ch,jid,'speaker_review_shadow_fallback' if audit.get('legacy_fallback') else 'speaker_review_verified',0,len(plan),'running',audit)
+                    else:plan=self.source.render_plan(ch)
+                    # Only future, verified plans go through new automatic casting.
+                    # Reviewed explicit scene receipts already validate their own cast.
+                    if ch>=getattr(self.source,'min_chapter',1) and plan and all('kind' in cue for cue in plan) and str(ch) not in self.source.get().get('cast_reviews',{}):
+                        plan,cast_audit=future_cast(self.ledger,plan,ch)
+                        if cast_audit['cast_review_required']:
+                            audit={'review_status':'cast_review_required','unresolved':0,'total':len(plan),**cast_audit,'legacy_fallback':False}
+                            if self.source.mode=='shadow' and not self.source.has_review(ch):
+                                audit['legacy_fallback']=True
+                                plan=self.source.get()['plans'][str(ch)]
+                                self._mark(ch,jid,'cast_review_shadow_fallback',0,len(plan),'running',audit)
+                            else:
+                                self._mark(ch,jid,'cast_review_required',0,0,'failed',audit);continue
+                except ArchiveError:
+                    self._mark(ch,jid,'speaker_attribution_review_required',0,0,'failed');continue
                 with tempfile.TemporaryDirectory(prefix='.mh-colab-',dir=self.archive.root) as temp:
                     folder,duration=render(ch,plan,jid,Path(temp),mark)
                     version=jid;dest=self.archive._folder(ch,version);dest.parent.mkdir(parents=True,exist_ok=True)
@@ -111,4 +150,7 @@ def configured_broker(archive,store):
     source_id=os.environ.get('MOUNT_HUA_SOURCE_ARCHIVE_ID');jobs_id=os.environ.get('MOUNT_HUA_RENDER_JOBS_ID')
     colab.configure(archive.key)
     if not source_id or not jobs_id or not colab.configured():return None
-    return RenderBroker(archive,store,SourceArchive(archive.backend,archive.key,source_id),JobLedger(MetadataDrive(archive.backend),archive.key,jobs_id))
+    ledger=JobLedger(MetadataDrive(archive.backend),archive.key,jobs_id)
+    scope=max(296,int(os.environ.get('MOUNT_HUA_ATTRIBUTION_FROM_CHAPTER','296')))
+    source=SourceArchive(archive.backend,archive.key,source_id,mode=os.environ.get('MOUNT_HUA_ATTRIBUTION_MODE','shadow'),min_chapter=scope)
+    return RenderBroker(archive,store,source,ledger,reviewer=configured_reviewer(ledger))

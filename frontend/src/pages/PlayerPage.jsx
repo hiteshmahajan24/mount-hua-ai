@@ -1124,9 +1124,9 @@ const topButtonClass = `
               </summary>
               <div className="mt-2 grid grid-cols-2 gap-1 sm:grid-cols-5" aria-label="Nearby chapter render status">
                 {windowState.chapters.map(c => {
-                  const labels = {cached_verified:'Cached', archived_verified:'In Drive', queued:'Waiting for GPU', running:'Rendering', failed:'Failed — retry', missing_render:'Not rendered', source_unanalyzed:'Analysis needed', source_missing:'No source', worker_status_unavailable:'Status unavailable', complete:'Completed'};
-                  const detail = c.state === 'running' && c.total > 0 ? ` · ${c.done || 0}/${c.total}` : '';
-                  return <div key={c.chapter} className="rounded bg-white/10 px-2 py-1"><strong>{c.chapter}</strong><br/>{labels[c.state] || 'Pending'}{detail}</div>;
+                  const labels = {cached_verified:'Cached', archived_verified:'In Drive', queued:'Waiting for GPU', running:'Rendering', failed:'Failed — retry', missing_render:'Not rendered', source_unanalyzed:'Analysis needed', source_attribution_review:'Speaker review needed', source_attribution_invalid:'Source verification failed', source_missing:'No source', worker_status_unavailable:'Status unavailable', complete:'Completed'};
+                  const detail = c.state === 'source_attribution_review' && Number.isInteger(c.unresolved) ? ' (' + c.unresolved + ' cues)' : c.state === 'running' && c.total > 0 ? ` · ${c.done || 0}/${c.total}` : '';
+                  return <div key={c.chapter} className="rounded bg-white/10 px-2 py-1"><strong>{c.chapter}</strong><br/>{c.phase === 'speaker_review_cooldown' ? 'Review cooldown' : c.attribution_audit?.cast_review_required && !c.attribution_audit.legacy_fallback ? 'Cast review needed' : c.phase === 'speaker_attribution_review_required' ? 'Speaker review needed' : labels[c.state] || 'Pending'}{detail}{c.attribution_audit?.legacy_fallback && <><br/>Legacy analysis ({c.attribution_audit.unresolved ?? '?'} uncertain)</>}</div>;
                 })}
               </div>
               <p className="mt-1 text-white/70">{windowState.worker_connected ? 'GPU worker configured; free runtime availability varies.' : 'GPU worker unavailable.'}</p>
