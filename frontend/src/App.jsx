@@ -11,6 +11,7 @@ import {
 
 import HomePage from "./pages/HomePage";
 import PlayerPage from "./pages/PlayerPage";
+import StudioPage from "./pages/StudioPage";
 
 export default function App() {
 
@@ -36,6 +37,7 @@ export default function App() {
 
         />
 
+        <Route path="/studio" element={<StudioPage />} />
       </Routes>
 
     </BrowserRouter>

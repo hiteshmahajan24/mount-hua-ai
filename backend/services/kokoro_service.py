@@ -1,4 +1,3 @@
-from kokoro import KPipeline
 
 # ============================================
 # GLOBAL PIPELINE
@@ -20,6 +19,8 @@ def initialize_pipeline():
             "\nInitializing Kokoro..."
         )
 
+        # Keep catalog and cached audio available without importing TTS models.
+        from kokoro import KPipeline
         pipeline = KPipeline(
             lang_code='a'
         )
