@@ -7,6 +7,8 @@ from hosted_catalog import MetadataDrive,encode,decode,validate_catalog
 from hosted_sources import SourceArchive
 from hosted_qwen_render import render
 from hosted_speaker_auto import configured_reviewer,future_cast
+from hosted_art_queue import active_art,configured_queue
+from hosted_story_art import ArtError,MAX_CUE_BYTES
 from hosted_colab_client import eligible_t4,call
 import hosted_colab_connection as colab
 class JobLedger:
@@ -26,7 +28,7 @@ class JobLedger:
             return result
 class RenderBroker:
     def __init__(self,archive,store,source,ledger,reviewer=None):
-        self.archive=archive;self.store=store;self.source=source;self.ledger=ledger;self.reviewer=reviewer
+        self.archive=archive;self.store=store;self.source=source;self.ledger=ledger;self.reviewer=reviewer;self.art_queue=configured_queue(ledger,store)
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='colab-render');self.lock=threading.RLock();self.task=None;self.last_window=None
     def queue(self,ch,retry=False):
         if str(ch) in self.store.catalog()['chapters']:return {'chapter':ch,'state':'archived_verified'}
@@ -50,9 +52,21 @@ class RenderBroker:
             try:
                 for n in (ch+1,ch+2,ch-1,ch-2):
                     if 1<=n<=999999:self.queue(n)
+                for n in (ch,ch+1,ch+2,ch-1,ch-2):
+                    if n>=296:self.reconcile_art(n)
             except Exception:pass
             self.wake()
         threading.Thread(target=select,daemon=True,name='mh-window-enqueue').start()
+    def reconcile_art(self,ch):
+        if not self.art_queue or ch<296:return
+        try:
+            row=self.store.catalog()['chapters'].get(str(ch))
+            if not row or self.art_queue.status(ch,row['version']):return
+            version=row['version'];atomic(self.archive._record(ch,version),row['archive'])
+            with self.archive.lease(ch,version) as folder:
+                with (folder/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
+                self.art_queue.enqueue(ch,version,blob)
+        except (ArchiveError,ArtError,OSError):pass  # Art failure must not interrupt audio.
     def status(self,ch):
         source=self.source.status(ch)
         row=self.ledger.read()[0]['jobs'].get(str(ch),None)
@@ -72,7 +86,7 @@ class RenderBroker:
             if self.task is None or self.task.done():self.task=self.pool.submit(self._drain)
     def _claim(self):
         def op(doc):
-            if any(r.get('state')=='running' for r in doc['jobs'].values()):return False,None
+            if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
             rows=sorted((r for r in doc['jobs'].values() if r.get('state')=='queued'),key=lambda x:x['updated'])
             if not rows:return False,None
             row=rows[0];row.update(state='running',phase='checking_source',updated=time.time());return True,dict(row)
@@ -140,6 +154,11 @@ class RenderBroker:
                         actual=self.store.catalog()
                         if actual!=doc:raise ArchiveError("Published edition was not verified")
                     self._mark(ch,jid,'verified_in_drive',len(plan),len(plan),'complete')
+                    if self.art_queue and ch>=296:
+                        try:
+                            with (dest/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
+                            self.art_queue.enqueue(ch,version,blob)
+                        except (ArchiveError,ArtError,OSError):pass
                     self.archive.prune()
             except Exception:
                 try:self._mark(ch,jid,'render_or_archive_failed',0,0,'failed')

@@ -30,11 +30,17 @@ export function matchesNarration(audio, chapter, version) {
     audio.getAttribute('src') === `/media/${chapter}/${version}/audio.mp3`);
 }
 
-export async function loadStoryArt(chapter, version, signal) {
+export async function loadStoryArt(chapter, version, signal, onGeneration) {
   if (!Number.isInteger(chapter) || !/^[a-f0-9]{32}$/.test(version)) return null;
   const response = await fetch(`/api/art/${chapter}/${version}`, {
     signal, cache:'no-store', credentials:'same-origin'
   });
   if (!response.ok) return null;
-  return validateStoryArt(await response.json(), chapter, version);
+  const data = await response.json();
+  if (data?.chapter === chapter && data.audio_version === version && data.state === 'not_ready') {
+    const g = data.generation;
+    const state = g?.state;
+    if (['queued','running','review_required','failed','complete'].includes(state) && Number.isInteger(g.done) && Number.isInteger(g.total) && g.done >= 0 && g.done <= g.total && g.total <= 48) onGeneration?.({state, done:g.done, total:g.total});
+  }
+  return validateStoryArt(data, chapter, version);
 }

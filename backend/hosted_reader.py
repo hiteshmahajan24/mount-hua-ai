@@ -221,7 +221,13 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
     def story_art_index(chapter:int,version:str):
         from hosted_story_art import public_manifest
         verified=verified_story_art(chapter,version)
-        return public_manifest(verified) if verified else {'chapter':chapter,'audio_version':version,'state':'not_ready','scenes':[]}
+        if verified:return public_manifest(verified)
+        status=None
+        queue=getattr(getattr(reader,'broker',None),'art_queue',None)
+        if queue:
+            try:status=queue.status(chapter,version)
+            except (ArchiveError,ValueError):pass
+        return {'chapter':chapter,'audio_version':version,'state':'not_ready','scenes':[],**({'generation':status} if status else {})}
     @app.api_route('/art/{chapter}/{version}/{revision}/{scene_id}.webp',methods=['GET','HEAD'])
     def story_art_asset(chapter:int,version:str,revision:str,scene_id:str):
         from hosted_story_art import asset_bytes,ArtError

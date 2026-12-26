@@ -22,12 +22,21 @@ export default function StoryArtLayer({ chapter, version, audioRef, onStatus }) 
   useEffect(() => {
     const controller = new AbortController();
     onStatus('loading');
-    loadStoryArt(chapter, version, controller.signal).then(result => {
-      if (controller.signal.aborted) return;
-      setManifest(result);
-      onStatus(result ? 'ready' : 'not_ready');
-    }).catch(() => { if (!controller.signal.aborted) onStatus('not_ready'); });
-    return () => controller.abort();
+    let timer;
+    async function check() {
+      let generation = null;
+      try {
+        const result = await loadStoryArt(chapter, version, controller.signal, g => { generation = g; });
+        if (controller.signal.aborted) return;
+        setManifest(result);
+        onStatus(result ? 'ready' : generation || 'not_ready');
+        if (!result) timer = setTimeout(check, 30000);
+      } catch {
+        if (!controller.signal.aborted) { onStatus('not_ready'); timer = setTimeout(check, 30000); }
+      }
+    }
+    void check();
+    return () => { controller.abort(); clearTimeout(timer); };
   }, [chapter, version, onStatus]);
 
   useEffect(() => {
