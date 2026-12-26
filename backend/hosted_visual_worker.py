@@ -1,0 +1,178 @@
+"""Private approved visual inputs and durable candidate orchestration, never publication."""
+import hashlib, io, json, os, re, tempfile, time, zipfile, math
+from pathlib import Path
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from hosted_catalog import decode,encode
+from hosted_story_art import ArtError
+from services.private_archive import _id,atomic
+MAX_BATCH=4
+MAX_BYTES=64*1024*1024
+MAX_REF=8*1024*1024
+def canonical(x):return json.dumps(x,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode()
+def digest(b):return hashlib.sha256(b).hexdigest()
+def cipher(key,domain,b):
+    n=os.urandom(12);return b'MHV1'+n+AESGCM(key).encrypt(n,b,domain.encode())
+def uncipher(key,domain,b):
+    if not b.startswith(b'MHV1') or len(b)>MAX_BYTES+32:raise ArtError('Invalid private visual object')
+    try:return AESGCM(key).decrypt(b[4:16],b[16:],domain.encode())
+    except Exception:raise ArtError('Visual object authentication failed') from None
+def revision(v):return isinstance(v,str) and bool(re.fullmatch('[0-9a-f]{40}',v))
+class InputsNotReady(ArtError):pass
+class ApprovedInputs:
+    def __init__(self,metadata,backend,key,index,archive,store,planner=None,queue=None):self.metadata=metadata;self.backend=backend;self.key=key;self.index=_id(index);self.archive=archive;self.store=store;self.planner=planner;self.queue=queue
+    def read(self,kind,oid):
+        b,_=self.metadata.read(_id(oid));return decode(kind,b,self.key)
+    def prepare(self,row):
+        index_blob,index_tag=self.metadata.read(self.index);index=decode('visual-inputs-v1',index_blob,self.key)
+        if index.get('schema')!=1:raise ArtError('Invalid visual input index')
+        oid=index.get('plans',{}).get(f"{row['chapter']}:{row['version']}")
+        if not oid and self.planner is None:raise InputsNotReady('waiting_approved_visual_inputs')
+        plan=self.read('visual-plan-v1',oid) if oid else None
+        from hosted_story_art import parse_final_cues,MAX_CUE_BYTES
+        from hosted_semantic_art import semantic_scenes
+        current=self.store.catalog()['chapters'].get(str(row['chapter']),{})
+        if current.get('version')!=row['version'] or current.get('archive',{}).get('state')!='verified':raise ArtError('Audio archive changed')
+        atomic(self.archive._record(row['chapter'],row['version']),current['archive'])
+        with self.archive.lease(row['chapter'],row['version']) as folder:
+            with (folder/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
+        if digest(blob)!=row['cue_hash']:raise ArtError('Final cues changed')
+        cues=parse_final_cues(blob)
+        if plan is None:
+            if self.queue is None or not self.queue.reserve_planner(row):raise InputsNotReady('waiting_approved_visual_inputs')
+            beats=self.planner.plan(json.loads(blob),index)
+            plan={'approved':True,'chapter':row['chapter'],'version':row['version'],'cue_hash':row['cue_hash'],'art_revision':row['art_revision'],'beats':beats,'origin':'automatic_validated_visual_draft'}
+            oid=self.backend.reserve()
+            with tempfile.TemporaryDirectory(prefix='mh-visual-plan-') as t:
+                p=Path(t)/'plan.enc';p.write_bytes(encode('visual-plan-v1',plan,self.key));self.backend.put(oid,p)
+            if self.read('visual-plan-v1',oid)!=plan:raise ArtError('Visual draft readback failure')
+            index.setdefault('plans',{})[f"{row['chapter']}:{row['version']}"]=oid
+            self.metadata.replace(self.index,encode('visual-inputs-v1',index,self.key),index_tag)
+        if (plan.get('approved') is not True or plan.get('chapter')!=row['chapter'] or plan.get('version')!=row['version'] or plan.get('cue_hash')!=row['cue_hash'] or plan.get('art_revision')!=row['art_revision']):raise InputsNotReady('waiting_approved_visual_inputs')
+        scenes=semantic_scenes([c['id'] for c in cues],plan.get('beats'))
+        timings=[{k:s[k] for k in ('id','first_cue','last_cue')} for s in scenes]
+        if row.get('semantic_bound') and timings!=row['scenes']:raise ArtError('Semantic revision changed')
+        refs={}
+        for spec,timing in zip(scenes,timings):
+            if not isinstance(spec,dict) or set(spec)!={'id','first_cue','last_cue','prompt','negative','characters','seed'} or {k:spec[k] for k in timing}!=timing:raise ArtError('Visual plan exact cue mismatch')
+            if not isinstance(spec['prompt'],str) or not 20<=len(spec['prompt'])<=1600 or not isinstance(spec['negative'],str) or len(spec['negative'])>1000 or type(spec['seed']) is not int or not 0<=spec['seed']<2**32:raise ArtError('Invalid minimal visual prompt')
+            cast=spec['characters']
+            if not isinstance(cast,list) or len(cast)>3:raise ArtError('Invalid visual cast')
+            seen=set()
+            for item in cast:
+                if not isinstance(item,dict) or set(item)!={'id','region'}:raise ArtError('Invalid character region')
+                name=item['id'];box=item['region']
+                if not isinstance(name,str) or not re.fullmatch('[a-z0-9_-]{1,48}',name) or name in seen or not isinstance(box,list) or len(box)!=4 or any(type(x) not in (float,int) or not math.isfinite(x) or not 0<=x<=1 for x in box) or not (box[0]<box[2] and box[1]<box[3]):raise ArtError('Invalid approved reference region')
+                seen.add(name)
+                if name in refs:continue
+                record=index.get('refs',{}).get(name,{})
+                if record.get('approved') is not True or record.get('original') is not True:raise InputsNotReady('waiting_approved_references')
+                rev=record.get('revision')
+                if not isinstance(rev,str) or not re.fullmatch('[0-9a-f]{32}',rev):raise ArtError('Invalid reference revision')
+                with tempfile.TemporaryDirectory(prefix='mh-reference-') as temp:
+                    p=Path(temp)/'ref.enc';self.backend.get(_id(record['id']),p)
+                    if p.stat().st_size>MAX_REF+32:raise ArtError('Reference exceeds size bound')
+                    data=uncipher(self.key,f'visual-reference-v1:{name}:{rev}',p.read_bytes())
+                if digest(data)!=record.get('sha256'):raise ArtError('Original reference checksum mismatch')
+                from PIL import Image
+                with Image.open(io.BytesIO(data)) as im:
+                    if im.format!='PNG' or not (128<=im.width<=4096 and 128<=im.height<=4096):raise ArtError('Invalid original reference')
+                    im.load()
+                refs[name]=data
+        fingerprint=digest(canonical({'plan':plan,'references':{k:digest(v) for k,v in refs.items()}}))
+        return scenes,refs,fingerprint,timings
+
+def verify_bundle(blob,request):
+    if not 1<=len(blob)<=MAX_BYTES:raise ArtError('Candidate size exceeds bound')
+    from PIL import Image
+    with zipfile.ZipFile(io.BytesIO(blob)) as z:
+        names=z.namelist();expected={s['id']+'.webp' for s in request['scenes']}
+        if len(names)!=len(set(names)) or set(names)!=expected|{'receipt.json'} or sum(x.file_size for x in z.infolist())>MAX_BYTES:raise ArtError('Candidate bundle coverage mismatch')
+        receipt=json.loads(z.read('receipt.json'))
+        if receipt.get('request_sha256')!=digest(canonical(request)) or receipt.get('gpu')!='T4' or set(receipt.get('images',{}))!=expected:raise ArtError('Invalid remote visual receipt')
+        for name in expected:
+            data=z.read(name)
+            if digest(data)!=receipt['images'][name]:raise ArtError('Candidate image checksum mismatch')
+            with Image.open(io.BytesIO(data)) as im:
+                if im.format!='WEBP' or im.size!=(1344,768):raise ArtError('Candidate dimensions mismatch')
+                im.load()
+        timing=receipt.get('inference_seconds',[])
+        if len(timing)!=len(expected) or any(type(v) not in (int,float) or not math.isfinite(v) or v<=0 for v in timing):raise ArtError('Invalid measured inference times')
+        prep=receipt.get('prep_seconds')
+        if type(prep) not in (int,float) or not math.isfinite(prep) or prep<0:raise ArtError('Invalid setup timing')
+        return {'inference_seconds':timing,'prep_seconds':prep,'gpu':'T4'}
+
+def measured_capacity(receipts):
+    warm=[];wall=0.;prep=0.;count=0
+    for receipt in receipts:
+        m=receipt['measurements'];samples=m['inference_seconds']
+        count+=len(samples);prep+=m['prep_seconds'];wall+=m.get('batch_wall_seconds',0)
+        warm.extend(samples[1:] if m['prep_seconds']>1 else samples)
+    return {'samples':count,'warm_samples':len(warm),'estimated_warm_images_per_hour':round(3600/(sum(warm)/len(warm)),2) if len(warm)>=3 else None,'measured_batch_wall_seconds':round(wall,2),'measured_model_prep_seconds':round(prep,2),'quota_guaranteed':False}
+
+class CandidateStore:
+    def __init__(self,backend,key):self.backend=backend;self.key=key
+    def domain(self,row,receipt):return f"visual-candidate-v1:{row['chapter']}:{row['version']}:{row['art_revision']}:{receipt['start']}:{receipt['end']}:{receipt['request_hash']}"
+    def save(self,row,request,blob,plan_hash):
+        measurements=verify_bundle(blob,request)
+        receipt={'id':self.backend.reserve(),'sha256':digest(blob),'bytes':len(blob),'start':request['start'],'end':request['end'],'plan_hash':plan_hash,'request_hash':digest(canonical(request)),'measurements':measurements}
+        with tempfile.TemporaryDirectory(prefix='mh-candidate-') as t:
+            p=Path(t)/'candidate.enc';p.write_bytes(cipher(self.key,self.domain(row,receipt),blob));self.backend.put(receipt['id'],p)
+        if self.read(row,receipt)!=blob:raise ArtError('Candidate readback mismatch')
+        return receipt
+    def read(self,row,r):
+        with tempfile.TemporaryDirectory(prefix='mh-candidate-read-') as t:
+            p=Path(t)/'candidate.enc';self.backend.get(_id(r['id']),p)
+            if p.stat().st_size>MAX_BYTES+32:raise ArtError('Candidate ciphertext too large')
+            b=uncipher(self.key,self.domain(row,r),p.read_bytes())
+        if len(b)!=r['bytes'] or digest(b)!=r['sha256']:raise ArtError('Candidate checksum mismatch')
+        return b
+
+class VisualWorker:
+    def __init__(self,queue,inputs,storage,session_factory,model):
+        self.queue=queue;self.inputs=inputs;self.storage=storage;self.session_factory=session_factory;self.model=model
+    def run_one(self):
+        for row in self.queue.pending():
+            try:scenes,refs,plan_hash,timings=self.inputs.prepare(row)
+            except InputsNotReady as exc:self.queue.wait_for_inputs(row,str(exc));continue
+            except Exception:self.queue.wait_for_inputs(row);continue
+            plan_hash=digest(canonical({'inputs':plan_hash,'model':self.model}))
+            if row.get('candidate_plan_hash',plan_hash)!=plan_hash:self.queue.wait_for_inputs(row);continue
+            row=self.queue.bind_semantic(row,timings) if not row.get('semantic_bound') else row
+            if not row:continue
+            claim=self.queue.claim_free_colab(job=row['job'])
+            if not claim:self.queue.wait_for_inputs(row,'waiting_free_gpu');return False
+            row=claim;session=None;failed=False
+            try:
+                if self.queue.audio_pending():return True
+                covered=0
+                for receipt in row.get('candidate_batches',[]):
+                    if receipt['start']!=covered or receipt['plan_hash']!=plan_hash:raise ArtError('Candidate resume coverage conflict')
+                    self.storage.read(row,receipt);covered=receipt['end']
+                if covered!=row['done']:raise ArtError('Unverified prior visual checkpoint')
+                if row['done']<row['total']:
+                    session=self.session_factory(row)
+                    session.start(refs)
+                while row['done']<row['total'] and not self.queue.audio_pending():
+                    start=row['done'];end=min(start+MAX_BATCH,row['total'])
+                    request={'model':self.model,'start':start,'end':end,'scenes':scenes[start:end]}
+                    t=time.monotonic();b=session.render(request)
+                    receipt=self.storage.save(row,request,b,plan_hash)
+                    receipt['measurements']['batch_wall_seconds']=time.monotonic()-t
+                    row=self.queue.record_batch(row,receipt)
+            except Exception:failed=True
+            finally:
+                released=session is None or session.close()
+                if released:
+                    if not failed and row['done']==row['total']:self.queue.finish_candidates(row,runtime_released=True)
+                    else:self.queue.release(row,runtime_released=True,failed=failed)
+            return True
+        return False
+
+def configured_visual_worker(queue,archive,ledger):
+    if queue is None or os.getenv('MOUNT_HUA_FREE_VISUAL_WORKER')!='1':return None
+    index=os.getenv('MOUNT_HUA_VISUAL_INPUTS_ID','')
+    model={'base_revision':os.getenv('MOUNT_HUA_VISUAL_MODEL_REVISION',''),'adapter_revision':os.getenv('MOUNT_HUA_VISUAL_ADAPTER_REVISION','')}
+    if not index or not all(revision(v) for v in model.values()):return None
+    from hosted_colab_visual_session import RemoteVisualSession
+    from hosted_visual_planner import configured_planner
+    return VisualWorker(queue,ApprovedInputs(ledger.transport,archive.backend,ledger.key,index,archive,queue.store,configured_planner(),queue),CandidateStore(archive.backend,ledger.key),RemoteVisualSession,model)

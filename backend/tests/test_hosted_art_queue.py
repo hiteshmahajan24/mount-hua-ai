@@ -2,7 +2,7 @@ import json,unittest
 from hosted_art_queue import ArtQueue,active_art
 from hosted_render_jobs import JobLedger,RenderBroker
 from hosted_catalog import encode
-from hosted_story_art import ArtError
+from hosted_story_art import ArtError,parse_final_cues,propose_scene_ranges
 from services.private_archive import ArchiveError
 class Meta:
  def __init__(self):self.key=b'x'*32;self.doc=encode('jobs',{'schema':1,'jobs':{}},self.key);self.rev=1
@@ -18,14 +18,16 @@ class Sources:
 class TestArtQueue(unittest.TestCase):
  def setUp(self):
   m=Meta();self.ledger=JobLedger(m,m.key,'jobs-id');self.store=Store();self.q=ArtQueue(self.ledger,self.store);self.blob=json.dumps([{'start':i,'end':i+.8,'text':'synthetic'} for i in range(20)]).encode()
+ def bound(self):
+  row=self.q.enqueue(296,'a'*32,self.blob);return self.q.bind_semantic(row,propose_scene_ranges(parse_final_cues(self.blob),11)) # synthetic fixture only
  def test_scope_and_immutable_dedupe(self):
-  self.assertIsNone(self.q.enqueue(295,'a'*32,self.blob));a=self.q.enqueue(296,'a'*32,self.blob);b=self.q.enqueue(296,'a'*32,self.blob);self.assertEqual(a,b);self.assertEqual(a['total'],11)
+  self.assertIsNone(self.q.enqueue(295,'a'*32,self.blob));a=self.q.enqueue(296,'a'*32,self.blob);b=self.q.enqueue(296,'a'*32,self.blob);self.assertEqual(a,b);self.assertEqual(a['total'],0);self.assertEqual(a['scenes'],[]);self.assertIsNone(self.q.claim(free_confirmed=True,idle_confirmed=True));a=self.bound()
   self.assertEqual(a['scenes'][0]['first_cue'],'cue-0001');self.assertEqual(a['scenes'][-1]['last_cue'],'cue-0020')
   with self.assertRaises(ArtError):self.q.enqueue(296,'a'*32,self.blob+b' ')
   with self.assertRaises(ArtError):self.q.enqueue(299,'a'*32,self.blob)
   self.assertNotIn('scenes',self.q.status(296,'a'*32))
  def test_free_and_audio_priority_shared_claim(self):
-  self.q.enqueue(296,'a'*32,self.blob);self.assertIsNone(self.q.claim(free_confirmed=False,idle_confirmed=True));self.assertIsNone(self.q.claim(free_confirmed=True,idle_confirmed=False))
+  self.bound();self.assertIsNone(self.q.claim(free_confirmed=False,idle_confirmed=True));self.assertIsNone(self.q.claim(free_confirmed=True,idle_confirmed=False))
   broker=RenderBroker(None,self.store,Sources(),self.ledger);broker.wake=lambda:None;self.addCleanup(broker.pool.shutdown)
   broker.queue(299);self.assertIsNone(self.q.claim(free_confirmed=True,idle_confirmed=True));audio=broker._claim();self.assertIsNotNone(audio)
   self.assertIsNone(self.q.claim(free_confirmed=True,idle_confirmed=True));broker._mark(299,audio['job'],'done',1,1,'complete')
@@ -33,7 +35,7 @@ class TestArtQueue(unittest.TestCase):
   with self.assertRaises(ArtError):self.q.release(art,runtime_released=False)
   self.q.release(art,runtime_released=True);self.assertIsNotNone(broker._claim())
  def test_candidate_resume_and_strict_qa(self):
-  self.q.enqueue(296,'a'*32,self.blob);a=self.q.claim(free_confirmed=True,idle_confirmed=True);self.q.checkpoint(a,5)
+  self.bound();a=self.q.claim(free_confirmed=True,idle_confirmed=True);self.q.checkpoint(a,5)
   with self.assertRaises(ArtError):self.q.finish_candidates(a,runtime_released=True)
   self.q.release(a,runtime_released=True,failed=True);self.assertIsNone(self.q.claim(free_confirmed=True,idle_confirmed=True));self.q.retry(296,'a'*32);b=self.q.claim(free_confirmed=True,idle_confirmed=True);self.assertEqual(b['done'],5);self.assertNotEqual(a['claim'],b['claim'])
   with self.assertRaises(ArtError):self.q.checkpoint(a,11)
@@ -45,7 +47,7 @@ class TestArtQueue(unittest.TestCase):
   from PIL import Image
   from hosted_art_vault import ArtVault
   from test_hosted_art_vault import Store as VaultStore,KEY
-  self.q.enqueue(296,'a'*32,self.blob);row=self.q.claim(free_confirmed=True,idle_confirmed=True);self.q.checkpoint(row,row['total']);self.q.finish_candidates(row,runtime_released=True)
+  self.bound();row=self.q.claim(free_confirmed=True,idle_confirmed=True);self.q.checkpoint(row,row['total']);self.q.finish_candidates(row,runtime_released=True)
   with tempfile.TemporaryDirectory() as temp:
    root=Path(temp);images=root/'images';images.mkdir();store=VaultStore();vault=ArtVault(store,store,KEY,'index_id',root/'cache');scenes=[]
    for i,scene in enumerate(row['scenes']):
@@ -55,6 +57,6 @@ class TestArtQueue(unittest.TestCase):
    self.assertEqual(store.counter,0);pointer=self.q.publish_reviewed(row,manifest,self.blob,images,vault,visual_qa=True);self.assertEqual(self.q.status(296,'a'*32)['state'],'complete');n=store.counter
    self.assertEqual(self.q.publish_reviewed(row,manifest,self.blob,images,vault,visual_qa=True),pointer);self.assertEqual(store.counter,n)
  def test_superseded_audio_cannot_claim(self):
-  self.q.enqueue(296,'a'*32,self.blob);self.store.rows['296']['version']='b'*32
+  self.bound();self.store.rows['296']['version']='b'*32
   self.assertIsNone(self.q.claim(free_confirmed=True,idle_confirmed=True))
 if __name__=='__main__':unittest.main()

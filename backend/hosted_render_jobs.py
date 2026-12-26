@@ -9,6 +9,7 @@ from hosted_sources import SourceArchive
 from hosted_qwen_render import render
 from hosted_speaker_auto import configured_reviewer,future_cast
 from hosted_art_queue import active_art,configured_queue
+from hosted_visual_worker import configured_visual_worker
 from hosted_story_art import ArtError,MAX_CUE_BYTES
 from hosted_colab_client import eligible_t4,call
 import hosted_colab_connection as colab
@@ -60,7 +61,7 @@ class JobLedger:
             return result
 class RenderBroker:
     def __init__(self,archive,store,source,ledger,reviewer=None):
-        self.archive=archive;self.store=store;self.source=source;self.ledger=ledger;self.reviewer=reviewer;self.art_queue=configured_queue(ledger,store)
+        self.archive=archive;self.store=store;self.source=source;self.ledger=ledger;self.reviewer=reviewer;self.art_queue=configured_queue(ledger,store);self.visual_worker=configured_visual_worker(self.art_queue,archive,ledger)
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='colab-render');self.lock=threading.RLock();self.task=None;self.last_window=None
     def queue(self,ch,retry=False):
         if str(ch) in self.store.catalog()['chapters']:return {'chapter':ch,'state':'archived_verified'}
@@ -142,7 +143,10 @@ class RenderBroker:
             # Never claim/allocate while another user-authorized GPU runtime is active.
             try:
                 jobs=self.ledger.read()[0]['jobs'].values()
-                if not any(r.get('state')=='queued' for r in jobs):return
+                if not any(r.get('state')=='queued' for r in jobs):
+                    if self.visual_worker and not any(r.get('state')=='running' for r in jobs):
+                        if self.visual_worker.run_one() and self.visual_worker.queue.audio_pending():continue
+                    return
                 if any(r.get('state')=='running' for r in jobs):return
                 if not eligible_t4() or call("list_runtimes",{}).get("runtimes"):return
                 row=self._claim()

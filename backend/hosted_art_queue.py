@@ -1,11 +1,22 @@
 """Durable, private story-art scheduling. Audio keeps priority; no model is silently enabled.
 External approved workers must use this shared ledger and explicit free-only eligibility.
 """
-import hashlib, os, re, time, uuid
+import hashlib, math, os, re, time, uuid
 from hosted_story_art import ArtError, parse_final_cues, propose_scene_ranges, validate_manifest
 from services.private_archive import ArchiveError
 
 MIN_CHAPTER=296
+MAX_VISUAL_SCENES=120
+DEFAULT_VISUAL_SCENES=11
+
+def choose_scene_count(cues,target=DEFAULT_VISUAL_SCENES,cadence_seconds=None,benchmark_confirmed=False):
+    if type(target) is not int or not 1<=target<=MAX_VISUAL_SCENES:raise ArtError("Invalid story-art scene count")
+    if cadence_seconds is not None and (type(cadence_seconds) not in (int,float) or not math.isfinite(cadence_seconds) or not 5<=cadence_seconds<=120):raise ArtError("Invalid desired display cadence")
+    if not cues:raise ArtError("Final audio cues required")
+    if benchmark_confirmed is True and cadence_seconds is not None:
+        target=math.ceil((cues[-1]["end"]-cues[0]["start"])/cadence_seconds)
+    elif target>12 and benchmark_confirmed is not True:target=DEFAULT_VISUAL_SCENES
+    return min(len(cues),MAX_VISUAL_SCENES,max(1,target))
 
 def _version(v):
     if not isinstance(v,str) or not re.fullmatch('[0-9a-f]{32}',v):raise ArtError('Invalid art audio version')
@@ -24,39 +35,79 @@ def active_art(doc):
     return any(r.get('state')=='running' for r in _jobs(doc).values())
 
 class ArtQueue:
-    def __init__(self,ledger,store,clock=time.time):self.ledger=ledger;self.store=store;self.clock=clock
+    def __init__(self,ledger,store,clock=time.time,scene_count=DEFAULT_VISUAL_SCENES,cadence_seconds=None,benchmark_confirmed=False):
+        self.ledger=ledger;self.store=store;self.clock=clock;self.scene_count=scene_count;self.cadence_seconds=cadence_seconds;self.benchmark_confirmed=benchmark_confirmed
     def enqueue(self,ch,version,cue_blob):
         if ch<MIN_CHAPTER:return None
         key=_key(ch,version);row=self.store.catalog()['chapters'].get(str(ch))
         if not row or row['version']!=version or row['archive']['state']!='verified':raise ArtError('Audio edition is not durably verified')
-        cues=parse_final_cues(cue_blob);digest=hashlib.sha256(cue_blob).hexdigest();scenes=propose_scene_ranges(cues,min(11,len(cues)))
+        cues=parse_final_cues(cue_blob);digest=hashlib.sha256(cue_blob).hexdigest();scenes=[]
         def op(doc):
             jobs=_jobs(doc);old=jobs.get(key)
             if old:
                 if old['cue_hash']!=digest:raise ArtError('Immutable cue revision conflict')
                 return False,dict(old)
-            row={'chapter':ch,'version':version,'cue_hash':digest,'scenes':scenes,'state':'queued','phase':'waiting_approved_worker','done':0,'total':len(scenes),'updated':self.clock(),'job':uuid.uuid4().hex,'art_revision':uuid.uuid4().hex}
+            row={'chapter':ch,'version':version,'cue_hash':digest,'scenes':scenes,'cue_count':len(cues),'semantic_required':True,'state':'queued','phase':'waiting_approved_visual_inputs','done':0,'total':len(scenes),'updated':self.clock(),'job':uuid.uuid4().hex,'art_revision':uuid.uuid4().hex}
             jobs[key]=row;return True,dict(row)
         return self.ledger.mutate(op)
     def status(self,ch,v):
         if ch<MIN_CHAPTER:return None
         row=_jobs(self.ledger.read()[0]).get(_key(ch,v))
         return {k:row[k] for k in ('state','phase','done','total','updated')} if row else None
-    def claim(self,*,free_confirmed,idle_confirmed):
+    def pending(self):
+        current=self.store.catalog()["chapters"];doc=self.ledger.read()[0]
+        if any(r.get("state") in ("queued","running") for r in doc["jobs"].values()) or active_art(doc):return []
+        return sorted((dict(r) for r in _jobs(doc).values() if r["state"]=="queued" and current.get(str(r["chapter"]),{}).get("version")==r["version"]),key=lambda r:(r["updated"],r["chapter"]))
+    def bind_semantic(self,row,scenes):
+        def op(doc):
+            old=_jobs(doc).get(_key(row['chapter'],row['version']))
+            if not old or old['job']!=row['job'] or old['state']!='queued' or old['done']!=0:return False,None
+            if not isinstance(scenes,list) or not 1<=len(scenes)<=min(MAX_VISUAL_SCENES,old.get('cue_count',10000)):raise ArtError('Invalid semantic scenes')
+            previous=0
+            for i,scene in enumerate(scenes,1):
+                if set(scene)!={'id','first_cue','last_cue'} or scene['id']!=f'scene-{i:03d}' or not all(re.fullmatch(r'cue-[0-9]{4,5}',scene[k]) for k in ('first_cue','last_cue')):raise ArtError('Invalid semantic cue identity')
+                a,b=(int(scene[k][4:]) for k in ('first_cue','last_cue'))
+                if a!=previous+1 or b<a:raise ArtError('Uncovered semantic cue')
+                previous=b
+            if previous!=old.get('cue_count',previous):raise ArtError('Semantic final cue mismatch')
+            if old.get('semantic_bound'):
+                if old['scenes']!=scenes:raise ArtError('Semantic plan already bound')
+                return False,dict(old)
+            old.update(scenes=scenes,total=len(scenes),semantic_bound=True,phase='waiting_free_gpu',updated=self.clock())
+            return True,dict(old)
+        return self.ledger.mutate(op)
+    def reserve_planner(self,row):
+        # One model attempt per audio revision; do not drain provider quota on every UI poll.
+        def op(doc):
+            old=_jobs(doc).get(_key(row['chapter'],row['version']))
+            if not old or old['job']!=row['job'] or old['state']!='queued' or old.get('planner_attempted'):return False,False
+            old.update(planner_attempted=True,phase='planning_visual_evidence',updated=self.clock())
+            return True,True
+        return self.ledger.mutate(op)
+    def audio_pending(self):
+        return any(r.get("state") in ("queued","running") for r in self.ledger.read()[0]["jobs"].values())
+    def wait_for_inputs(self,row,phase="waiting_approved_visual_inputs"):
+        if phase not in ("waiting_approved_visual_inputs","waiting_approved_references","waiting_free_gpu"):raise ArtError("Invalid visual wait phase")
+        def op(doc):
+            old=_jobs(doc).get(_key(row["chapter"],row["version"]))
+            if not old or old["job"]!=row["job"] or old["state"]!="queued" or old["phase"]==phase:return False,None
+            old["phase"]=phase;return True,dict(old)
+        return self.ledger.mutate(op)
+    def claim(self,*,free_confirmed,idle_confirmed,job=None):
         """Worker checks actual official free eligibility and empty runtime list immediately before CAS; no stale automatic takeover."""
         if free_confirmed is not True or idle_confirmed is not True:return None
         current=self.store.catalog()['chapters']
         def op(doc):
             if any(r.get('state') in ('queued','running') for r in doc['jobs'].values()) or active_art(doc):return False,None
-            eligible=sorted((r for r in _jobs(doc).values() if r['state']=='queued' and current.get(str(r['chapter']),{}).get('version')==r['version']),key=lambda r:(r['updated'],r['chapter']))
+            eligible=sorted((r for r in _jobs(doc).values() if r['state']=='queued' and r.get('semantic_bound') and (job is None or r['job']==job) and current.get(str(r['chapter']),{}).get('version')==r['version']),key=lambda r:(r['updated'],r['chapter']))
             if not eligible:return False,None
             row=eligible[0];row.update(state='running',phase='planning_and_rendering_candidates',claim=uuid.uuid4().hex,updated=self.clock());return True,dict(row)
         return self.ledger.mutate(op)
-    def claim_free_colab(self):
+    def claim_free_colab(self,job=None):
         """Approved worker entry point; check current official account eligibility and runtime list."""
         from hosted_colab_client import eligible_t4,call
         if not eligible_t4() or call('list_runtimes',{}).get('runtimes'):return None
-        return self.claim(free_confirmed=True,idle_confirmed=True)
+        return self.claim(free_confirmed=True,idle_confirmed=True,job=job)
     def recover_after_verified_idle(self,row):
         """Explicit recovery for an interrupted worker. Must verify known runtime is gone first; never terminate one."""
         from hosted_colab_client import call
@@ -72,6 +123,19 @@ class ArtQueue:
         def act(old):
             if type(done) is not int or not old['done']<=done<=old['total']:raise ArtError('Invalid candidate progress')
             old.update(done=done,updated=self.clock());return dict(old)
+        return self._change(row,act)
+    def record_batch(self,row,receipt):
+        """One independently readback-verified immutable encrypted candidate batch."""
+        from services.private_archive import _id
+        fields={'id','sha256','bytes','start','end','plan_hash','request_hash','measurements'}
+        if not isinstance(receipt,dict) or set(receipt)!=fields:raise ArtError('Invalid candidate batch receipt')
+        _id(receipt['id'])
+        if any(not isinstance(receipt[k],str) or not re.fullmatch('[0-9a-f]{64}',receipt[k]) for k in ('sha256','plan_hash','request_hash')):raise ArtError('Invalid candidate digest')
+        if type(receipt['bytes']) is not int or not 1<=receipt['bytes']<=64*1024*1024:raise ArtError('Invalid candidate batch size')
+        def act(old):
+            if type(receipt['start']) is not int or type(receipt['end']) is not int or receipt['start']!=old['done'] or not old['done']<receipt['end']<=old['total']:raise ArtError('Candidate batch coverage conflict')
+            if old.get('candidate_plan_hash',receipt['plan_hash'])!=receipt['plan_hash']:raise ArtError('Approved visual plan changed')
+            old['candidate_plan_hash']=receipt['plan_hash'];old.setdefault('candidate_batches',[]).append(receipt);old.update(done=receipt['end'],phase='verified_candidate_batch',updated=self.clock());return dict(old)
         return self._change(row,act)
     def release(self,row,*,runtime_released,failed=False):
         # Never relinquish the shared GPU lock merely because the lease is stale.
@@ -111,4 +175,10 @@ class ArtQueue:
         return self.ledger.mutate(op)
 
 def configured_queue(ledger,store):
-    return ArtQueue(ledger,store) if os.environ.get('MOUNT_HUA_ART_CATALOG_ID') and os.environ.get('MOUNT_HUA_FUTURE_ART_QUEUE','1')=='1' else None
+    if not os.environ.get('MOUNT_HUA_ART_CATALOG_ID') or os.environ.get('MOUNT_HUA_FUTURE_ART_QUEUE','1')!='1':return None
+    try:
+        count=int(os.environ.get('MOUNT_HUA_ART_SCENE_COUNT','11'));cadence=float(os.environ['MOUNT_HUA_ART_CADENCE_SEC']) if os.environ.get('MOUNT_HUA_ART_CADENCE_SEC') else None
+        confirmed=os.environ.get('MOUNT_HUA_ART_BENCHMARK_CONFIRMED')=='1'
+        choose_scene_count([{'start':0,'end':1}],count,cadence,confirmed)
+    except (ValueError,TypeError,ArtError):count,cadence,confirmed=11,None,False
+    return ArtQueue(ledger,store,scene_count=count,cadence_seconds=cadence,benchmark_confirmed=confirmed)
