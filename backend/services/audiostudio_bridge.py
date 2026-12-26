@@ -12,9 +12,12 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from services.private_archive import PrivateArchive, ArchiveError, ArchiveMissing, SOURCE
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, HTTPRedirectHandler, ProxyHandler, build_opener
@@ -149,7 +152,7 @@ def _concat(paths, output):
 
 
 class AudioStudioBridge:
-    def __init__(self, root=None, fetch=None, probe=None):
+    def __init__(self, root=None, fetch=None, probe=None, archive=None):
         self.root = Path(root or CACHE_FOLDER / "audiostudio-private").resolve()
         self.fetch = fetch or HttpClient()
         self.probe = probe or _probe
@@ -157,6 +160,15 @@ class AudioStudioBridge:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="studio-import")
         self.pending = {}
         self.errors = {}
+        self.archive = archive
+        self.archive_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="private-archive") if archive else None
+        self.archive_tasks = {}
+        self.archive_errors = {}
+        self.window_task = None
+        self.window_results = {}
+        self.window_checked_at = 0.0
+        if archive:
+            self.window_task=self.archive_pool.submit(self._recover_archive)
 
     @staticmethod
     def _rights(payload):
@@ -181,10 +193,11 @@ class AudioStudioBridge:
                     "director_mode":"offline", "gemini_free_tier_confirmed":False,
                     "gemini_text_consent":False, "video_direction":False, "video_ai":True,
                     "free_tier_confirmed":False, "cloud_text_consent":False}
-        allowed = set(defaults) | {"script", "authorized_original_or_licensed", "colab_text_consent"}
+        allowed = set(defaults) | {"script", "authorized_original_or_licensed", "colab_text_consent", "archive_source_text"}
         if set(payload) - allowed:
             raise BridgeError("Unsupported AudioStudio option; manage credentials in AudioStudio only")
-        normalized = {**defaults, **{k:v for k,v in payload.items() if k != "colab_text_consent"}}
+        if "archive_source_text" in payload and not isinstance(payload["archive_source_text"],bool):raise BridgeError("Source text archive requires explicit boolean consent")
+        normalized = {**defaults, **{k:v for k,v in payload.items() if k not in {"colab_text_consent","archive_source_text"}}}
         for key, value in defaults.items():
             if isinstance(value, bool) and not isinstance(normalized[key], bool):
                 raise BridgeError("Studio preferences must use explicit boolean values")
@@ -213,7 +226,9 @@ class AudioStudioBridge:
     def submit(self, chapter, payload):
         normalized = self._normalize(payload)
         folder = self._chapter(chapter)
-        digest = _sha(json.dumps({k:v for k,v in normalized.items() if k != "title"},ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8"))
+        identity={k:v for k,v in normalized.items() if k != "title"}
+        if payload.get("archive_source_text") is True:identity["archive_source_text"]=True
+        digest = _sha(json.dumps(identity,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8"))
         record = folder / "job.json"
         with self.lock:
             old = _read(record) if record.exists() else None
@@ -246,7 +261,8 @@ class AudioStudioBridge:
                 raise BridgeError("Invalid AudioStudio planner response")
             job = self._job(result.get("id"))
             _atomic(record, {"id":job,"fingerprint":digest,"plan":result.get("plan"),"reasons":result.get("reasons",[]),
-                             "authorized":True,"noncommercial":True,"video_requested":normalized["video_direction"]})
+                             "authorized":True,"noncommercial":True,"video_requested":normalized["video_direction"],
+                             **({"source_text_authorized":True,"source_text":normalized["script"]} if payload.get("archive_source_text") is True else {})})
             self.errors.pop(chapter,None)
             return result
 
@@ -322,11 +338,94 @@ class AudioStudioBridge:
         # The visual export is bound by manifests; a concatenated MP3 may differ slightly in padding.
         return data
 
+    def _queue_archive(self,chapter,version):
+        if not self.archive:return
+        pair=(chapter,version)
+        with self.lock:
+            existing=self.archive_tasks.get(pair)
+            if existing and not existing.done():return
+            self.archive_tasks[pair]=self.archive_pool.submit(self._archive_one,chapter,version)
+
+    def _archive_one(self,chapter,version):
+        try:
+            self.archive.archive(chapter,version)
+            with self.lock:self.archive_errors.pop((chapter,version),None)
+            self.archive.prune()
+        except (ArchiveError,OSError):
+            with self.lock:self.archive_errors[(chapter,version)]="Archive could not be verified; local rendition retained"
+
+    def select_cache_window(self,chapter):
+        if not self.archive:raise BridgeError("Private Drive archive is not configured")
+        self._chapter(chapter)
+        before=self.archive.window()
+        self.archive.set_window(chapter)
+        with self.lock:
+            if (self.window_task is None or self.window_task.done()) and (before!=self.archive.window() or time.monotonic()-self.window_checked_at>30):
+                self.window_task=self.archive_pool.submit(self._maintain_window)
+        return {"state":"checking","chapters":sorted(self.archive.window())}
+
+    def cache_status(self):
+        if not self.archive:raise BridgeError("Private Drive archive is not configured")
+        with self.lock:
+            return {"state":"checking" if self.window_task and not self.window_task.done() else "checked",
+                    "chapters":sorted(self.archive.window()),"results":dict(self.window_results),
+                    "archive_errors":len(self.archive_errors)}
+
+    def _recover_archive(self):
+        # Durable queue is the committed rendition + its reserved/verified archive index.
+        # On restart retry only these completed immutable versions; never allocate a new render job.
+        for folder in self.root.glob("*/versions/*"):
+            if not folder.parent.parent.name.isdecimal() or not HEX32.fullmatch(folder.name):continue
+            if not folder.is_dir() or folder.is_symlink():continue
+            self._archive_one(int(folder.parent.parent.name),folder.name)
+        if self.archive.window():self._maintain_window()
+
+    def _maintain_window(self):
+        # If center changes while a check is running, repeat for the new window.
+        while True:
+            snapshot=self.archive.window();results=self.archive.prefetch()
+            for chapter,state in results.items():
+                if state in {"verified_cached","verified_hydrated"}:
+                    try:
+                        version=_read(self._chapter(chapter)/"current.json")["version"]
+                        self._archive_one(chapter,version)
+                    except (BridgeError,ArchiveError,KeyError):pass
+                elif state in {"missing_render","corrupt_render"}:
+                    if not (self._chapter(chapter)/"job.json").is_file():
+                        results[chapter]="needs_authorized_source"
+                        continue
+                    try:
+                        _,job=self._registered(chapter)
+                        upstream=self.fetch("/jobs/"+job)
+                        state=upstream.get("state")
+                        if state=="complete":
+                            # Import the already authorized completed job, never synthesize it again.
+                            with self.lock:
+                                if chapter not in self.pending or self.pending[chapter].done():
+                                    self.pending[chapter]=self.pool.submit(self._import_task,chapter,job)
+                            results[chapter]="verified_job_import_queued"
+                        elif state in {"queued","rendering","mixing","waiting_external"}:
+                            results[chapter]="authorized_job_"+state
+                        else:results[chapter]="authorized_job_needs_review"
+                    except BridgeError:
+                        results[chapter]="registered_job_unavailable_or_requires_review"
+            self.archive.prune()
+            with self.lock:self.window_results=results;self.window_checked_at=time.monotonic()
+            _atomic(self.archive.meta/"window-results.json",{"chapters":sorted(snapshot),"results":results})
+            if self.archive.window()==snapshot:break
+
+    def media_lease(self,chapter,version):
+        return self.archive.lease(chapter,version) if self.archive else nullcontext()
+
     def _ready(self, chapter):
         pointer=self._chapter(chapter)/"current.json"
         if not pointer.exists():
             return None
         doc=_read(pointer)
+        if self.archive:
+            try:self.archive.ensure(chapter,doc.get("version"))
+            except ArchiveMissing:return None
+            except ArchiveError:raise BridgeError("Private archived rendition unavailable; existing audio retained") from None
         for name in MEDIA:
             self.resolve(chapter,doc.get("version"),name)
         return doc
@@ -334,8 +433,13 @@ class AudioStudioBridge:
     def poll(self, chapter):
         record,job = self._registered(chapter)
         ready=self._ready(chapter)
-        if ready and ready.get("job")==job:
+        if ready and ready.get("job")==job and bool(ready.get("source_text_authorized"))==bool(record.get("source_text_authorized")):
             result={**ready,"state":"ready","video_state":"off"}
+            if self.archive:
+                rec=self.archive._read_record(chapter,ready["version"])
+                result["archive_state"]="verified" if rec and rec.get("state")=="verified" else "pending"
+                if (chapter,ready["version"]) in self.archive_errors:result["archive_state"]="retry_needed_local_retained"
+                elif result["archive_state"]=="pending":self._queue_archive(chapter,ready["version"])
             if record.get("video_requested"):
                 try:
                     upstream=self.fetch("/jobs/"+job)
@@ -429,7 +533,7 @@ class AudioStudioBridge:
             raise BridgeError("Job not registered for this chapter")
         with self.lock:
             ready=self._ready(chapter)
-            if ready and ready.get("job")==job:
+            if ready and ready.get("job")==job and bool(ready.get("source_text_authorized"))==bool(record.get("source_text_authorized")):
                 return ready
         status=self.fetch("/jobs/"+job)
         if status.get("state")!="complete":
@@ -469,26 +573,40 @@ class AudioStudioBridge:
                 raise BridgeError("Joined chapter duration invalid")
             (stage/"captions.srt").write_text(_srt(all_cues),encoding="utf-8")
             _atomic(stage/"timestamps.json",all_cues)
-            files={name:{"bytes":(stage/name).stat().st_size,"sha256":_sha((stage/name).read_bytes())}
-                   for name in ("audio.mp3","captions.srt","timestamps.json")}
+            names=["audio.mp3","captions.srt","timestamps.json"]
+            include_source=record.get("source_text_authorized") is True
+            if include_source:
+                source=record.get("source_text")
+                if not isinstance(source,str) or not source.strip():raise BridgeError("Authorized source artifact unavailable")
+                (stage/SOURCE).write_bytes(source.encode("utf-8"));names.append(SOURCE)
+            files={name:{"bytes":(stage/name).stat().st_size,"sha256":_sha((stage/name).read_bytes())} for name in names}
             _atomic(stage/"manifest.json",{"job":job,"chapter":chapter,"private":True,"noncommercial":True,"duration":length,
                                           "quality":"technical AudioStudio manifest validated; subjective listening not verified",
-                                          "source_chunks":sources,"files":files})
+                                          "source_chunks":sources,"files":files,
+                                          **({"source_text_authorized":True} if include_source else {})})
             # Publish only to the ignored private cache; current legacy WAV pointer untouched.
             os.replace(stage,final)
-            pointer={"job":job,"version":version,"private":True,"duration":length,"noncommercial":True}
+            pointer={"job":job,"version":version,"private":True,"duration":length,"noncommercial":True,**({"source_text_authorized":True} if include_source else {})}
             with self.lock:
                 _atomic(self._chapter(chapter)/"current.json",pointer)
                 self.errors.pop(chapter,None)
+            self._queue_archive(chapter,version)
             return pointer
 
     def resolve(self, chapter, version, filename):
-        if not isinstance(version,str) or not HEX32.fullmatch(version) or filename not in MEDIA:
+        if not isinstance(version,str) or not HEX32.fullmatch(version) or filename not in MEDIA|{SOURCE}:
             raise BridgeError("Invalid private artifact identifier")
         parent=self._chapter(chapter)/"versions"/version
         result=parent/filename
+        if self.archive and not result.is_file():
+            try:self.archive.ensure(chapter,version)
+            except ArchiveError:raise BridgeError("Private archived artifact unavailable") from None
         if not parent.resolve().is_relative_to(self.root) or not result.is_file() or result.resolve().parent!=parent.resolve():
             raise BridgeError("Private audio artifact unavailable")
+        if filename==SOURCE:
+            manifest=_read(parent/"manifest.json");meta=manifest.get("files",{}).get(SOURCE,{})
+            if manifest.get("source_text_authorized") is not True or meta.get("bytes")!=result.stat().st_size or meta.get("sha256")!=_sha(result.read_bytes()):
+                raise BridgeError("Private source artifact is not authorized or hash verified")
         return result
 
 
@@ -499,5 +617,8 @@ def local_bridge():
     global _instance
     with _instance_lock:
         if _instance is None:
-            _instance=AudioStudioBridge()
+            root=CACHE_FOLDER / "audiostudio-private"
+            try:archive=PrivateArchive.from_env(root)
+            except ArchiveError:raise BridgeError("Private archive configuration unavailable") from None
+            _instance=AudioStudioBridge(root=root,archive=archive)
         return _instance

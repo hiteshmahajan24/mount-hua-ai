@@ -2,6 +2,7 @@ import os
 from fastapi import APIRouter, HTTPException, Request, Body
 from fastapi.responses import JSONResponse
 from services.audiostudio_bridge import BridgeError, local_bridge
+from services.private_archive import ArchiveError
 
 
 from services.progress_service import (
@@ -67,7 +68,7 @@ def _studio_urls(chapter, status):
         return {**status, "audio_url":base + "/audio.mp3",
                 "timestamps_url":base + "/timestamps.json",
                 "captions_url":base + "/captions.srt", "manifest_url":base + "/manifest.json",
-                "video_direction_url":base + "/video-direction"}
+                "video_direction_url":base + "/video-direction",**({"source_url":base+"/source.txt"} if status.get("source_text_authorized") else {})}
     return status
 
 
@@ -328,9 +329,29 @@ def studio_colab(chapter: int, request: Request, body: dict):
 @router.get("/private/audio-studio/{chapter}/versions/{version}/video-direction")
 def studio_direction(chapter: int, version: str, request: Request):
     _private_studio(request)
-    result=_studio_call(local_bridge().direction,chapter,version)
+    bridge=local_bridge()
+    try:
+        with bridge.media_lease(chapter,version):result=_studio_call(bridge.direction,chapter,version)
+    except ArchiveError:raise HTTPException(503,"Private archived rendition unavailable") from None
     return JSONResponse(result,headers={"Cache-Control":"private, no-store","Content-Disposition":"attachment; filename=video-direction.json"})
 
+
+@router.post("/private/audio-studio/{chapter}/cache-window", status_code=202)
+def studio_cache_window(chapter:int,request:Request):
+    _private_studio(request)
+    return _studio_call(local_bridge().select_cache_window,chapter)
+
+@router.get("/private/audio-studio/cache-status")
+def studio_cache_status(request:Request):
+    _private_studio(request)
+    return _studio_call(local_bridge().cache_status)
+
+class _LeasedFileResponse(FileResponse):
+    def __init__(self,*args,lease,**kwargs):
+        super().__init__(*args,**kwargs);self.lease=lease
+    async def __call__(self, scope, receive, send):
+        try:await super().__call__(scope,receive,send)
+        finally:self.lease.__exit__(None,None,None)
 
 @router.get("/private/audio-studio/{chapter}/external")
 def studio_external(chapter: int, request: Request):
@@ -359,10 +380,20 @@ def adopt_studio(chapter: int, request: Request, body: dict):
 @router.get("/private/audio-studio/{chapter}/versions/{version}/{name}")
 def private_studio_file(chapter: int, version: str, name: str, request: Request):
     _private_studio(request)
+    if name not in {"audio.mp3","timestamps.json","captions.srt","manifest.json","source.txt"}:raise HTTPException(404,"Private artifact not found")
+    bridge=local_bridge()
+    lease=bridge.media_lease(chapter,version)
     try:
-        path = local_bridge().resolve(chapter,version,name)
-    except BridgeError:
+        lease.__enter__()
+    except ArchiveError:
+        raise HTTPException(503,"Private archive unavailable; retry later") from None
+    try:
+        path=bridge.resolve(chapter,version,name)
+        if name=="audio.mp3" and bridge.archive:
+            bridge.select_cache_window(chapter)
+    except (BridgeError,ArchiveError):
+        lease.__exit__(None,None,None)
         raise HTTPException(404,"Private artifact not found") from None
     media = {"audio.mp3":"audio/mpeg","captions.srt":"application/x-subrip",
-             "timestamps.json":"application/json","manifest.json":"application/json"}
-    return FileResponse(path,media_type=media[name],headers={"Cache-Control":"private, no-store"})
+             "timestamps.json":"application/json","manifest.json":"application/json","source.txt":"text/plain; charset=utf-8"}
+    return _LeasedFileResponse(path,lease=lease,media_type=media[name],headers={"Cache-Control":"private, no-store"})

@@ -48,4 +48,27 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(response.json()['audio_url'],'/private/audio-studio/92/versions/'+'b'*32+'/audio.mp3')
         self.assertEqual(response.json()['timestamps_url'],'/private/audio-studio/92/versions/'+'b'*32+'/timestamps.json')
 
+    def test_private_file_range_and_lease_release(self):
+        from pathlib import Path
+        import tempfile
+        from contextlib import contextmanager
+        entered=[]
+        @contextmanager
+        def lease(*args):
+            entered.append('enter')
+            try:yield
+            finally:entered.append('exit')
+        with tempfile.TemporaryDirectory() as temp:
+            artifact=Path(temp)/'audio.mp3';artifact.write_bytes(b'0123456789')
+            with patch.dict(os.environ,{'MOUNT_HUA_ENABLE_AUDIOSTUDIO':'1'}),patch.object(routes,'local_bridge') as bridge:
+                bridge.return_value.archive=False;bridge.return_value.media_lease.side_effect=lease;bridge.return_value.resolve.return_value=artifact
+                response=self.client.get('/private/audio-studio/92/versions/'+'b'*32+'/audio.mp3',headers={'Range':'bytes=2-5'})
+            self.assertEqual(response.status_code,206);self.assertEqual(response.content,b'2345')
+            self.assertEqual(entered,['enter','exit']);self.assertEqual(response.headers['cache-control'],'private, no-store')
+    def test_cache_status_and_window_require_local_opt_in(self):
+        with patch.dict(os.environ,{'MOUNT_HUA_ENABLE_AUDIOSTUDIO':'0'}),patch.object(routes,'local_bridge') as bridge:
+            self.assertEqual(self.client.get('/private/audio-studio/cache-status').status_code,404)
+            self.assertEqual(self.client.post('/private/audio-studio/92/cache-window').status_code,404)
+            bridge.assert_not_called()
+
 if __name__=='__main__': unittest.main()

@@ -10,3 +10,8 @@ torch
 huggingface_hub
 python-multipart
 aiofiles
+
+# Optional private Drive archive layer
+cryptography>=42
+google-auth>=2
+requests>=2

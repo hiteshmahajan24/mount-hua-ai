@@ -201,4 +201,17 @@ class BridgeTests(unittest.TestCase):
         self.fetch.side_effect=stale
         with self.assertRaises(bridge.BridgeError): self.b.direction(99,ptr['version'])
 
+    def test_explicit_original_source_is_private_artifact_not_forwarded_option(self):
+        req={**PAYLOAD,'archive_source_text':True};self.b.submit(99,req)
+        self.assertNotIn('archive_source_text',self.fetch.call_args.kwargs['payload'])
+        ptr=self.b.import_complete(99,JOB)
+        self.assertTrue(ptr['source_text_authorized'])
+        self.assertEqual(self.b.resolve(99,ptr['version'],'source.txt').read_bytes(),PAYLOAD['script'].encode('utf-8'))
+        self.b.resolve(99,ptr['version'],'source.txt').write_bytes(b'tampered')
+        with self.assertRaises(bridge.BridgeError):self.b.resolve(99,ptr['version'],'source.txt')
+    def test_source_omitted_without_consent(self):
+        self.b.submit(99,PAYLOAD);ptr=self.b.import_complete(99,JOB)
+        self.assertFalse(ptr.get('source_text_authorized',False))
+        with self.assertRaises(bridge.BridgeError):self.b.resolve(99,ptr['version'],'source.txt')
+
 if __name__=='__main__': unittest.main()
