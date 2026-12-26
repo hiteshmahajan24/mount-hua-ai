@@ -9,6 +9,7 @@ from hosted_sources import SourceArchive
 from hosted_qwen_render import render
 from hosted_speaker_auto import configured_reviewer,future_cast
 from hosted_art_queue import active_art,configured_queue
+from hosted_colab_usage_hold import usage_hold,hold_in_doc,CODE
 from hosted_story_art import ArtError,MAX_CUE_BYTES
 from hosted_colab_client import eligible_t4,call
 import hosted_colab_connection as colab
@@ -29,6 +30,7 @@ def failure_code(exc):
     if isinstance(exc,OSError):return 'local_io'
     if isinstance(exc,RuntimeError):
         msg=str(exc)
+        if msg=='Colab allocation FAILED_PRECONDITION QUOTA_EXCEEDED_USAGE_TIME':return CODE
         match=re.fullmatch(r'Colab allocation (UNKNOWN|REQUEST_UNCERTAIN|OPERATION_PENDING|INVALID_OPERATION|HTTP_[45][0-9]{2}|RESOURCE_EXHAUSTED|FAILED_PRECONDITION|PERMISSION_DENIED|UNAVAILABLE|DEADLINE_EXCEEDED|INTERNAL|UNAUTHENTICATED)(?: [A-Z0-9_]{1,80})?',msg)
         if match:return 'colab_allocate_'+match[1].lower()
         match=re.fullmatch(r'Colab tool reported (UNKNOWN|FAILED_PRECONDITION|RESOURCE_EXHAUSTED|PERMISSION_DENIED|UNAVAILABLE|DEADLINE_EXCEEDED|NOT_FOUND) \([a-z_]{1,40}\)',msg)
@@ -101,7 +103,7 @@ class RenderBroker:
         except (ArchiveError,ArtError,OSError):pass  # Art failure must not interrupt audio.
     def status(self,ch):
         source=self.source.status(ch)
-        row=self.ledger.read()[0]['jobs'].get(str(ch),None)
+        doc,_=self.ledger.read();row=doc['jobs'].get(str(ch),None)
         if source in ('source_attribution_review','source_attribution_invalid') and (not row or row.get('state')!='running') and not (row and row.get('attribution_audit')) and not (self.reviewer and row and row.get('state')=='queued'):
             result={'state':source}
             if source=='source_attribution_review':result.update(self.source.review_summary(ch))
@@ -109,6 +111,9 @@ class RenderBroker:
         if row:
             result={k:row[k] for k in ('state','phase','done','total','updated','attribution_audit','failure_code') if k in row}
         else:result={'state': 'missing_render' if source=='analyzed_ready' else source}
+        hold=usage_hold(doc)
+        if hold and result.get('state') in ('queued','failed','missing_render'):
+            result.update(state='provider_usage_hold',phase='waiting_colab_usage_reset',provider_hold=hold)
         if source=='analyzed_ready' and getattr(self.source,'mode',None)=='shadow' and 'attribution_audit' not in result:
             audit=self.source.review_summary(ch)
             if audit.get('legacy_fallback'):result['attribution_audit']=audit
@@ -118,7 +123,7 @@ class RenderBroker:
             if self.task is None or self.task.done():self.task=self.pool.submit(self._drain)
     def _claim(self):
         def op(doc):
-            if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
+            if usage_hold(doc) or any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
             rows=sorted((r for r in doc['jobs'].values() if r.get('state')=='queued'),key=lambda x:x['updated'])
             if not rows:return False,None
             row=rows[0];row.update(state='running',phase='checking_source',updated=time.time());return True,dict(row)
@@ -129,7 +134,9 @@ class RenderBroker:
             if not row or row['job']!=jid:raise ArchiveError("Render job identity changed")
             row.update(state=state,phase=phase,done=done,total=total,updated=time.time())
             if audit is not None:row['attribution_audit']=audit
-            if error is not None:row['failure_code']=error
+            if error is not None:
+                row['failure_code']=error
+                if error==CODE:hold_in_doc(doc)
             return True,None
         # Retrying a state-only idempotent CAS is safe; never resubmit a GPU action.
         for attempt in range(3):
@@ -141,7 +148,9 @@ class RenderBroker:
         while True:
             # Never claim/allocate while another user-authorized GPU runtime is active.
             try:
-                jobs=self.ledger.read()[0]['jobs'].values()
+                doc,_=self.ledger.read()
+                if usage_hold(doc):return
+                jobs=doc['jobs'].values()
                 if not any(r.get('state')=='queued' for r in jobs):return
                 if any(r.get('state')=='running' for r in jobs):return
                 if not eligible_t4() or call("list_runtimes",{}).get("runtimes"):return

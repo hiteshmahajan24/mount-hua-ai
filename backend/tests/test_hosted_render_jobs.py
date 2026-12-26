@@ -77,4 +77,16 @@ class TestJobs(unittest.TestCase):
   with patch.object(self.ledger,'mutate',side_effect=transient),patch('hosted_render_jobs.time.sleep'):
    self.broker._mark(295,row['job'],'source_plan_verified',0,8)
   self.assertEqual(len(calls),2);self.assertEqual(self.broker.status(295)['total'],8)
+ def test_usage_quota_hold_is_durable_and_blocks_new_gpu_requests(self):
+  from unittest.mock import patch
+  from hosted_colab_usage_hold import CODE,REASON,usage_hold,record_verified_usage_hold,reset_verified_usage_hold
+  from hosted_render_jobs import failure_code
+  self.assertEqual(failure_code(RuntimeError('Colab allocation FAILED_PRECONDITION QUOTA_EXCEEDED_USAGE_TIME')),CODE)
+  row=self.broker.queue(295);self.broker._claim();self.broker._mark(295,row['job'],'Allocating free T4 GPU',0,152,'failed',error=CODE)
+  hold=usage_hold(self.ledger.read()[0]);self.assertEqual(hold['reason'],REASON);self.assertEqual(self.broker.status(295)['state'],'provider_usage_hold');self.broker.queue(283)
+  with patch('hosted_render_jobs.eligible_t4') as eligible,patch('hosted_render_jobs.call') as call:
+   self.broker._drain();eligible.assert_not_called();call.assert_not_called()
+  self.assertIsNone(self.broker._claim());self.assertEqual(record_verified_usage_hold(self.ledger,REASON),hold)
+  with self.assertRaises(ArchiveError):reset_verified_usage_hold(self.ledger,owner_authorized=True,provider_reset_verified=False,free_eligible=True,idle=True)
+  self.assertTrue(reset_verified_usage_hold(self.ledger,owner_authorized=True,provider_reset_verified=True,free_eligible=True,idle=True));self.assertIsNotNone(self.broker._claim())
 if __name__=='__main__':unittest.main()

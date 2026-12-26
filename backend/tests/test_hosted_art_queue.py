@@ -57,4 +57,12 @@ class TestArtQueue(unittest.TestCase):
  def test_superseded_audio_cannot_claim(self):
   self.q.enqueue(296,'a'*32,self.blob);self.store.rows['296']['version']='b'*32
   self.assertIsNone(self.q.claim(free_confirmed=True,idle_confirmed=True))
+ def test_usage_hold_blocks_art_while_eligibility_is_true(self):
+  from unittest.mock import patch
+  from hosted_colab_usage_hold import record_verified_usage_hold,REASON
+  self.q.enqueue(296,'a'*32,self.blob);a=self.q.claim(free_confirmed=True,idle_confirmed=True);self.q.checkpoint(a,3);self.q.fail_usage_time(a,reason=REASON,runtime_released=True)
+  self.assertEqual(self.q.status(296,'a'*32)['phase'],'waiting_colab_usage_reset');self.assertEqual(self.q.status(296,'a'*32)['done'],3)
+  self.assertIsNone(self.q.claim(free_confirmed=True,idle_confirmed=True))
+  with patch('hosted_colab_client.eligible_t4') as e,patch('hosted_colab_client.call') as c:
+   self.assertIsNone(self.q.claim_free_colab());e.assert_not_called();c.assert_not_called()
 if __name__=='__main__':unittest.main()

@@ -4,6 +4,7 @@ External approved workers must use this shared ledger and explicit free-only eli
 import hashlib, os, re, time, uuid
 from hosted_story_art import ArtError, parse_final_cues, propose_scene_ranges, validate_manifest
 from services.private_archive import ArchiveError
+from hosted_colab_usage_hold import usage_hold,hold_in_doc,REASON
 
 MIN_CHAPTER=296
 
@@ -40,14 +41,15 @@ class ArtQueue:
         return self.ledger.mutate(op)
     def status(self,ch,v):
         if ch<MIN_CHAPTER:return None
-        row=_jobs(self.ledger.read()[0]).get(_key(ch,v))
+        doc,_=self.ledger.read();row=_jobs(doc).get(_key(ch,v))
+        if row and row['state']=='queued' and usage_hold(doc):return {**{k:row[k] for k in ('done','total','updated')},'state':'queued','phase':'waiting_colab_usage_reset'}
         return {k:row[k] for k in ('state','phase','done','total','updated')} if row else None
     def claim(self,*,free_confirmed,idle_confirmed):
         """Worker checks actual official free eligibility and empty runtime list immediately before CAS; no stale automatic takeover."""
         if free_confirmed is not True or idle_confirmed is not True:return None
         current=self.store.catalog()['chapters']
         def op(doc):
-            if any(r.get('state') in ('queued','running') for r in doc['jobs'].values()) or active_art(doc):return False,None
+            if usage_hold(doc) or any(r.get('state') in ('queued','running') for r in doc['jobs'].values()) or active_art(doc):return False,None
             eligible=sorted((r for r in _jobs(doc).values() if r['state']=='queued' and current.get(str(r['chapter']),{}).get('version')==r['version']),key=lambda r:(r['updated'],r['chapter']))
             if not eligible:return False,None
             row=eligible[0];row.update(state='running',phase='planning_and_rendering_candidates',claim=uuid.uuid4().hex,updated=self.clock());return True,dict(row)
@@ -55,6 +57,7 @@ class ArtQueue:
     def claim_free_colab(self):
         """Approved worker entry point; check current official account eligibility and runtime list."""
         from hosted_colab_client import eligible_t4,call
+        if usage_hold(self.ledger.read()[0]):return None
         if not eligible_t4() or call('list_runtimes',{}).get('runtimes'):return None
         return self.claim(free_confirmed=True,idle_confirmed=True)
     def recover_after_verified_idle(self,row):
@@ -79,6 +82,13 @@ class ArtQueue:
         def act(old):
             old.update(state='failed' if failed else 'queued',phase='candidate_retry_required' if failed else 'waiting_approved_worker',updated=self.clock());old.pop('claim',None);return dict(old)
         return self._change(row,act)
+    def fail_usage_time(self,row,*,reason,runtime_released):
+        if reason!=REASON or runtime_released is not True:raise ArtError('Quota reason or runtime cleanup unverified')
+        def op(doc):
+            old=_jobs(doc).get(_key(row['chapter'],row['version']))
+            if not old or old['job']!=row['job'] or old['state']!='running' or old.get('claim')!=row.get('claim'):raise ArtError('Stale art worker claim')
+            hold_in_doc(doc);old.update(state='queued',phase='waiting_colab_usage_reset',updated=self.clock());old.pop('claim',None);return True,dict(old)
+        return self.ledger.mutate(op)
     def finish_candidates(self,row,*,runtime_released):
         if runtime_released is not True:raise ArtError('GPU cleanup unconfirmed; keep art lock')
         def act(old):

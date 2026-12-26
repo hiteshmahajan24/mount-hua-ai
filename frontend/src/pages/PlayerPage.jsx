@@ -1103,7 +1103,7 @@ const topButtonClass = `
               Story art: {storyArtEnabled ? 'ON' : 'OFF'}
             </button>
             {storyArtEnabled && <span role="status">{!activeStory ? 'Waiting for chapter audio' :
-              (typeof storyArtStatus === 'object' && storyArtStatus !== null ? ({queued:'Queued for approved art worker',running:`Illustrations ${storyArtStatus.done}/${storyArtStatus.total}`,review_required:'Candidates ready - visual review pending',failed:'Art generation needs retry',complete:'Checking approved art'}[storyArtStatus.state] || 'Original background') : ({loading:'Checking approved illustrations',loading_image:'Loading illustration',ready:'Synced to chapter audio',not_ready:'No approved art yet - original background',image_unavailable:'Image unavailable - original background'}[storyArtStatus] || 'Original background'))}</span>}
+              (typeof storyArtStatus === 'object' && storyArtStatus !== null ? ({queued:storyArtStatus.quotaHold ? 'Waiting for free Colab quota reset' : 'Queued for approved art worker',running:`Illustrations ${storyArtStatus.done}/${storyArtStatus.total}`,review_required:'Candidates ready - visual review pending',failed:'Art generation needs retry',complete:'Checking approved art'}[storyArtStatus.state] || 'Original background') : ({loading:'Checking approved illustrations',loading_image:'Loading illustration',ready:'Synced to chapter audio',not_ready:'No approved art yet - original background',image_unavailable:'Image unavailable - original background'}[storyArtStatus] || 'Original background'))}</span>}
           </div>
 
           {playerError && (
