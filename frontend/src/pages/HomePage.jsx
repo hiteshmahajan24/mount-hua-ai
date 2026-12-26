@@ -81,7 +81,7 @@ export default function HomePage() {
   const [catalogRetry,setCatalogRetry]=useState(0);
   const catalog=Object.values(chaptersMap).sort((a,b)=>a.chapter-b.chapter);
   const available=catalog.filter(c=>c.rendered||c.analyzed);
-  const firstAvailable=available.find(c=>c.rendered)??available[0]??(!catalog.some(c=>"rendered" in c||"analyzed" in c)?chaptersMap[285]:null);
+  const firstAvailable=available.find(c=>c.chapter===285&&c.rendered)??available.find(c=>c.rendered)??available[0]??(!catalog.some(c=>"rendered" in c||"analyzed" in c)?chaptersMap[285]:null);
   const retryCatalog=()=>{setShowIntro(false);setCatalogStatus("loading");setCatalogRetry(n=>n+1);};
   function featured(preferred,excluded=[]){const found=preferred.map(n=>chaptersMap[n]).filter(c=>c&&!excluded.includes(c.chapter));for(const c of [...available,...catalog]){if(found.length>=3)break;if(!excluded.includes(c.chapter)&&!found.some(x=>x.chapter===c.chapter))found.push(c);}return found.map(c=>c.chapter);}
   const trending=featured([286,287,288]);const more=featured([290,390,491],trending);

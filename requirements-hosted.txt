@@ -4,3 +4,7 @@ uvicorn==0.48.0
 cryptography==48.0.0
 google-auth==2.53.0
 requests==2.34.2
+
+httpx==0.28.1
+mutagen==1.47.0
+imageio-ffmpeg==0.6.0

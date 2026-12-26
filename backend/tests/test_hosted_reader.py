@@ -90,6 +90,19 @@ class HostedTests(unittest.TestCase):
         r=self.client.get('/media/1/'+VER+'/audio.mp3',headers={'Range':'bytes=2-5'});self.assertEqual(r.status_code,206);self.assertEqual(r.content,b'2345');self.assertEqual(r.headers['cache-control'],'private, no-store')
         self.assertEqual(self.client.get('/media/1/'+VER+'/source.txt').content,b'Original authorized fixture.')
         self.assertEqual(self.client.get('/media/999/'+VER+'/audio.mp3').status_code,404)
+    def test_window_status_never_labels_unrendered_chapters_as_running(self):
+        self.assertEqual(self.client.get('/api/window/1').status_code,401)
+        self.login();r=self.client.get('/api/window/1')
+        self.assertEqual(r.status_code,200)
+        data=r.json();self.assertFalse(data['worker_connected'])
+        self.assertEqual([x['chapter'] for x in data['chapters']],[1,2,3])
+        self.assertEqual(data['chapters'][0]['state'],'archived_verified')
+        self.assertEqual(data['chapters'][1]['state'],'missing_render')
+        self.client.get('/media/1/'+VER+'/audio.mp3',headers={'Range':'bytes=0-1'})
+        if self.reader.task:self.reader.task.result(timeout=5)
+        data=self.client.get('/api/window/1').json()
+        self.assertEqual(data['chapters'][0]['state'],'cached_verified')
+        self.assertEqual(data['chapters'][2]['state'],'missing_render')
     def test_progress_durable_after_fresh_instance_and_csrf(self):
         csrf=self.login();body={'chapter':1,'version':VER,'seconds':3.5}
         self.assertEqual(self.client.post('/api/progress',json=body,headers={'Origin':ORIGIN}).status_code,403)

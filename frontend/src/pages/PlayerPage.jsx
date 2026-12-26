@@ -28,7 +28,7 @@ import { useGlobalAudio }
 from "../components/AudioContext";
 
 
-import { prepareChapter } from "../utils/hostedApi";
+import { prepareChapter,loadWindow } from "../utils/hostedApi";
 import { loadChapters }
 from "../utils/chapters";
 
@@ -115,6 +115,8 @@ const [chaptersMap, setChaptersMap] =
   const [playerError, setPlayerError] = useState("");
   const [preparing, setPreparing] = useState(false);
   const loadedChapter = useRef(null);
+  const [windowState,setWindowState]=useState(null);
+  useEffect(()=>{let active=true;const check=()=>{if(document.hidden)return;loadWindow(chapter).then(x=>{if(active)setWindowState(x)}).catch(()=>{});};check();const timer=setInterval(check,15000);return()=>{active=false;clearInterval(timer)};},[chapter]);
   const preparingRef = useRef(false);
 
 const [currentSubtitle, setCurrentSubtitle] =

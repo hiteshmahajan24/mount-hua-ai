@@ -13,3 +13,11 @@
 !frontend/vite.config.js
 !frontend/src/
 !frontend/src/**
+
+!backend/hosted_sources.py
+!backend/hosted_colab_connection.py
+!backend/hosted_colab_client.py
+!backend/hosted_render_jobs.py
+!backend/hosted_qwen_render.py
+!backend/colab_batch_driver.py
+!backend/bundle_verify.py

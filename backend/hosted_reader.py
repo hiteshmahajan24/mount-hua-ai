@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from fastapi import FastAPI,Request,HTTPException
 from fastapi.responses import HTMLResponse,JSONResponse,PlainTextResponse,RedirectResponse,FileResponse,Response
 from starlette.concurrency import run_in_threadpool
-from services.private_archive import PrivateArchive,ArchiveError,atomic,MEDIA,SOURCE,_version
+from services.private_archive import PrivateArchive,ArchiveError,atomic,MEDIA,SOURCE,_version,validate
 from hosted_catalog import DurableCatalog,MetadataDrive
 
 COOKIE='__Host-mh_session'; LOGIN_COOKIE='__Host-mh_login'; SESSION_SECONDS=8*3600
@@ -52,8 +52,8 @@ class Config:
         except (ValueError,TypeError,UnicodeError,AttributeError):return None
 
 class Reader:
-    def __init__(self,archive,store):
-        self.archive=archive;self.store=store;self.lock=threading.RLock();self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='reader-prefetch');self.task=None;self.cached=None;self.checked=0
+    def __init__(self,archive,store,broker=None):
+        self.archive=archive;self.store=store;self.broker=broker;self.lock=threading.RLock();self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='reader-prefetch');self.task=None;self.cached=None;self.checked=0;self.window_results={};self.window_checked=0
     def catalog(self):
         with self.lock:
             if self.cached is None or time.monotonic()-self.checked>12:self.cached=self.store.catalog();self.checked=time.monotonic()
@@ -72,18 +72,40 @@ class Reader:
     def select(self,ch):
         snapshot=self.catalog()
         with self.lock:
-            before=self.archive.window();self.archive.set_window(ch)
+            before=self.archive.window();self.archive.set_window(ch);new_record=False
             for adjacent in self.archive.window():
                 row=snapshot['chapters'].get(str(adjacent))
-                if row:self.prepare(adjacent,row)
+                if row:
+                    if not self.archive._read_record(adjacent,row['version']):new_record=True
+                    self.prepare(adjacent,row)
             if self.task is None or self.task.done():
-                if before!=self.archive.window():self.task=self.pool.submit(self._prefetch)
+                if before!=self.archive.window() or new_record or time.monotonic()-self.window_checked>60:self.task=self.pool.submit(self._prefetch)
+        if self.broker:self.broker.window(ch)
     def _prefetch(self):
         try:
             while True:
-                snapshot=self.archive.window();self.archive.prefetch();self.archive.prune()
+                snapshot=self.archive.window();results=self.archive.prefetch();self.archive.prune()
+                with self.lock:self.window_results=results;self.window_checked=time.monotonic()
                 if self.archive.window()==snapshot:break
         except ArchiveError:pass
+    def window_status(self,ch):
+        if not 1<=ch<=999999:raise HTTPException(400,'Invalid chapter')
+        catalog=self.catalog()['chapters'];rows=[]
+        for n in range(max(1,ch-2),min(999999,ch+2)+1):
+            row=catalog.get(str(n));state='missing_render'
+            if row:
+                state='archived_verified'
+                try:
+                    folder=self.archive._folder(n,row['version'])
+                    if validate(folder,n)==row['archive']['manifest_hash']:state='cached_verified'
+                except (ArchiveError,OSError):pass
+            detail={'state':state}
+            if self.broker and not row:
+                try:detail=self.broker.status(n)
+                except ArchiveError:detail={'state':'worker_status_unavailable'}
+            rows.append({'chapter':n,**detail})
+        if self.broker:self.broker.wake()
+        return {'center':ch,'worker_connected':self.broker is not None,'prefetch_running':self.task is not None and not self.task.done(),'chapters':rows}
     def lease(self,ch,v,name):
         row=self.entry(ch,v)
         if name not in MEDIA|{SOURCE} or name==SOURCE and not row['source_text_authorized']:raise HTTPException(404,'Artifact not available')
@@ -176,6 +198,17 @@ def create_app(config=None,reader=None,frontend=None):
     def catalog(request:Request):
         rows=reader.catalog()['chapters'];progress=reader.store.progress()
         return {'chapters':[{'chapter':int(ch),**{k:row[k] for k in ('title','version','duration','source_text_authorized')}} for ch,row in sorted(rows.items(),key=lambda k:int(k[0]))],'progress':progress,'csrf':request.state.session['csrf']}
+    @app.get('/api/window/{chapter}')
+    def window_status(chapter:int):return reader.window_status(chapter)
+    @app.post('/api/render/{chapter}',status_code=202)
+    def request_render(chapter:int):
+        if not 1<=chapter<=999999:raise HTTPException(400,'Invalid chapter')
+        if not reader.broker:raise HTTPException(503,'Remote render worker not configured')
+        return reader.broker.queue(chapter,retry=True)
+    @app.get('/api/source-index')
+    def source_index():
+        if not reader.broker:return {'chapters':[]}
+        doc=reader.broker.source.get();return {'chapters':[{'chapter':int(n),'title':str(doc['raw'][n].get('title','Chapter '+n))[:200],'analyzed':n in doc['plans'],'rendered':False} for n in sorted(doc['raw'],key=int)]}
     @app.post('/api/progress')
     async def save(request:Request):
         try:
@@ -217,7 +250,13 @@ def configured_app():
         root=Path(os.environ.get('MOUNT_HUA_HOSTED_CACHE','/tmp/mount-hua-private-cache')).resolve();archive=PrivateArchive.from_env(root)
         if archive is None:raise ValueError('archive disabled')
         store=DurableCatalog(MetadataDrive(archive.backend),os.environ['MOUNT_HUA_CATALOG_ID'],os.environ['MOUNT_HUA_PROGRESS_ID'],archive.key)
-        return create_app(config,Reader(archive,store),frontend=os.environ.get("MOUNT_HUA_FRONTEND_DIST"))
+        broker=None
+        if os.environ.get("MOUNT_HUA_COLAB_CREDENTIAL_ENC") or os.environ.get("MOUNT_HUA_COLAB_CREDENTIAL_B64"):
+            try:
+                from hosted_render_jobs import configured_broker
+                broker=configured_broker(archive,store)
+            except (ArchiveError,RuntimeError,ValueError,KeyError,ImportError):broker=None
+        return create_app(config,Reader(archive,store,broker),frontend=os.environ.get("MOUNT_HUA_FRONTEND_DIST"))
     except (ArchiveError,OSError,KeyError,ValueError,TypeError):return create_app()
 
 app=configured_app()
