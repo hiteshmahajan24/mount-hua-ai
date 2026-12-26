@@ -25,6 +25,13 @@ export function sceneAt(manifest, time) {
   return manifest.scenes.find(scene => time >= scene.start && time < scene.end) ?? null;
 }
 
+export function preloadSceneWindow(manifest, current, ahead = 2) {
+  if (!manifest || !current || !Array.isArray(manifest.scenes)) return [];
+  const i = manifest.scenes.findIndex(s => s.id === current.id && s.url === current.url);
+  if (i < 0) return [];
+  const n = Number.isInteger(ahead) ? Math.min(3, Math.max(0, ahead)) : 2;
+  return manifest.scenes.slice(i, i + 1 + n);
+}
 export function matchesNarration(audio, chapter, version) {
   return Boolean(audio && audio.readyState > 0 && !audio.ended && !audio.error &&
     audio.getAttribute('src') === `/media/${chapter}/${version}/audio.mp3`);
@@ -40,7 +47,7 @@ export async function loadStoryArt(chapter, version, signal, onGeneration) {
   if (data?.chapter === chapter && data.audio_version === version && data.state === 'not_ready') {
     const g = data.generation;
     const state = g?.state;
-    if (['queued','running','review_required','failed','complete'].includes(state) && Number.isInteger(g.done) && Number.isInteger(g.total) && g.done >= 0 && g.done <= g.total && g.total <= 48) onGeneration?.({state, done:g.done, total:g.total});
+    if (['queued','running','review_required','failed','complete'].includes(state) && Number.isInteger(g.done) && Number.isInteger(g.total) && g.done >= 0 && g.done <= g.total && g.total <= 120) onGeneration?.({state, done:g.done, total:g.total});
   }
   return validateStoryArt(data, chapter, version);
 }

@@ -1,19 +1,22 @@
 import { useEffect, useState } from 'react';
-import { loadStoryArt, sceneAt, matchesNarration } from '../utils/storyArt';
+import { loadStoryArt, sceneAt, matchesNarration, preloadSceneWindow } from '../utils/storyArt';
 
-function StoryFrame({ scene, onStatus }) {
+function StoryFrame({ scene, active, onStatus }) {
   const [ready, setReady] = useState(false);
   const [failed, setFailed] = useState(false);
-  useEffect(() => { onStatus('loading_image'); }, [onStatus]);
+  useEffect(() => {
+    if (active) onStatus(failed ? 'image_unavailable' : ready ? 'ready' : 'loading_image');
+  }, [active, failed, ready, onStatus]);
   if (failed) return null;
-  // The original video/photo is always mounted underneath. Show a new frame
-  // only after it loads, and never keep an old scene visible while seeking.
+  // Keep the next two scene elements mounted but invisible. Their decoded
+  // images survive promotion to active, even with private no-store HTTP.
+  // The original theme remains underneath on seek, failure, or toggle-off.
   return <img src={scene.url} alt="" aria-hidden="true" draggable={false}
-    onLoad={() => { setReady(true); onStatus('ready'); }}
-    onError={() => { setFailed(true); onStatus('image_unavailable'); }}
-    className={`absolute inset-0 w-full h-full object-contain pointer-events-none transition-opacity duration-150 ${ready ? 'opacity-100' : 'opacity-0'}`} />;
+    loading="eager" fetchPriority={active ? 'high' : 'low'}
+    onLoad={() => setReady(true)}
+    onError={() => setFailed(true)}
+    className={'absolute inset-0 w-full h-full object-contain pointer-events-none transition-opacity duration-150 ' + (active && ready ? 'opacity-100' : 'opacity-0')} />;
 }
-
 export default function StoryArtLayer({ chapter, version, audioRef, onStatus }) {
   const [manifest, setManifest] = useState(null);
   const [scene, setScene] = useState(null);
@@ -70,5 +73,5 @@ export default function StoryArtLayer({ chapter, version, audioRef, onStatus }) 
     };
   }, [audioRef, chapter, version, manifest]);
 
-  return scene ? <StoryFrame key={scene.url} scene={scene} onStatus={onStatus} /> : null;
+  return preloadSceneWindow(manifest, scene).map(item => <StoryFrame key={item.url} scene={item} active={item.id === scene.id} onStatus={onStatus} />);
 }
