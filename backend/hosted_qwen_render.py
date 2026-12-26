@@ -27,6 +27,7 @@ def build_manifest(plan,jobid):
 
 def render(chapter,plan,jobid,work,progress,*,bundle_override=None):
     manifest=build_manifest(plan,jobid)
+    progress("Validating remote request",0,len(plan))
     last_done=0
     def report(phase):
         nonlocal last_done

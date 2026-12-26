@@ -49,4 +49,32 @@ class TestJobs(unittest.TestCase):
   self.assertEqual(row['state'],'queued')
   self.assertTrue(self.broker.status(295)['attribution_audit']['legacy_fallback'])
   self.assertEqual(source.render_plan(295),prior)
+ def test_failure_retains_stage_and_verified_progress_without_retry(self):
+  from unittest.mock import patch
+  from tempfile import TemporaryDirectory
+  from pathlib import Path
+  from types import SimpleNamespace
+  from hosted_render_jobs import failure_code
+  self.assertEqual(failure_code(RuntimeError('Colab allocation RESOURCE_EXHAUSTED PRIVATE_REASON')),'colab_allocate_resource_exhausted')
+  self.assertEqual(failure_code(RuntimeError('secret-like raw text https://example.invalid')),'unexpected_render_failure')
+  self.broker.source.render_plan=lambda ch:[{'text':'synthetic'}]*8
+  self.broker.queue(295)
+  with TemporaryDirectory() as folder:
+   self.broker.archive=SimpleNamespace(root=Path(folder))
+   def render(ch,plan,jid,temp,mark):
+    mark('Rendering verified GPU batch 2/2 (4 assets)',4,8);raise RuntimeError('AudioStudio GPU batch 2 failed')
+   with patch('hosted_render_jobs.eligible_t4',return_value=True),patch('hosted_render_jobs.call',return_value={'runtimes':[]}),patch('hosted_render_jobs.render',side_effect=render) as invoke:
+    self.broker._drain();invoke.assert_called_once()
+  result=self.broker.status(295)
+  self.assertEqual(result['phase'],'Rendering verified GPU batch 2/2 (4 assets)');self.assertEqual(result['done'],4);self.assertEqual(result['total'],8);self.assertEqual(result['state'],'failed');self.assertEqual(result['failure_code'],'gpu_batch_failed')
+ def test_bounded_status_retry_only(self):
+  from unittest.mock import patch
+  row=self.broker.queue(295);real=self.ledger.mutate;calls=[]
+  def transient(fn):
+   calls.append(1)
+   if len(calls)==1:raise ArchiveError('Private Drive connection unavailable')
+   return real(fn)
+  with patch.object(self.ledger,'mutate',side_effect=transient),patch('hosted_render_jobs.time.sleep'):
+   self.broker._mark(295,row['job'],'source_plan_verified',0,8)
+  self.assertEqual(len(calls),2);self.assertEqual(self.broker.status(295)['total'],8)
 if __name__=='__main__':unittest.main()

@@ -1,5 +1,6 @@
 """Durable private render queue. One free runtime, conditional claims, no duplicate retries."""
-import threading,time,tempfile,uuid,os
+import threading,time,tempfile,uuid,os,re,logging
+import httpx
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from services.private_archive import ArchiveError,PrivateArchive,atomic,validate
@@ -11,6 +12,37 @@ from hosted_art_queue import active_art,configured_queue
 from hosted_story_art import ArtError,MAX_CUE_BYTES
 from hosted_colab_client import eligible_t4,call
 import hosted_colab_connection as colab
+
+LOG=logging.getLogger("uvicorn.error")
+# Only stable allowlisted categories are persisted. Raw exceptions can contain
+# private text, URLs, credentials or arbitrary remote output and are never logged.
+def failure_code(exc):
+    if isinstance(exc,ArchiveError):
+        v=str(exc)
+        if v.startswith(('Private Drive','Durable metadata','Durable private','Render ledger','Private revision','Strong private')):return 'private_storage_metadata'
+        if v in ('Invalid source cue','Chapter exceeds validated remote cue limit'):return 'invalid_render_input'
+        return 'private_archive_validation'
+    if isinstance(exc,httpx.TimeoutException):return 'provider_timeout'
+    if isinstance(exc,httpx.TransportError):return 'provider_transport'
+    if isinstance(exc,httpx.HTTPStatusError):return 'provider_http_'+str(exc.response.status_code) if 400<=exc.response.status_code<=599 else 'provider_http'
+    if isinstance(exc,AssertionError):return 'manifest_or_artifact_validation'
+    if isinstance(exc,OSError):return 'local_io'
+    if isinstance(exc,RuntimeError):
+        msg=str(exc)
+        match=re.fullmatch(r'Colab allocation (UNKNOWN|REQUEST_UNCERTAIN|OPERATION_PENDING|INVALID_OPERATION|HTTP_[45][0-9]{2}|RESOURCE_EXHAUSTED|FAILED_PRECONDITION|PERMISSION_DENIED|UNAVAILABLE|DEADLINE_EXCEEDED|INTERNAL|UNAUTHENTICATED)(?: [A-Z0-9_]{1,80})?',msg)
+        if match:return 'colab_allocate_'+match[1].lower()
+        match=re.fullmatch(r'Colab tool reported (UNKNOWN|FAILED_PRECONDITION|RESOURCE_EXHAUSTED|PERMISSION_DENIED|UNAVAILABLE|DEADLINE_EXCEEDED|NOT_FOUND) \([a-z_]{1,40}\)',msg)
+        if match:return 'colab_tool_'+match[1].lower()
+        if msg=='Colab runtime release not confirmed':return 'runtime_cleanup_unconfirmed'
+        if msg=='Free T4 is not eligible':return 'free_gpu_unavailable'
+        if msg=='Colab already has a runtime; finish it first':return 'another_runtime_active'
+        if re.fullmatch(r'AudioStudio GPU batch [0-9]{1,4} failed',msg):return 'gpu_batch_failed'
+        if msg.startswith('Colab file upload failed HTTP '):return 'colab_transfer_upload'
+        if msg in ('Colab download failed','Colab file roundtrip failed'):return 'colab_transfer_download'
+        if msg.startswith('Colab runtime connection lookup failed HTTP '):return 'colab_connection_lookup'
+        if msg in ('Unexpected runtime identity','Unexpected session','Unexpected runtime endpoint','Colab runtime host not recognized'):return 'colab_runtime_identity'
+    return 'unexpected_render_failure'
+
 class JobLedger:
     def __init__(self,transport,key,object_id):
         self.transport=transport;self.key=key;self.id=object_id;self.lock=threading.RLock()
@@ -75,7 +107,7 @@ class RenderBroker:
             if source=='source_attribution_review':result.update(self.source.review_summary(ch))
             return result
         if row:
-            result={k:row[k] for k in ('state','phase','done','total','updated','attribution_audit') if k in row}
+            result={k:row[k] for k in ('state','phase','done','total','updated','attribution_audit','failure_code') if k in row}
         else:result={'state': 'missing_render' if source=='analyzed_ready' else source}
         if source=='analyzed_ready' and getattr(self.source,'mode',None)=='shadow' and 'attribution_audit' not in result:
             audit=self.source.review_summary(ch)
@@ -91,14 +123,20 @@ class RenderBroker:
             if not rows:return False,None
             row=rows[0];row.update(state='running',phase='checking_source',updated=time.time());return True,dict(row)
         return self.ledger.mutate(op)
-    def _mark(self,ch,jid,phase,done,total,state='running',audit=None):
+    def _mark(self,ch,jid,phase,done,total,state='running',audit=None,error=None):
         def op(doc):
             row=doc['jobs'].get(str(ch))
             if not row or row['job']!=jid:raise ArchiveError("Render job identity changed")
             row.update(state=state,phase=phase,done=done,total=total,updated=time.time())
             if audit is not None:row['attribution_audit']=audit
+            if error is not None:row['failure_code']=error
             return True,None
-        return self.ledger.mutate(op)
+        # Retrying a state-only idempotent CAS is safe; never resubmit a GPU action.
+        for attempt in range(3):
+            try:return self.ledger.mutate(op)
+            except ArchiveError:
+                if attempt==2:raise
+                time.sleep(.25*(attempt+1))
     def _drain(self):
         while True:
             # Never claim/allocate while another user-authorized GPU runtime is active.
@@ -110,7 +148,10 @@ class RenderBroker:
                 row=self._claim()
             except Exception:return
             if not row:return
-            ch=row['chapter'];jid=row['job'];mark=lambda phase,done,total:self._mark(ch,jid,phase,done,total)
+            ch=row['chapter'];jid=row['job'];last=['checking_source',0,0]
+            def mark(phase,done,total):
+                last[:]=[phase,done,total]
+                self._mark(ch,jid,phase,done,total)
             try:
                 # Recheck durable catalog to skip any intervening import.
                 if str(ch) in self.store.catalog()['chapters']:
@@ -140,13 +181,16 @@ class RenderBroker:
                                 self._mark(ch,jid,'cast_review_required',0,0,'failed',audit);continue
                 except ArchiveError:
                     self._mark(ch,jid,'speaker_attribution_review_required',0,0,'failed');continue
+                mark('source_plan_verified',0,len(plan))
                 with tempfile.TemporaryDirectory(prefix='.mh-colab-',dir=self.archive.root) as temp:
                     folder,duration=render(ch,plan,jid,Path(temp),mark)
+                    mark('validating_final_audio',len(plan),len(plan))
                     version=jid;dest=self.archive._folder(ch,version);dest.parent.mkdir(parents=True,exist_ok=True)
                     if not dest.exists():os.replace(folder,dest)
                     validate(dest,ch);atomic(self.archive.root/str(ch)/'current.json',{'version':version,'duration':duration,'private':True,'noncommercial':True,'source_text_authorized':False})
                     mark('archiving',len(plan),len(plan));rec=self.archive.archive(ch,version)
                     # Catalog updates use verified conditional Drive writes. No replacement of existing media.
+                    mark('publishing_catalog',len(plan),len(plan))
                     doc,tag=self.store._read('catalog',self.store.catalog_id)
                     if str(ch) not in doc['chapters']:
                         doc['chapters'][str(ch)]={'title':f'Chapter {ch}','version':version,'duration':duration,'archive':{k:rec[k] for k in ('id','manifest_hash','cipher_hash','state')},'source_text_authorized':False}
@@ -160,9 +204,11 @@ class RenderBroker:
                             self.art_queue.enqueue(ch,version,blob)
                         except (ArchiveError,ArtError,OSError):pass
                     self.archive.prune()
-            except Exception:
-                try:self._mark(ch,jid,'render_or_archive_failed',0,0,'failed')
-                except Exception:pass
+            except Exception as exc:
+                code=failure_code(exc)
+                LOG.warning('Mount Hua chapter %d failed at %s (%s; %d/%d)',ch,last[0],code,last[1],last[2])
+                try:self._mark(ch,jid,last[0],last[1],last[2],'failed',error=code)
+                except Exception:LOG.warning('Mount Hua chapter %d failure state not saved',ch)
                 # No blind allocation retries; later explicit retry can request again.
                 return
 def configured_broker(archive,store):
