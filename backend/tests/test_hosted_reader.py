@@ -48,6 +48,17 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(self.client.head('/media/1/'+VER+'/audio.mp3').status_code,401)
         self.assertEqual(self.client.get('/login',headers={'Host':'evil.invalid'}).status_code,403)
         self.assertNotIn('Original authorized fixture',self.client.get('/login').text)
+    def test_responsive_login_assets_and_no_index(self):
+        r=self.client.get('/login')
+        self.assertEqual(r.status_code,200)
+        self.assertIn('noindex',r.headers.get('x-robots-tag',''))
+        self.assertIn('href="/login.css"',r.text)
+        css=self.client.get('/login.css')
+        self.assertEqual(css.status_code,200)
+        self.assertIn('text/css',css.headers['content-type'])
+        self.assertIn('min-height:48px',css.text)
+        self.assertEqual(self.client.get('/assets/style.css').status_code,401)
+        self.assertEqual(self.client.get('/api/catalog').status_code,401)
     def test_login_csrf_and_invalid_password_rejected(self):
         r=self.client.get('/login');csrf=re.search(r'name="csrf" value="([^"]+)"',r.text)[1]
         self.assertEqual(self.client.post('/login',data={'password':PASSWORD,'csrf':csrf},headers={'Origin':'https://evil.invalid'}).status_code,403)
