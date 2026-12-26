@@ -4,7 +4,7 @@ External approved workers must use this shared ledger and explicit free-only eli
 import hashlib, os, re, time, uuid
 from hosted_story_art import ArtError, parse_final_cues, validate_manifest
 from services.private_archive import ArchiveError
-from hosted_colab_usage_hold import usage_hold,hold_in_doc,REASON
+from hosted_colab_usage_hold import usage_hold,hold_in_doc,REASON,local_fallback_allowed,observe_free_gpu
 
 MIN_CHAPTER=296
 MAX_VISUAL_SCENES=120
@@ -44,10 +44,13 @@ class ArtQueue:
         if ch<MIN_CHAPTER:return None
         doc,_=self.ledger.read();row=_jobs(doc).get(_key(ch,v))
         if row and row['state']=='queued' and usage_hold(doc):return {**{k:row[k] for k in ('done','total','updated')},'state':'queued','phase':'waiting_colab_usage_reset'}
-        return {k:row[k] for k in ('state','phase','done','total','updated')} if row else None
-    def pending(self):
+        return {k:row[k] for k in ('state','phase','done','total','updated','compute') if k in row} if row else None
+    def pending(self,*,local=False):
         current=self.store.catalog()["chapters"];doc=self.ledger.read()[0]
-        if usage_hold(doc) or any(r.get("state") in ("queued","running") for r in doc["jobs"].values()) or active_art(doc):return []
+        if active_art(doc):return []
+        if local:
+            if not local_fallback_allowed(doc) or any(r.get("state")=="running" for r in doc["jobs"].values()):return []
+        elif usage_hold(doc) or any(r.get("state") in ("queued","running") for r in doc["jobs"].values()):return []
         return sorted((dict(r) for r in _jobs(doc).values() if r["state"]=="queued" and current.get(str(r["chapter"]),{}).get("version")==r["version"]),key=lambda r:(r["updated"],r["chapter"]))
     def bind_semantic(self,row,scenes):
         def op(doc):
@@ -92,16 +95,30 @@ class ArtQueue:
             if usage_hold(doc) or any(r.get('state') in ('queued','running') for r in doc['jobs'].values()) or active_art(doc):return False,None
             eligible=sorted((r for r in _jobs(doc).values() if r['state']=='queued' and r.get('semantic_bound') and (job is None or r['job']==job) and current.get(str(r['chapter']),{}).get('version')==r['version']),key=lambda r:(r['updated'],r['chapter']))
             if not eligible:return False,None
-            row=eligible[0];row.update(state='running',phase='planning_and_rendering_candidates',claim=uuid.uuid4().hex,updated=self.clock());return True,dict(row)
+            row=eligible[0];row.update(state='running',phase='planning_and_rendering_candidates',compute='colab',claim=uuid.uuid4().hex,updated=self.clock());return True,dict(row)
         return self.ledger.mutate(op)
     def claim_free_colab(self,job=None):
         """Approved worker entry point; check current official account eligibility and runtime list."""
         from hosted_colab_client import eligible_t4,call
         if usage_hold(self.ledger.read()[0]):return None
-        if not eligible_t4() or call('list_runtimes',{}).get('runtimes'):return None
+        eligible=bool(eligible_t4());observe_free_gpu(self.ledger,eligible)
+        if not eligible or call('list_runtimes',{}).get('runtimes'):return None
         return self.claim(free_confirmed=True,idle_confirmed=True,job=job)
+    def claim_local(self,*,job,worker_id,owner_opt_in,resources_verified):
+        if owner_opt_in is not True or resources_verified is not True or not isinstance(worker_id,str) or not re.fullmatch('[0-9a-f]{32}',worker_id):return None
+        current=self.store.catalog()['chapters']
+        def op(doc):
+            if not local_fallback_allowed(doc) or active_art(doc) or any(r.get('state')=='running' for r in doc['jobs'].values()):return False,None
+            rows=[r for r in _jobs(doc).values() if r['job']==job and r['state']=='queued' and r.get('semantic_bound') and current.get(str(r['chapter']),{}).get('version')==r['version']]
+            if len(rows)!=1:return False,None
+            row=rows[0];row.update(state='running',phase='local_gpu_preparing',compute='local_rtx3050',worker_id=worker_id,claim=uuid.uuid4().hex,updated=self.clock());return True,dict(row)
+        return self.ledger.mutate(op)
+    def local_can_continue(self,row):
+        doc,_=self.ledger.read();old=_jobs(doc).get(_key(row['chapter'],row['version']))
+        return bool(old and old.get('state')=='running' and old.get('claim')==row['claim'] and old.get('worker_id')==row['worker_id'] and old.get('compute')=='local_rtx3050' and local_fallback_allowed(doc) and not any(r.get('state')=='running' for r in doc['jobs'].values()))
     def recover_after_verified_idle(self,row):
         """Explicit recovery for an interrupted worker. Must verify known runtime is gone first; never terminate one."""
+        if row.get('compute')=='local_rtx3050':raise ArtError('Local GPU recovery requires local process verification')
         from hosted_colab_client import call
         if call('list_runtimes',{}).get('runtimes'):raise ArtError('Runtime still active; no recovery')
         return self.release(row,runtime_released=True,failed=True)

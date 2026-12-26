@@ -10,7 +10,7 @@ from hosted_qwen_render import render
 from hosted_speaker_auto import configured_reviewer,future_cast
 from hosted_art_queue import active_art,configured_queue
 from hosted_visual_worker import configured_visual_worker
-from hosted_colab_usage_hold import usage_hold,hold_in_doc,CODE
+from hosted_colab_usage_hold import usage_hold,hold_in_doc,CODE,observe_free_gpu
 from hosted_story_art import ArtError,MAX_CUE_BYTES
 from hosted_colab_client import eligible_t4,call
 import hosted_colab_connection as colab
@@ -157,7 +157,8 @@ class RenderBroker:
                         if self.visual_worker.run_one() and self.visual_worker.queue.audio_pending():continue
                     return
                 if any(r.get('state')=='running' for r in jobs):return
-                if not eligible_t4() or call("list_runtimes",{}).get("runtimes"):return
+                eligible=bool(eligible_t4());observe_free_gpu(self.ledger,eligible)
+                if not eligible or call("list_runtimes",{}).get("runtimes"):return
                 row=self._claim()
             except Exception:return
             if not row:return

@@ -89,26 +89,29 @@ def verify_bundle(blob,request):
         names=z.namelist();expected={s['id']+'.webp' for s in request['scenes']}
         if len(names)!=len(set(names)) or set(names)!=expected|{'receipt.json'} or sum(x.file_size for x in z.infolist())>MAX_BYTES:raise ArtError('Candidate bundle coverage mismatch')
         receipt=json.loads(z.read('receipt.json'))
-        if receipt.get('request_sha256')!=digest(canonical(request)) or receipt.get('gpu')!='T4' or set(receipt.get('images',{}))!=expected:raise ArtError('Invalid remote visual receipt')
+        local=request.get('execution')=='local_rtx3050'
+        gpu='RTX3050-local' if local else 'T4';size=(768,448) if local else (1344,768)
+        if receipt.get('request_sha256')!=digest(canonical(request)) or receipt.get('gpu')!=gpu or set(receipt.get('images',{}))!=expected:raise ArtError('Invalid remote visual receipt')
         for name in expected:
             data=z.read(name)
             if digest(data)!=receipt['images'][name]:raise ArtError('Candidate image checksum mismatch')
             with Image.open(io.BytesIO(data)) as im:
-                if im.format!='WEBP' or im.size!=(1344,768):raise ArtError('Candidate dimensions mismatch')
+                if im.format!='WEBP' or im.size!=size:raise ArtError('Candidate dimensions mismatch')
                 im.load()
         timing=receipt.get('inference_seconds',[])
         if len(timing)!=len(expected) or any(type(v) not in (int,float) or not math.isfinite(v) or v<=0 for v in timing):raise ArtError('Invalid measured inference times')
         prep=receipt.get('prep_seconds')
         if type(prep) not in (int,float) or not math.isfinite(prep) or prep<0:raise ArtError('Invalid setup timing')
-        return {'inference_seconds':timing,'prep_seconds':prep,'gpu':'T4'}
+        return {'inference_seconds':timing,'prep_seconds':prep,'gpu':gpu,'dimensions':list(size)}
 
 def measured_capacity(receipts):
-    warm=[];wall=0.;prep=0.;startup=0.;count=0
+    warm=[];wall=0.;prep=0.;startup=0.;count=0;local_count=0
     for receipt in receipts:
         m=receipt['measurements'];samples=m['inference_seconds']
+        if m.get('gpu')=='RTX3050-local':local_count+=len(samples);continue
         count+=len(samples);prep+=m['prep_seconds'];wall+=m.get('batch_wall_seconds',0);startup+=m.get('runtime_start_seconds',0)
         warm.extend(samples[1:] if m['prep_seconds']>1 else samples)
-    return {'samples':count,'warm_samples':len(warm),'estimated_warm_images_per_hour':round(3600/(sum(warm)/len(warm)),2) if len(warm)>=3 else None,'measured_batch_wall_seconds':round(wall,2),'measured_model_prep_seconds':round(prep,2),'measured_runtime_start_seconds':round(startup,2),'measured_total_runtime_and_batch_seconds':round(startup+wall,2),'quota_guaranteed':False}
+    return {'samples':count,'local_samples':local_count,'warm_samples':len(warm),'estimated_warm_images_per_hour':round(3600/(sum(warm)/len(warm)),2) if len(warm)>=3 else None,'measured_batch_wall_seconds':round(wall,2),'measured_model_prep_seconds':round(prep,2),'measured_runtime_start_seconds':round(startup,2),'measured_total_runtime_and_batch_seconds':round(startup+wall,2),'quota_guaranteed':False}
 
 class CandidateStore:
     def __init__(self,backend,key):self.backend=backend;self.key=key

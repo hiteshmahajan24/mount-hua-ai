@@ -47,7 +47,7 @@ export async function loadStoryArt(chapter, version, signal, onGeneration) {
   if (data?.chapter === chapter && data.audio_version === version && data.state === 'not_ready') {
     const g = data.generation;
     const state = g?.state;
-    if (['queued','running','review_required','failed','complete'].includes(state) && Number.isInteger(g.done) && Number.isInteger(g.total) && g.done >= 0 && g.done <= g.total && g.total <= 120) onGeneration?.({state, done:g.done, total:g.total, quotaHold:g.phase === 'waiting_colab_usage_reset'});
+    if (['queued','running','review_required','failed','complete'].includes(state) && Number.isInteger(g.done) && Number.isInteger(g.total) && g.done >= 0 && g.done <= g.total && g.total <= 120) onGeneration?.({state, done:g.done, total:g.total, quotaHold:g.phase === 'waiting_colab_usage_reset', localGpu:g.compute === 'local_rtx3050'});
   }
   return validateStoryArt(data, chapter, version);
 }

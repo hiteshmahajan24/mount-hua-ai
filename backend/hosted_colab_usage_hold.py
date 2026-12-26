@@ -27,5 +27,23 @@ def reset_verified_usage_hold(ledger,*,owner_authorized,provider_reset_verified,
     def op(doc):
         if any(r.get('state')=='running' for r in doc['jobs'].values()) or any(r.get('state')=='running' for r in doc.get('art_jobs',{}).values()):raise ArchiveError('GPU work active; keep hold')
         if usage_hold(doc) is None:return False,False
-        del doc['colab_usage_hold'];return True,True
+        del doc['colab_usage_hold'];doc.pop('colab_unavailable_observation',None);return True,True
+    return ledger.mutate(op)
+
+LOCAL_WINDOW_SECONDS=600
+def local_fallback_allowed(doc,now=None):
+    if usage_hold(doc):return True
+    row=doc.get('colab_unavailable_observation')
+    if not isinstance(row,dict) or row.get('reason')!='free_gpu_unavailable' or type(row.get('observed')) not in (int,float):return False
+    now=time.time() if now is None else now
+    return 0<=now-row['observed']<=LOCAL_WINDOW_SECONDS
+
+def observe_free_gpu(ledger,available):
+    """Cloud's official eligibility observation; no reset of a usage hold."""
+    def op(doc):
+        if available is True:
+            if 'colab_unavailable_observation' not in doc:return False,None
+            del doc['colab_unavailable_observation'];return True,None
+        if local_fallback_allowed(doc):return False,None
+        doc['colab_unavailable_observation']={'reason':'free_gpu_unavailable','observed':time.time()};return True,None
     return ledger.mutate(op)
