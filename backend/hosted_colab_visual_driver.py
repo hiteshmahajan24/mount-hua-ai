@@ -18,11 +18,11 @@ def render(request_path,output):
     if 'T4' not in gpu:raise RuntimeError('Free T4 required')
     start=time.monotonic()
     if PIPE is None:
-        base=snapshot_download('cagliostrolab/animagine-xl-4.0',revision=model['base_revision'])
-        adapter=snapshot_download('h94/IP-Adapter',revision=model['adapter_revision'],allow_patterns=['sdxl_models/ip-adapter_sdxl.bin','sdxl_models/image_encoder/*','models/image_encoder/*'])
+        base=snapshot_download('cagliostrolab/animagine-xl-4.0',revision=model['base_revision'],allow_patterns=['model_index.json','scheduler/*','text_encoder/*','text_encoder_2/*','tokenizer/*','tokenizer_2/*','unet/*','vae/*'],ignore_patterns=['*.bin','*.ckpt'])
+        adapter=snapshot_download('h94/IP-Adapter',revision=model['adapter_revision'],allow_patterns=['sdxl_models/ip-adapter_sdxl.safetensors','sdxl_models/image_encoder/config.json','sdxl_models/image_encoder/model.safetensors'])
         PIPE=StableDiffusionXLPipeline.from_pretrained(base,torch_dtype=torch.float16,use_safetensors=True)
         PIPE.scheduler=EulerAncestralDiscreteScheduler.from_config(PIPE.scheduler.config)
-        PIPE.load_ip_adapter(adapter,subfolder='sdxl_models',weight_name='ip-adapter_sdxl.bin',image_encoder_folder='sdxl_models/image_encoder')
+        PIPE.load_ip_adapter(adapter,subfolder='sdxl_models',weight_name='ip-adapter_sdxl.safetensors',image_encoder_folder='sdxl_models/image_encoder')
         PIPE.enable_model_cpu_offload()
         MODEL=model
     if MODEL!=model:raise RuntimeError('Model revision changed')
