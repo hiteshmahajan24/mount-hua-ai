@@ -31,3 +31,4 @@
 !backend/hosted_speaker_auto.py
 !backend/hosted_local_speaker_review.py
 !backend/hosted_cast_review.py
+!backend/hosted_art_queue.py
