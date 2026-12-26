@@ -1,0 +1,5 @@
+# Local only; not part of hosted runtime image.
+cryptography>=42
+google-auth>=2
+requests>=2
+google-auth-oauthlib>=1.1,<2
