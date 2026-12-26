@@ -50,7 +50,7 @@ THINK=r'(?:thought|wondered|reflected|reasoned|considered|realized|remembered)'
 # Do not mistake punctuation in names or ordinary contractions for quote delimiters.
 QUOTE=re.compile(r'“[^”]+”|"[^"\n]+"|‘(?:[^’]|’(?=\w))+?’(?=\s|$|[,.!?;:])|(?<!\w)\x60[^\n]+?[\x27’](?=\s|$|[,.!?;:])')
 # Generic newly introduced proper names, additionally restricted to a reporting verb.
-PROPER=r'[A-Z][a-z]+(?:[- ][A-Z][a-z]+){0,3}'
+PROPER=r'(?!(?:When|While|After|Before|As|If|Then|Seeing|Looking|Unlike|The)\b)[A-Z][a-z]+(?:[- ][A-Z][a-z]+){0,3}'
 NONNAME={'he','she','they','we','i','you','it','the','a','an','and','but','then','someone','everyone','nobody','this','that','his','her','their','all'}
 
 def key(name):
@@ -144,7 +144,7 @@ def direct(raw,a,b,kind,names):
     variants={re.escape(n).replace(r'\ ',r'[\s-]+') for n in variants if n}
     name='(?:'+'|'.join(sorted(variants,key=len,reverse=True))+'|(?-i:'+PROPER+'))'
     # Named reporting verb. Words like "Alice asked Bob" support Alice, not Bob.
-    subj=rf'(?<![\w-])(?P<name>{name})(?:,\s*(?:who|having)\s+[^,\n.!?]{{1,65}},)?(?:\s+(?:looked|turned|stood|smiled|frowned|glared|gestured|lifted|raised|lowered|opened|closed|took|clenched)\b[^\n.!?"]{{0,75}}?\s+and)?\s+(?:(?:quietly|slowly|softly|loudly|angrily|calmly|finally|then|firmly|suddenly|habitually|simply)\s+)?(?P<verb>{verb})(?!\w)'
+    subj=rf'(?<![\w-])(?P<name>{name})(?:,\s*(?:who|having)\s+[^,\n.!?]{{1,65}},)?(?:\s+(?:looked|turned|stood|smiled|frowned|glared|gestured|lifted|raised|lowered|opened|closed|took|clenched|nodded|shook|paused)\b[^\n.!?"]{{0,75}}?\s+and)?\s+(?:(?:quietly|slowly|softly|loudly|angrily|calmly|finally|then|firmly|suddenly|habitually|simply)\s+)?(?P<verb>{verb})(?!\w)'
     inv=rf'(?P<verb>{verb})\s+(?:(?:quietly|slowly|softly|loudly)\s+)?(?P<name>{name})(?![\w-])'
     found=[]
     for side in ('before','after'):
@@ -169,6 +169,13 @@ def direct(raw,a,b,kind,names):
                     n=canonical(m.group('name'))
                     if n and (key(n) in {key(v) for v in names} or re.fullmatch(PROPER,m.group('name'))):
                         found.append((n,base+m.start(),base+m.end(),'after'))
+    before=[item for item in found if item[3]=='before']
+    if len(before)>1:
+        # In "When Alice shouted, Bob nodded and said, ...", the last
+        # explicit reporting clause introduces the actual following quote.
+        # Still hold when a subsequent post-quotation tag contradicts it.
+        nearest=max(before,key=lambda x:x[2])
+        found=[nearest]+[item for item in found if item[3]=='after']
     unique={key(x[0]) for x in found}
     if len(unique)>1:return 'conflict',None
     if found:

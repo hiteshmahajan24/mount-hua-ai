@@ -101,5 +101,10 @@ class TestSpeakerAttribution(unittest.TestCase):
         plan=archive(raw,[old('Alice','Wait.')]).plan(1)
         self.assertFalse(any('Supported formats' in x['text'] for x in plan))
         self.assertFalse(any('Return of the Mount Hua Sect' in x['text'] for x in plan))
+
+    def test_subordinate_reporting_clause_does_not_become_speaker_name(self):
+        raw='When Alice shouted, shocked, Bob nodded and said, “Wait.”'
+        plan=archive(raw,[old('Alice','Wait.'),old('Bob','Other words.')]).plan(1)
+        self.assertEqual(next(x for x in plan if x['kind']=='dialogue')['speaker'],'Bob')
 if __name__=='__main__':unittest.main()
 
