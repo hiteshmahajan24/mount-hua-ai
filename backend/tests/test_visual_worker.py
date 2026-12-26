@@ -43,6 +43,17 @@ class TestVisualWorker(unittest.TestCase):
   self.q.ledger.mutate(lambda doc:(doc['jobs'].update({'test':{'state':'queued'}}) is None,None))
   w=VisualWorker(self.q,Input(),self.storage,lambda r:self.fail('GPU allocated'),{})
   self.assertFalse(w.run_one())
+ def test_exact_quota_error_persists_hold_and_blocks_planning(self):
+  from hosted_colab_usage_hold import usage_hold,REASON
+  class Quota(Session):
+   def start(self,refs):raise RuntimeError('Colab allocation FAILED_PRECONDITION '+REASON)
+  with patch.object(self.q,'claim_free_colab',side_effect=lambda job:self.q.claim(free_confirmed=True,idle_confirmed=True,job=job)):
+   w=VisualWorker(self.q,Input(),self.storage,Quota,{})
+   self.assertTrue(w.run_one())
+  self.assertEqual(usage_hold(self.q.ledger.read()[0])['reason'],REASON)
+  self.assertEqual(self.q.status(296,'a'*32)['phase'],'waiting_colab_usage_reset')
+  with patch.object(w.inputs,'prepare') as prepare:
+   self.assertFalse(w.run_one());prepare.assert_not_called()
  def test_corrupt_bundle_rejected(self):
   with self.assertRaises(Exception):verify_bundle(b'fake',{'scenes':[]})
 if __name__=='__main__':unittest.main()

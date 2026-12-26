@@ -37,3 +37,4 @@
 !backend/hosted_visual_planner.py
 !backend/hosted_colab_visual_driver.py
 !backend/hosted_colab_visual_session.py
+!backend/hosted_colab_usage_hold.py

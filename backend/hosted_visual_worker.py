@@ -5,6 +5,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from hosted_catalog import decode,encode
 from hosted_story_art import ArtError
 from services.private_archive import _id,atomic
+from hosted_colab_usage_hold import REASON,record_verified_usage_hold
 MAX_BATCH=4
 MAX_BYTES=64*1024*1024
 MAX_REF=8*1024*1024
@@ -141,7 +142,7 @@ class VisualWorker:
             if not row:continue
             claim=self.queue.claim_free_colab(job=row['job'])
             if not claim:self.queue.wait_for_inputs(row,'waiting_free_gpu');return False
-            row=claim;session=None;failed=False;startup=0.
+            row=claim;session=None;failed=False;quota_failed=False;startup=0.
             try:
                 if self.queue.audio_pending():return True
                 covered=0
@@ -160,10 +161,15 @@ class VisualWorker:
                     receipt['measurements']['batch_wall_seconds']=time.monotonic()-t
                     receipt['measurements']['runtime_start_seconds']=startup;startup=0.
                     row=self.queue.record_batch(row,receipt)
-            except Exception:failed=True
+            except Exception as exc:
+                failed=True
+                quota_failed=isinstance(exc,RuntimeError) and str(exc)=='Colab allocation FAILED_PRECONDITION '+REASON
             finally:
                 released=session is None or session.close()
-                if released:
+                if quota_failed:
+                    if released:self.queue.fail_usage_time(row,reason=REASON,runtime_released=True)
+                    else:record_verified_usage_hold(self.queue.ledger,REASON)
+                elif released:
                     if not failed and row['done']==row['total']:self.queue.finish_candidates(row,runtime_released=True)
                     else:self.queue.release(row,runtime_released=True,failed=failed)
             return True
