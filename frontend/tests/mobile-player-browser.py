@@ -21,7 +21,7 @@ URL=f"http://127.0.0.1:{server.server_port}/player?chapter=285"
 VIEWS=[(360,780),(390,844),(412,915),(667,375),(844,390)]
 try:
     with sync_playwright() as p:
-        launch={"args":["--autoplay-policy=no-user-gesture-required"]}
+        launch={"args":["--autoplay-policy=no-user-gesture-required","--disable-gpu","--disable-software-rasterizer","--renderer-process-limit=1","--disable-background-networking","--no-first-run"]}
         if os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE"):
             launch["executable_path"]=os.environ["PLAYWRIGHT_CHROMIUM_EXECUTABLE"]
         browser=p.chromium.launch(**launch)
@@ -88,6 +88,13 @@ try:
             assert audio.evaluate("(a)=>!a.paused")
             page.wait_for_function("document.documentElement.dataset.qaNarrators === '1' && document.documentElement.dataset.qaDetached === '0'")
             print(f"{width}x{height}: dock={round(bounds['height'])}px; no overflow; hide/restore; options; drawer; audio intact")
+        # Exercise a real pointer seek in the actual seek control; range fixture
+        # must expose a genuinely seekable timeline before checking saved resume.
+        seek=page.get_by_role('slider',name='Seek chapter')
+        b=seek.bounding_box()
+        page.wait_for_function("document.querySelector('audio').seekable.length>0 && document.querySelector('audio').seekable.end(0)>20")
+        seek.click(position={"x":round(b['width']*.16),"y":round(b['height']/2)})
+        page.wait_for_function("document.querySelector('audio').currentTime>10")
         # Explicit pause still saves a genuine current position.
         before_pause=audio.evaluate("(a)=>a.currentTime")
         page.get_by_role("button",name="Pause chapter",exact=True).click()
@@ -98,7 +105,8 @@ try:
         page.get_by_text("Synthetic chapter 285",exact=True).first.wait_for()
         page.get_by_role("button",name="Play chapter",exact=True).click()
         page.wait_for_function("document.documentElement.dataset.qaNarrators === '1'")
-        assert page.locator("audio").first.evaluate("(a)=>a.currentTime") >= max(0,saved-1)
+        page.wait_for_function("(saved)=>document.querySelector('audio').currentTime>=saved-1",arg=saved,timeout=6000)
+        print(f"Saved pause {saved:.2f}s; resumed {page.locator('audio').first.evaluate('(a)=>a.currentTime'):.2f}s")
         assert errors==[],errors
         browser.close()
 finally:

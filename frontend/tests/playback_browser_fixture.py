@@ -1,5 +1,5 @@
 """Manual local browser QA harness, synthetic silence only; never contacts production."""
-import io,json,time,wave
+import io,json,re,time,wave
 from pathlib import Path
 from http.server import ThreadingHTTPServer,SimpleHTTPRequestHandler
 from urllib.parse import urlparse
@@ -26,7 +26,24 @@ class Handler(SimpleHTTPRequestHandler):
         if path.startswith('/api/window/'):self.answer({'center':int(path.split('/')[-1]),'chapters':[{'chapter':n,'state':'cached_verified'} for n in (285,286,287)],'worker_connected':False});return
         if path.startswith('/media/') and path.endswith('/timestamps.json'):
             time.sleep(.6);self.answer([{'start':0,'end':25,'text':'Synthetic test cue'}]);return
-        if path.startswith('/media/') and path.endswith('/audio.mp3'):self.answer(WAV,'audio/wav');return
+        if path.startswith('/media/') and path.endswith('/audio.mp3'):
+            # Mirror the hosted FileResponse byte-range contract so a real
+            # browser can seek and resume this synthetic silent audio.
+            range_header=self.headers.get('Range')
+            start,end,status=0,len(WAV)-1,200
+            if range_header:
+                match=re.fullmatch(r'bytes=(\d+)-(\d*)',range_header)
+                if not match:
+                    self.send_error(416);return
+                start=int(match.group(1));end=min(int(match.group(2)),len(WAV)-1) if match.group(2) else len(WAV)-1
+                if start>end or start>=len(WAV):
+                    self.send_error(416);return
+                status=206
+            self.send_response(status);self.send_header('Content-Type','audio/wav')
+            self.send_header('Accept-Ranges','bytes')
+            self.send_header('Content-Length',str(end-start+1))
+            if status==206:self.send_header('Content-Range',f'bytes {start}-{end}/{len(WAV)}')
+            self.end_headers();self.wfile.write(WAV[start:end+1]);return
         if path.startswith('/theme/'):self.send_error(404);return
         return super().do_GET()
 if __name__=='__main__':ThreadingHTTPServer(('127.0.0.1',8974),Handler).serve_forever()
