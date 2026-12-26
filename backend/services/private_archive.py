@@ -185,7 +185,10 @@ class PrivateArchive:
         if not cred or not keyfile or not folder_id:raise ArchiveError("Configure private Drive OAuth, owner-only folder ID and separate encryption key files")
         try:
             for path in (Path(cred),Path(keyfile)):
-                if path.resolve().is_relative_to(Path(__file__).resolve().parents[2]) or path.resolve().is_relative_to(Path(root).resolve()):raise ArchiveError("Secrets must be outside cache/project data")
+                # Hosted Docker layout is /app/services; repository layout is project/backend/services.
+                module_parent=Path(__file__).resolve().parents[1]
+                project_root=module_parent.parent if module_parent.name == 'backend' else module_parent
+                if path.resolve().is_relative_to(project_root) or path.resolve().is_relative_to(Path(root).resolve()):raise ArchiveError("Secrets must be outside cache/project data")
                 if os.name!="nt" and path.stat().st_mode & 0o077:raise ArchiveError("Secret files must be owner-only")
             key=base64.b64decode(Path(keyfile).read_bytes().strip(),validate=True)
         except (OSError,ValueError):raise ArchiveError("Archive key unavailable or invalid") from None

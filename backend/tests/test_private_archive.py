@@ -99,4 +99,23 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaises(ArchiveError):backend.verify_object('object_1234')
         backend._metadata.return_value['parents']=['folder_1234'];backend.verify_object('object_1234')
 
+class HostedSecretPathTests(unittest.TestCase):
+    def test_flat_docker_layout_allows_only_external_secrets(self):
+        import os,base64
+        import services.private_archive as pa
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as work:
+            root=Path(work);app=root/'app'; external=root/'external';cache=root/'cache'
+            app.mkdir(); external.mkdir(); cache.mkdir()
+            key=external/'key';cred=external/'oauth.json';key.write_bytes(base64.b64encode(b'x'*32));cred.write_text('{}');key.chmod(0o600);cred.chmod(0o600)
+            env={'MOUNT_HUA_ENABLE_DRIVE_ARCHIVE':'1','MOUNT_HUA_DRIVE_OAUTH_FILE':str(cred),'MOUNT_HUA_ARCHIVE_KEY_FILE':str(key),'MOUNT_HUA_DRIVE_FOLDER_ID':'fixture_folder'}
+            with patch.object(pa,'__file__',str(app/'services'/'private_archive.py')),patch.dict(os.environ,env),patch.object(DriveBackend,'configured',return_value=FakeDrive()):
+                self.assertIsInstance(PrivateArchive.from_env(cache),PrivateArchive)
+                unsafe=app/'key';unsafe.write_bytes(key.read_bytes());unsafe.chmod(0o600)
+                with patch.dict(os.environ,{'MOUNT_HUA_ARCHIVE_KEY_FILE':str(unsafe)}):
+                    with self.assertRaises(ArchiveError):PrivateArchive.from_env(cache)
+                unsafe=cache/'key';unsafe.write_bytes(key.read_bytes());unsafe.chmod(0o600)
+                with patch.dict(os.environ,{'MOUNT_HUA_ARCHIVE_KEY_FILE':str(unsafe)}):
+                    with self.assertRaises(ArchiveError):PrivateArchive.from_env(cache)
+
 if __name__=='__main__':unittest.main()
