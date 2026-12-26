@@ -74,6 +74,9 @@ class RenderBroker:
         while True:
             # Never claim/allocate while another user-authorized GPU runtime is active.
             try:
+                jobs=self.ledger.read()[0]['jobs'].values()
+                if not any(r.get('state')=='queued' for r in jobs):return
+                if any(r.get('state')=='running' for r in jobs):return
                 if not eligible_t4() or call("list_runtimes",{}).get("runtimes"):return
                 row=self._claim()
             except Exception:return

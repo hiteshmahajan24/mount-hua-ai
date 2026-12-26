@@ -88,7 +88,7 @@ export default function HomePage() {
 
   const [bgIndex, setBgIndex] = useState(0);
 
-  const [videoMode, setVideoMode] = useState(false);
+  const [videoMode, setVideoMode] = useState(true);
 
 
   const [continueWatching,setContinueWatching] =
@@ -198,6 +198,7 @@ export default function HomePage() {
             ?
 
             <video
+              poster={heroBg1}
               autoPlay
               muted
               loop
@@ -219,7 +220,7 @@ export default function HomePage() {
             >
 
               <source
-                src={introWinterVideo}
+                src="/theme/background.mp4"
                 type="video/mp4"
               />
 

@@ -1196,6 +1196,21 @@ const topButtonClass = `
 
             </p>
           )}
+          {windowState?.center === Number(chapter) && (
+            <details className="mx-4 mb-2 rounded-lg border border-white/15 bg-black/65 px-3 py-2 text-xs text-white">
+              <summary className="cursor-pointer select-none font-medium">
+                Nearby chapters &amp; GPU · {windowState.chapters.filter(c => ['cached_verified','archived_verified'].includes(c.state)).length}/{windowState.chapters.length} ready
+              </summary>
+              <div className="mt-2 grid grid-cols-2 gap-1 sm:grid-cols-5" aria-label="Nearby chapter render status">
+                {windowState.chapters.map(c => {
+                  const labels = {cached_verified:'Cached', archived_verified:'In Drive', queued:'Waiting for GPU', running:'Rendering', failed:'Failed — retry', missing_render:'Not rendered', source_unanalyzed:'Analysis needed', source_missing:'No source', worker_status_unavailable:'Status unavailable', complete:'Completed'};
+                  const detail = c.state === 'running' && c.total > 0 ? ` · ${c.done || 0}/${c.total}` : '';
+                  return <div key={c.chapter} className="rounded bg-white/10 px-2 py-1"><strong>{c.chapter}</strong><br/>{labels[c.state] || 'Pending'}{detail}</div>;
+                })}
+              </div>
+              <p className="mt-1 text-white/70">{windowState.worker_connected ? 'GPU worker configured; free runtime availability varies.' : 'GPU worker unavailable.'}</p>
+            </details>
+          )}
           <Controls
           status={status}
 

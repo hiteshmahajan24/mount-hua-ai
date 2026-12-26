@@ -1,10 +1,11 @@
-import introVideo from "../assets/ui/mount_hua_winter_intro.mp4";
+import poster from "../assets/player/player_bg_skytemple.jpg";
 
 export default function BackgroundVideo() {
 
   return (
 
     <video
+      poster={poster}
 
       playsInline
       autoPlay
@@ -27,7 +28,7 @@ export default function BackgroundVideo() {
 
       <source
 
-        src={introVideo}
+        src="/theme/background.mp4"
 
         type="video/mp4"
 

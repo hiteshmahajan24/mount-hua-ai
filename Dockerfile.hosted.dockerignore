@@ -21,3 +21,5 @@
 !backend/hosted_qwen_render.py
 !backend/colab_batch_driver.py
 !backend/bundle_verify.py
+
+!backend/hosted_theme.py

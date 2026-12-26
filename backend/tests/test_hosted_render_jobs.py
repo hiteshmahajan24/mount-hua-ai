@@ -24,6 +24,11 @@ class TestJobs(unittest.TestCase):
   self.assertEqual(first['job'],again['job'])
   taken=self.broker._claim();self.assertEqual(first['job'],taken['job']);self.assertIsNone(self.broker._claim())
   self.assertEqual(self.broker.queue(295,retry=True)['job'],first['job'])
+ def test_idle_drain_does_not_contact_gpu(self):
+  from unittest.mock import patch
+  with patch('hosted_render_jobs.eligible_t4') as eligible, patch('hosted_render_jobs.call') as call:
+   self.broker._drain()
+   eligible.assert_not_called();call.assert_not_called()
  def test_source_archive_tampering_fails(self):
   doc={'schema':1,'raw':{'2':{'text':'synthetic test'}},'plans':{}}
   cipher=encode_sources(doc,self.key);self.assertNotIn(b'synthetic test',cipher);self.assertEqual(decode_sources(cipher,self.key),doc)

@@ -74,6 +74,21 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(client.get('/private.txt').status_code,404)
         self.assertEqual(client.get('/assets/../private.txt').status_code,404)
         self.assertEqual(client.get('/api/catalog').json()['chapters'][0]['chapter'],1)
+    def test_private_theme_authenticated_range_and_tamper(self):
+        from hosted_theme import PrivateTheme,encrypt_asset
+        source=self.root/'synthetic.mp4';source.write_bytes(b'0123456789')
+        encrypted=self.root/'theme.enc';encrypt_asset(source,encrypted,KEY,'background.mp4')
+        oid=self.backend.reserve();self.backend.put(oid,encrypted)
+        theme=PrivateTheme(self.root/'theme-cache',self.backend,KEY,{'background.mp4':{'id':oid,'sha256':hashlib.sha256(source.read_bytes()).hexdigest()}})
+        client=TestClient(create_app(self.config,self.reader,theme=theme),base_url=ORIGIN)
+        self.assertEqual(client.get('/theme/background.mp4').status_code,401)
+        self.login(client);r=client.get('/theme/background.mp4',headers={'Range':'bytes=2-5'})
+        self.assertEqual((r.status_code,r.content),(206,b'2345'));self.assertEqual(r.headers['cache-control'],'private, no-store')
+        self.assertEqual(client.get('/theme/other.mp4').status_code,404)
+        self.backend.contents[oid]=self.backend.contents[oid][:-1]+bytes([self.backend.contents[oid][-1]^1])
+        fresh=PrivateTheme(self.root/'theme-fresh',self.backend,KEY,theme.records)
+        with self.assertRaises(ArchiveError):fresh.resolve('background.mp4')
+        self.assertFalse((self.root/'theme-fresh'/'background.mp4').exists())
     def test_browser_form_keeps_same_origin_without_external_referrer(self):
         r=self.client.get('/login')
         self.assertEqual(r.headers.get('referrer-policy'),'same-origin')
