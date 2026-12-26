@@ -102,12 +102,12 @@ def verify_bundle(blob,request):
         return {'inference_seconds':timing,'prep_seconds':prep,'gpu':'T4'}
 
 def measured_capacity(receipts):
-    warm=[];wall=0.;prep=0.;count=0
+    warm=[];wall=0.;prep=0.;startup=0.;count=0
     for receipt in receipts:
         m=receipt['measurements'];samples=m['inference_seconds']
-        count+=len(samples);prep+=m['prep_seconds'];wall+=m.get('batch_wall_seconds',0)
+        count+=len(samples);prep+=m['prep_seconds'];wall+=m.get('batch_wall_seconds',0);startup+=m.get('runtime_start_seconds',0)
         warm.extend(samples[1:] if m['prep_seconds']>1 else samples)
-    return {'samples':count,'warm_samples':len(warm),'estimated_warm_images_per_hour':round(3600/(sum(warm)/len(warm)),2) if len(warm)>=3 else None,'measured_batch_wall_seconds':round(wall,2),'measured_model_prep_seconds':round(prep,2),'quota_guaranteed':False}
+    return {'samples':count,'warm_samples':len(warm),'estimated_warm_images_per_hour':round(3600/(sum(warm)/len(warm)),2) if len(warm)>=3 else None,'measured_batch_wall_seconds':round(wall,2),'measured_model_prep_seconds':round(prep,2),'measured_runtime_start_seconds':round(startup,2),'measured_total_runtime_and_batch_seconds':round(startup+wall,2),'quota_guaranteed':False}
 
 class CandidateStore:
     def __init__(self,backend,key):self.backend=backend;self.key=key
@@ -141,7 +141,7 @@ class VisualWorker:
             if not row:continue
             claim=self.queue.claim_free_colab(job=row['job'])
             if not claim:self.queue.wait_for_inputs(row,'waiting_free_gpu');return False
-            row=claim;session=None;failed=False
+            row=claim;session=None;failed=False;startup=0.
             try:
                 if self.queue.audio_pending():return True
                 covered=0
@@ -151,13 +151,14 @@ class VisualWorker:
                 if covered!=row['done']:raise ArtError('Unverified prior visual checkpoint')
                 if row['done']<row['total']:
                     session=self.session_factory(row)
-                    session.start(refs)
+                    started=time.monotonic();session.start(refs);startup=time.monotonic()-started
                 while row['done']<row['total'] and not self.queue.audio_pending():
                     start=row['done'];end=min(start+MAX_BATCH,row['total'])
                     request={'model':self.model,'start':start,'end':end,'scenes':scenes[start:end]}
                     t=time.monotonic();b=session.render(request)
                     receipt=self.storage.save(row,request,b,plan_hash)
                     receipt['measurements']['batch_wall_seconds']=time.monotonic()-t
+                    receipt['measurements']['runtime_start_seconds']=startup;startup=0.
                     row=self.queue.record_batch(row,receipt)
             except Exception:failed=True
             finally:

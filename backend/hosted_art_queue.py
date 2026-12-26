@@ -1,23 +1,12 @@
 """Durable, private story-art scheduling. Audio keeps priority; no model is silently enabled.
 External approved workers must use this shared ledger and explicit free-only eligibility.
 """
-import hashlib, math, os, re, time, uuid
-from hosted_story_art import ArtError, parse_final_cues, propose_scene_ranges, validate_manifest
+import hashlib, os, re, time, uuid
+from hosted_story_art import ArtError, parse_final_cues, validate_manifest
 from services.private_archive import ArchiveError
 
 MIN_CHAPTER=296
 MAX_VISUAL_SCENES=120
-DEFAULT_VISUAL_SCENES=11
-
-def choose_scene_count(cues,target=DEFAULT_VISUAL_SCENES,cadence_seconds=None,benchmark_confirmed=False):
-    if type(target) is not int or not 1<=target<=MAX_VISUAL_SCENES:raise ArtError("Invalid story-art scene count")
-    if cadence_seconds is not None and (type(cadence_seconds) not in (int,float) or not math.isfinite(cadence_seconds) or not 5<=cadence_seconds<=120):raise ArtError("Invalid desired display cadence")
-    if not cues:raise ArtError("Final audio cues required")
-    if benchmark_confirmed is True and cadence_seconds is not None:
-        target=math.ceil((cues[-1]["end"]-cues[0]["start"])/cadence_seconds)
-    elif target>12 and benchmark_confirmed is not True:target=DEFAULT_VISUAL_SCENES
-    return min(len(cues),MAX_VISUAL_SCENES,max(1,target))
-
 def _version(v):
     if not isinstance(v,str) or not re.fullmatch('[0-9a-f]{32}',v):raise ArtError('Invalid art audio version')
     return v
@@ -35,8 +24,8 @@ def active_art(doc):
     return any(r.get('state')=='running' for r in _jobs(doc).values())
 
 class ArtQueue:
-    def __init__(self,ledger,store,clock=time.time,scene_count=DEFAULT_VISUAL_SCENES,cadence_seconds=None,benchmark_confirmed=False):
-        self.ledger=ledger;self.store=store;self.clock=clock;self.scene_count=scene_count;self.cadence_seconds=cadence_seconds;self.benchmark_confirmed=benchmark_confirmed
+    def __init__(self,ledger,store,clock=time.time):
+        self.ledger=ledger;self.store=store;self.clock=clock
     def enqueue(self,ch,version,cue_blob):
         if ch<MIN_CHAPTER:return None
         key=_key(ch,version);row=self.store.catalog()['chapters'].get(str(ch))
@@ -176,9 +165,4 @@ class ArtQueue:
 
 def configured_queue(ledger,store):
     if not os.environ.get('MOUNT_HUA_ART_CATALOG_ID') or os.environ.get('MOUNT_HUA_FUTURE_ART_QUEUE','1')!='1':return None
-    try:
-        count=int(os.environ.get('MOUNT_HUA_ART_SCENE_COUNT','11'));cadence=float(os.environ['MOUNT_HUA_ART_CADENCE_SEC']) if os.environ.get('MOUNT_HUA_ART_CADENCE_SEC') else None
-        confirmed=os.environ.get('MOUNT_HUA_ART_BENCHMARK_CONFIRMED')=='1'
-        choose_scene_count([{'start':0,'end':1}],count,cadence,confirmed)
-    except (ValueError,TypeError,ArtError):count,cadence,confirmed=11,None,False
-    return ArtQueue(ledger,store,scene_count=count,cadence_seconds=cadence,benchmark_confirmed=confirmed)
+    return ArtQueue(ledger,store)
