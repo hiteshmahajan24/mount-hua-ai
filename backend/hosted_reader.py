@@ -129,7 +129,7 @@ def create_app(config=None,reader=None):
             if session is None:response=RedirectResponse('/login',303) if request.method=='GET' and request.url.path=='/' else PlainTextResponse('Authentication required.',401)
             elif request.method not in {'GET','HEAD'} and (request.headers.get('origin')!=config.origin or not hmac.compare_digest(request.headers.get('x-csrf-token',''),session['csrf'])):response=PlainTextResponse('Request verification failed.',403)
             else:request.state.session=session;response=await call_next(request)
-        response.headers.update({'Cache-Control':'private, no-store','Pragma':'no-cache','X-Content-Type-Options':'nosniff','X-Robots-Tag':'noindex, nofollow, noarchive','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Strict-Transport-Security':'max-age=31536000','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; media-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"})
+        response.headers.update({'Cache-Control':'private, no-store','Pragma':'no-cache','X-Content-Type-Options':'nosniff','X-Robots-Tag':'noindex, nofollow, noarchive','Referrer-Policy':'same-origin','X-Frame-Options':'DENY','Strict-Transport-Security':'max-age=31536000','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; media-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"})
         return response
     @app.exception_handler(ArchiveError)
     async def archive_failed(request,exc):return JSONResponse({'error':'Private storage unavailable or verification failed.'},status_code=503)

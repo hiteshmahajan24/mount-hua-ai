@@ -59,6 +59,12 @@ class HostedTests(unittest.TestCase):
         self.assertIn('min-height:48px',css.text)
         self.assertEqual(self.client.get('/assets/style.css').status_code,401)
         self.assertEqual(self.client.get('/api/catalog').status_code,401)
+    def test_browser_form_keeps_same_origin_without_external_referrer(self):
+        r=self.client.get('/login')
+        self.assertEqual(r.headers.get('referrer-policy'),'same-origin')
+        csrf=re.search(r'name="csrf" value="([^"]+)"',r.text)[1]
+        self.assertEqual(self.client.post('/login',data={'password':PASSWORD,'csrf':csrf},headers={'Origin':'null'}).status_code,403)
+        self.assertEqual(self.client.post('/login',data={'password':PASSWORD,'csrf':csrf},headers={'Origin':ORIGIN},follow_redirects=False).status_code,303)
     def test_login_csrf_and_invalid_password_rejected(self):
         r=self.client.get('/login');csrf=re.search(r'name="csrf" value="([^"]+)"',r.text)[1]
         self.assertEqual(self.client.post('/login',data={'password':PASSWORD,'csrf':csrf},headers={'Origin':'https://evil.invalid'}).status_code,403)
