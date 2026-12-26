@@ -84,4 +84,19 @@ class ProvisionTests(unittest.TestCase):
             with self.assertRaises(SystemExit):ph.main()
             secure.assert_not_called()
 
+class WindowsSetupTests(unittest.TestCase):
+    @unittest.skipUnless(os.name=='nt','Windows ACL regression')
+    def test_secure_root_can_reuse_protected_directory(self):
+        # Use normal user-local appdata, not the managed terminal's redirected TEMP profile.
+        parent=Path.home()/'AppData'/'Local'
+        with tempfile.TemporaryDirectory(dir=parent) as tmp:
+            root=Path(tmp)/'owner-only'
+            self.assertEqual(ph.secure_root(root),root.resolve())
+            self.assertEqual(ph.secure_root(root),root.resolve())
+    @unittest.skipUnless(__import__('sys').version_info >= (3,14),'masked getpass supported')
+    def test_password_mask_feedback(self):
+        with patch('sys.stdin.isatty',return_value=True),patch('sys.stderr.isatty',return_value=True),patch.object(ph.getpass,'getpass',return_value='synthetic-fixture') as prompt:
+            self.assertEqual(ph.secure_password_prompt('Password: '),'synthetic-fixture')
+            prompt.assert_called_once_with('Password: ',echo_char='*')
+
 if __name__=='__main__':unittest.main()

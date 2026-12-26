@@ -17,6 +17,15 @@ def _reparse(path):
     try:return bool(getattr(path.lstat(),'st_file_attributes',0)&getattr(stat,'FILE_ATTRIBUTE_REPARSE_POINT',0))
     except OSError:return False
 
+def windows_acl_command(path,script):
+    # PowerShell 7 parent sessions may pass incompatible PSModulePath values to Windows PowerShell.
+    # Use the system executable and its own default module search path.
+    exe=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe'
+    env={k:v for k,v in os.environ.items() if k.upper()!='PSMODULEPATH'}
+    env['MH_PRIVATE_ACL_PATH']=str(path)
+    return subprocess.run([str(exe),'-NoProfile','-NonInteractive','-Command',script],env=env,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
+
+
 def secure_root(path):
     path=Path(path).expanduser()
     if not path.is_absolute() or _reparse(path):raise ProvisionError('Choose a dedicated absolute, non-linked private state directory')
@@ -33,17 +42,24 @@ def secure_root(path):
 $ErrorActionPreference='Stop'
 $p=$env:MH_PRIVATE_ACL_PATH
 $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
+function Test-OwnerOnly($descriptor) {
+    $rules=$descriptor.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+    if(-not $descriptor.AreAccessRulesProtected -or $descriptor.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid.Value -or $rules.Count -ne 1){return $false}
+    $rule=$rules[0]
+    return (($rule.IdentityReference.Value -eq $sid.Value) -and ($rule.AccessControlType -eq 'Allow') -and ($rule.FileSystemRights -eq [Security.AccessControl.FileSystemRights]::FullControl) -and ($rule.InheritanceFlags -eq [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit') -and ($rule.PropagationFlags -eq 'None') -and (-not $rule.IsInherited))
+}
 $acl=Get-Acl -LiteralPath $p
 if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid.Value){throw 'private state directory must be owned by current user'}
+# Do not attempt to rewrite an already-correct ACL; Windows can require SeSecurityPrivilege on reapplication.
+if(Test-OwnerOnly $acl){exit 0}
 $acl.SetAccessRuleProtection($true,$false)
 foreach($rule in @($acl.Access)){[void]$acl.RemoveAccessRuleAll($rule)}
 $r=[Security.AccessControl.FileSystemAccessRule]::new($sid,[Security.AccessControl.FileSystemRights]::FullControl,[Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit',[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow)
 $acl.SetAccessRule($r);Set-Acl -LiteralPath $p -AclObject $acl
 $verified=Get-Acl -LiteralPath $p
-if(-not $verified.AreAccessRulesProtected -or @($verified.Access).Count -ne 1 -or $verified.Access[0].IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -ne $sid.Value){throw 'could not verify owner-only DACL'}
+if(-not (Test-OwnerOnly $verified)){throw 'could not verify owner-only DACL'}
 '''
-        env={**os.environ,'MH_PRIVATE_ACL_PATH':str(root)}
-        try:subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',script],env=env,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
+        try:windows_acl_command(root,script)
         except (OSError,subprocess.SubprocessError):raise ProvisionError('Cannot establish and verify owner-only Windows ACL; no secrets written') from None
     else:
         if root.stat().st_uid!=os.getuid():raise ProvisionError('Private directory must be owned by the current user')
@@ -57,7 +73,7 @@ def checked_file(root,name):
     if p.exists() and os.name!='nt' and (p.stat().st_uid!=os.getuid() or p.stat().st_mode&0o077):raise ProvisionError('Private state files must be owner-only')
     if p.exists() and os.name=='nt':
         script=r"$ErrorActionPreference='Stop'; $acl=Get-Acl -LiteralPath $env:MH_PRIVATE_ACL_PATH; $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User; if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid.Value){throw 'owner mismatch'}; if(@($acl.Access).Count -lt 1){throw 'missing ACL'}; foreach($r in $acl.Access){if($r.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -ne $sid.Value -or $r.AccessControlType -ne 'Allow'){throw 'ACL not owner-only'}}"
-        try:subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',script],env={**os.environ,'MH_PRIVATE_ACL_PATH':str(p)},check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
+        try:windows_acl_command(p,script)
         except (OSError,subprocess.SubprocessError):raise ProvisionError('Cannot verify owner-only existing state file ACL; no overwrite') from None
     return p
 
@@ -283,7 +299,9 @@ def secure_password_prompt(message):
     if not sys.stdin.isatty() or not sys.stderr.isatty():raise ProvisionError('Use an interactive local terminal for hidden owner password entry')
     with warnings.catch_warnings():
         warnings.simplefilter('error',getpass.GetPassWarning)
-        try:return getpass.getpass(message)
+        try:
+            if sys.version_info >= (3,14):return getpass.getpass(message,echo_char='*')
+            return getpass.getpass(message)
         except getpass.GetPassWarning:raise ProvisionError('Secure hidden password entry unavailable; no password accepted') from None
 
 def main():
