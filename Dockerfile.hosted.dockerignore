@@ -32,3 +32,8 @@
 !backend/hosted_local_speaker_review.py
 !backend/hosted_cast_review.py
 !backend/hosted_art_queue.py
+!backend/hosted_semantic_art.py
+!backend/hosted_visual_worker.py
+!backend/hosted_visual_planner.py
+!backend/hosted_colab_visual_driver.py
+!backend/hosted_colab_visual_session.py
