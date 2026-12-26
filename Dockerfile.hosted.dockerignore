@@ -24,3 +24,5 @@
 
 !backend/hosted_theme.py
 !backend/hosted_story_art.py
+
+!backend/hosted_art_vault.py

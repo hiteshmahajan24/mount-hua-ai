@@ -9,7 +9,7 @@ FROM python:3.12-slim
 WORKDIR /app
 COPY requirements-hosted.txt .
 RUN pip install --no-cache-dir -r requirements-hosted.txt
-COPY backend/hosted_catalog.py backend/hosted_reader.py backend/hosted_theme.py backend/hosted_story_art.py backend/hosted_sources.py backend/hosted_colab_connection.py backend/hosted_colab_client.py backend/hosted_render_jobs.py backend/hosted_qwen_render.py backend/colab_batch_driver.py backend/bundle_verify.py ./
+COPY backend/hosted_catalog.py backend/hosted_reader.py backend/hosted_theme.py backend/hosted_story_art.py backend/hosted_art_vault.py backend/hosted_sources.py backend/hosted_colab_connection.py backend/hosted_colab_client.py backend/hosted_render_jobs.py backend/hosted_qwen_render.py backend/colab_batch_driver.py backend/bundle_verify.py ./
 COPY --from=cinematic /ui/dist /app/frontend-dist
 ENV MOUNT_HUA_FRONTEND_DIST=/app/frontend-dist
 COPY backend/services/private_archive.py ./services/private_archive.py

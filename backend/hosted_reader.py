@@ -297,7 +297,13 @@ def configured_app():
                 from hosted_theme import PrivateTheme
                 theme=PrivateTheme(root/'.theme',archive.backend,archive.key,json.loads(os.environ['MOUNT_HUA_THEME_ASSETS']))
             except (ArchiveError,ValueError,TypeError,KeyError,OSError):theme=None
-        return create_app(config,Reader(archive,store,broker),frontend=os.environ.get("MOUNT_HUA_FRONTEND_DIST"),theme=theme)
+        art=None
+        if os.environ.get('MOUNT_HUA_ART_CATALOG_ID'):
+            try:
+                from hosted_art_vault import ArtVault
+                art=ArtVault(archive.backend,MetadataDrive(archive.backend),archive.key,os.environ['MOUNT_HUA_ART_CATALOG_ID'],root/'.art')
+            except (ArchiveError,ValueError,TypeError,KeyError,OSError):art=None
+        return create_app(config,Reader(archive,store,broker),frontend=os.environ.get("MOUNT_HUA_FRONTEND_DIST"),theme=theme,art=art)
     except (ArchiveError,OSError,KeyError,ValueError,TypeError):return create_app()
 
 app=configured_app()
