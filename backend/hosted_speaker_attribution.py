@@ -79,7 +79,18 @@ def trim_span(raw,start,end):
 def partition(raw):
     """Quote spans, then exact narration paragraphs, with bounded chunks."""
     start=story_start(raw);end=story_end(raw)
-    quotes=list(QUOTE.finditer(raw,start,end))
+    def genuine_quote(m):
+        if m.group()[0] not in "‘\x60":return True
+        previous=raw[max(start,raw.rfind('\n',start,m.start())+1):m.start()].rstrip()
+        next_line=raw.find('\n',m.end(),end)
+        following=raw[m.end():end if next_line<0 else next_line].lstrip()
+        content=m.group()[1:-1].rstrip()
+        # Inline quoted terms/titles remain in the narration paragraph. A
+        # thought introduced by a reporting comma/colon or separate line stays
+        # a thought.
+        inline=bool(previous and following and previous[-1] not in ',:' and content and content[-1] not in '.!?…' and re.match(r'\w',following))
+        return not inline
+    quotes=[m for m in QUOTE.finditer(raw,start,end) if genuine_quote(m)]
     # A stray double quote should fail before consuming a GPU, not become prose.
     remaining=raw[start:end]
     for m in reversed(quotes):

@@ -5,6 +5,8 @@ from hosted_speaker_review import digest,cue_id,mentions
 from services.private_archive import ArchiveError
 GROUP='Unnamed Mount Hua disciple / crowd'
 ANNOUNCER='Unnamed tournament announcer'
+AUDIENCE='Unnamed tournament audience / crowd'
+REFEREE='Unnamed tournament referee'
 
 def make_local_receipt(raw,legacy,plan,decisions,*,reviewed=False):
     if reviewed is not True or not isinstance(decisions,list) or len(decisions)>301:raise ArchiveError('Explicit local context review required')
@@ -14,7 +16,9 @@ def make_local_receipt(raw,legacy,plan,decisions,*,reviewed=False):
         required={'id','speaker','kind','evidence_start','evidence_end','rationale','voice'}
         if not isinstance(row,dict) or set(row)!=required or row['id'] not in rows or row['id'] in seen:raise ArchiveError('Invalid or duplicate locally reviewed cue')
         ident=row['id'];seen.add(ident);c=rows[ident]
-        if c['attribution']['confidence'] not in ('unresolved','corroborated') and not (c['kind']=='narration' and row['kind'] in ('thought','remembered_dialogue')):
+        same_identity=key(canonical(row['speaker']))==key(c['speaker']) and row['kind']==c['kind']
+        voice_only=same_identity and c['kind']!='narration' and row['voice']!=c['voice']
+        if c['attribution']['confidence'] not in ('unresolved','corroborated') and not (c['kind']=='narration' and row['kind'] in ('thought','remembered_dialogue')) and not voice_only:
             raise ArchiveError('Local review cannot silently override a resolved dialogue')
         if row['kind'] not in ('dialogue','thought','remembered_dialogue') or c['kind']!='narration' and c['kind']!=row['kind']:raise ArchiveError('Invalid local cue kind')
         a,b=row['evidence_start'],row['evidence_end']
@@ -23,11 +27,15 @@ def make_local_receipt(raw,legacy,plan,decisions,*,reviewed=False):
         if not speaker or speaker in (NARRATOR,UNKNOWN) or row['voice'] not in VALID_VOICES or not isinstance(row['rationale'],str) or not 15<=len(row['rationale'])<=500:raise ArchiveError('Invalid local speaker evidence')
         if speaker==GROUP:
             if 'disciples' not in raw[a:b].casefold():raise ArchiveError('Unresolved individual cannot be assigned to an unsupported group')
+        elif speaker==AUDIENCE:
+            if 'audience' not in raw[a:b].casefold():raise ArchiveError('Audience group role lacks exact source evidence')
+        elif speaker==REFEREE:
+            if 'referee' not in raw[a:b].casefold() and 'refereeing' not in raw[a:b].casefold():raise ArchiveError('Referee role lacks exact source evidence')
         elif speaker==ANNOUNCER:
             if 'winner' not in c['spoken_text'].casefold() or 'cheers' not in raw[a:b].casefold():raise ArchiveError('Unidentified announcer role lacks result and audience context')
         elif not mentions(raw[a:b],speaker):raise ArchiveError('Named local speaker does not appear in the evidence')
         item={**row,'speaker':speaker,'evidence_sha256':digest(raw[a:b])}
-        if speaker in (GROUP,ANNOUNCER):item['individual_identity']='unresolved_group_label' if speaker==GROUP else 'unresolved_role_label'
+        if speaker in (GROUP,AUDIENCE,ANNOUNCER,REFEREE):item['individual_identity']='unresolved_group_label' if speaker in (GROUP,AUDIENCE) else 'unresolved_role_label'
         verified.append(item)
     return {'schema':1,'reviewer':'local_context_review','source_sha256':digest(raw),'decisions':verified}
 

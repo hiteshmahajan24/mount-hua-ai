@@ -106,5 +106,11 @@ class TestSpeakerAttribution(unittest.TestCase):
         raw='When Alice shouted, shocked, Bob nodded and said, “Wait.”'
         plan=archive(raw,[old('Alice','Wait.'),old('Bob','Other words.')]).plan(1)
         self.assertEqual(next(x for x in plan if x['kind']=='dialogue')['speaker'],'Bob')
+
+    def test_inline_title_is_narration_not_inner_thought(self):
+        raw='Alice wanted to be the ‘Best in the World’ champion. “I will try,” said Alice.'
+        plan=archive(raw,[old('Alice','I will try,')]).plan(1)
+        self.assertEqual([x['kind'] for x in plan],['narration','dialogue','narration'])
+        self.assertIn('‘Best in the World’',plan[0]['text'])
 if __name__=='__main__':unittest.main()
 
