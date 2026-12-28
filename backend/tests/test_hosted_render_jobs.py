@@ -113,4 +113,17 @@ class TestJobs(unittest.TestCase):
   self.assertEqual(rec['state'],'queued')
   self.assertEqual(rec['phase'],'recovered_after_idle_runtime')
   self.assertEqual(rec['job'],row['job'])
+ def test_auto_retry_backoff_and_skips_review_gates(self):
+  import time
+  now=time.time()
+  r1=self.broker.queue(295);self.broker._mark(295,r1['job'],'gpu_batch_failed',4,8,'failed',error='gpu_batch_failed')
+  # Too soon -> no retry
+  self.assertEqual(self.broker.auto_retry_eligible_failures(now=now+60),[])
+  # After 15m cooldown -> auto-queued with auto_retries=1
+  self.assertEqual(self.broker.auto_retry_eligible_failures(now=now+16*60),[295])
+  st=self.broker.status(295)
+  self.assertEqual(st['state'],'queued');self.assertEqual(st['phase'],'auto_retry_queued')
+  # Review gate must NOT auto-retry even after cooldown
+  r2=self.broker.queue(296) if False else self.ledger.mutate(lambda d:(True,d['jobs'].setdefault('296',{'chapter':296,'job':'j2','state':'failed','phase':'speaker_attribution_review_required','done':0,'total':0,'updated':now-99999})))
+  self.assertEqual(self.broker.auto_retry_eligible_failures(now=now+99999),[])
 if __name__=='__main__':unittest.main()

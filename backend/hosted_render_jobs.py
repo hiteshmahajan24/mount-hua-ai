@@ -59,6 +59,10 @@ class JobLedger:
                 if actual!=doc:raise ArchiveError("Render ledger revision not verified")
             return result
 LOOKAHEAD_CHAPTERS=max(1,min(20,int(os.environ.get('MOUNT_HUA_LOOKAHEAD_CHAPTERS','7'))))
+AUTO_RETRY_COOLDOWN_SECONDS=max(60,int(os.environ.get('MOUNT_HUA_AUTO_RETRY_COOLDOWN_SECONDS',str(15*60))))
+MAX_AUTO_RETRIES=max(0,min(10,int(os.environ.get('MOUNT_HUA_MAX_AUTO_RETRIES','5'))))
+NON_RETRYABLE_PHASES={'speaker_attribution_review_required','cast_review_required'}
+NON_RETRYABLE_ERRORS={'invalid_render_input'}
 
 class RenderBroker:
     def __init__(self,archive,store,source,ledger,reviewer=None,lookahead=None):
@@ -140,6 +144,26 @@ class RenderBroker:
     def wake(self):
         with self.lock:
             if self.task is None or self.task.done():self.task=self.pool.submit(self._drain)
+    def auto_retry_eligible_failures(self,*,now=None):
+        """Re-queue transient failed jobs after cooldown backoff, bounded by MAX_AUTO_RETRIES.
+        Never retries permanent review gates or invalid inputs.
+        """
+        if MAX_AUTO_RETRIES<=0:return []
+        ts=time.time() if now is None else now
+        def op(doc):
+            requeued=[]
+            for k,row in doc['jobs'].items():
+                if row.get('state')!='failed':continue
+                if row.get('phase') in NON_RETRYABLE_PHASES:continue
+                if row.get('failure_code') in NON_RETRYABLE_ERRORS:continue
+                attempts=int(row.get('auto_retries',0))
+                if attempts>=MAX_AUTO_RETRIES:continue
+                cooldown=AUTO_RETRY_COOLDOWN_SECONDS*(attempts+1)
+                if ts-float(row.get('updated',0))<cooldown:continue
+                row.update(state='queued',phase='auto_retry_queued',auto_retries=attempts+1,updated=ts)
+                requeued.append(int(row.get('chapter',k)))
+            return bool(requeued),sorted(requeued)
+        return self.ledger.mutate(op)
     def _claim(self):
         def op(doc):
             if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
@@ -165,6 +189,7 @@ class RenderBroker:
         while True:
             # Never claim/allocate while another user-authorized GPU runtime is active.
             try:
+                self.auto_retry_eligible_failures()
                 jobs=self.ledger.read()[0]['jobs'].values()
                 if not any(r.get('state')=='queued' for r in jobs):return
                 if any(r.get('state')=='running' for r in jobs):return
