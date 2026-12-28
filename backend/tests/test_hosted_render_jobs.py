@@ -100,4 +100,17 @@ class TestJobs(unittest.TestCase):
   deadline=time.time()+3
   while '298' not in self.ledger.read()[0]['jobs'] and time.time()<deadline:time.sleep(0.02)
   self.assertIn('298',self.ledger.read()[0]['jobs'])
+ def test_recover_stale_requires_idle_runtime(self):
+  from unittest.mock import patch
+  row=self.broker.queue(295)
+  claimed=self.broker._claim()
+  self.assertEqual(claimed['state'],'running')
+  with patch('hosted_render_jobs.call',return_value={'runtimes':[{'id':'active'}]}):
+   with self.assertRaises(RuntimeError):self.broker.recover_stale(295)
+  self.assertEqual(self.broker.status(295)['state'],'running')
+  with patch('hosted_render_jobs.call',return_value={'runtimes':[]}):
+   rec=self.broker.recover_stale(295)
+  self.assertEqual(rec['state'],'queued')
+  self.assertEqual(rec['phase'],'recovered_after_idle_runtime')
+  self.assertEqual(rec['job'],row['job'])
 if __name__=='__main__':unittest.main()

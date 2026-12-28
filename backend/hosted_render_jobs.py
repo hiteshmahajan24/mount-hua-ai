@@ -79,6 +79,18 @@ class RenderBroker:
             row={'chapter':ch,'job':uuid.uuid4().hex,'state':'queued','phase':'queued','done':0,'total':0,'updated':stamp}
             doc['jobs'][str(ch)]=row;return True,dict(row)
         row=self.ledger.mutate(op);self.wake();return row
+    def recover_stale(self,ch):
+        """Safely release a stuck `running` audio lock only after verifying no Colab runtime is active."""
+        if call("list_runtimes",{}).get("runtimes"):
+            raise RuntimeError("Colab already has a runtime; finish it first")
+        def op(doc):
+            row=doc['jobs'].get(str(ch))
+            if not row or row.get('state')!='running':return False,dict(row) if row else None
+            row.update(state='queued',phase='recovered_after_idle_runtime',updated=time.time())
+            return True,dict(row)
+        row=self.ledger.mutate(op)
+        if row and row.get('state')=='queued':self.wake()
+        return row or {'chapter':ch,'state':'not_found'}
     def window(self,ch):
         # Sliding lookahead: while listening to ch, queue ch+1..ch+lookahead (default 7)
         # sequentially one by one. Moving to ch+1 automatically queues the next 8th chapter.
@@ -110,9 +122,10 @@ class RenderBroker:
                 with (folder/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
                 self.art_queue.enqueue(ch,version,blob,explicit=explicit)
         except (ArchiveError,ArtError,OSError):pass  # Art failure must not interrupt audio.
-    def status(self,ch):
+    def status(self,ch,*,ledger_doc=None):
         source=self.source.status(ch)
-        row=self.ledger.read()[0]['jobs'].get(str(ch),None)
+        doc=self.ledger.read()[0] if ledger_doc is None else ledger_doc
+        row=doc['jobs'].get(str(ch),None)
         if source in ('source_attribution_review','source_attribution_invalid') and (not row or row.get('state')!='running') and not (row and row.get('attribution_audit')) and not (self.reviewer and row and row.get('state')=='queued'):
             result={'state':source}
             if source=='source_attribution_review':result.update(self.source.review_summary(ch))

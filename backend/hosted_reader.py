@@ -92,6 +92,10 @@ class Reader:
         if not 1<=ch<=999999:raise HTTPException(400,'Invalid chapter')
         catalog=self.catalog()['chapters'];rows=[]
         lookahead=getattr(self.broker,'lookahead',7)
+        ledger_doc=None
+        if self.broker and hasattr(self.broker,'ledger'):
+            try:ledger_doc=self.broker.ledger.read()[0]
+            except ArchiveError:ledger_doc=None
         for n in range(max(1,ch-2),min(999999,ch+lookahead)+1):
             row=catalog.get(str(n));state='missing_render'
             if row:
@@ -102,8 +106,10 @@ class Reader:
                 except (ArchiveError,OSError):pass
             detail={'state':state}
             if self.broker and not row:
-                try:detail=self.broker.status(n)
-                except ArchiveError:detail={'state':'worker_status_unavailable'}
+                try:detail=self.broker.status(n,ledger_doc=ledger_doc)
+                except (ArchiveError,TypeError):
+                    try:detail=self.broker.status(n)
+                    except ArchiveError:detail={'state':'worker_status_unavailable'}
             rows.append({'chapter':n,**detail})
         if self.broker:self.broker.wake()
         return {'center':ch,'worker_connected':self.broker is not None,'prefetch_running':self.task is not None and not self.task.done(),'chapters':rows}
@@ -252,6 +258,12 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
         if not 1<=chapter<=999999:raise HTTPException(400,'Invalid chapter')
         if not reader.broker:raise HTTPException(503,'Remote render worker not configured')
         return reader.broker.queue(chapter,retry=True)
+    @app.post('/api/render/{chapter}/recover',status_code=202)
+    def recover_render(chapter:int):
+        if not 1<=chapter<=999999:raise HTTPException(400,'Invalid chapter')
+        if not reader.broker:raise HTTPException(503,'Remote render worker not configured')
+        try:return reader.broker.recover_stale(chapter)
+        except RuntimeError as exc:raise HTTPException(409,str(exc)) from None
     @app.get('/api/source-index')
     def source_index():
         if not reader.broker:return {'chapters':[]}
