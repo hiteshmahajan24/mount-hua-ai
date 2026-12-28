@@ -91,7 +91,8 @@ class Reader:
     def window_status(self,ch):
         if not 1<=ch<=999999:raise HTTPException(400,'Invalid chapter')
         catalog=self.catalog()['chapters'];rows=[]
-        for n in range(max(1,ch-2),min(999999,ch+2)+1):
+        lookahead=getattr(self.broker,'lookahead',7)
+        for n in range(max(1,ch-2),min(999999,ch+lookahead)+1):
             row=catalog.get(str(n));state='missing_render'
             if row:
                 state='archived_verified'
@@ -223,9 +224,14 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
         verified=verified_story_art(chapter,version)
         if verified:return public_manifest(verified)
         status=None
-        queue=getattr(getattr(reader,'broker',None),'art_queue',None)
+        broker=getattr(reader,'broker',None)
+        queue=getattr(broker,'art_queue',None)
         if queue:
-            try:status=queue.status(chapter,version)
+            try:
+                status=queue.status(chapter,version,explicit=True)
+                if status is None and hasattr(broker,'reconcile_art'):
+                    threading.Thread(target=broker.reconcile_art,args=(chapter,),kwargs={'explicit':True},daemon=True,name='mh-art-open-enqueue').start()
+                    status={'state':'queued','phase':'enqueueing_missing_art','done':0,'total':0,'scene_mode':'pending_semantic'}
             except (ArchiveError,ValueError):pass
         return {'chapter':chapter,'audio_version':version,'state':'not_ready','scenes':[],**({'generation':status} if status else {})}
     @app.api_route('/art/{chapter}/{version}/{revision}/{scene_id}.webp',methods=['GET','HEAD'])

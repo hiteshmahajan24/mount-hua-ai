@@ -77,4 +77,27 @@ class TestJobs(unittest.TestCase):
   with patch.object(self.ledger,'mutate',side_effect=transient),patch('hosted_render_jobs.time.sleep'):
    self.broker._mark(295,row['job'],'source_plan_verified',0,8)
   self.assertEqual(len(calls),2);self.assertEqual(self.broker.status(295)['total'],8)
+ def test_sliding_seven_chapter_lookahead_and_art_policy(self):
+  import time
+  self.broker.source.status=lambda ch:'analyzed_ready'
+  art_calls=[]
+  self.broker.reconcile_art=lambda ch,*,explicit=False:art_calls.append((ch,explicit))
+  self.broker.window(290)
+  deadline=time.time()+3
+  while len(art_calls)<1 and time.time()<deadline:time.sleep(0.02)
+  time.sleep(0.1)
+  # Next 7 chapters (291..297) queued sequentially in order
+  jobs=self.ledger.read()[0]['jobs']
+  self.assertEqual(sorted(int(k) for k in jobs),[291,292,293,294,295,296,297])
+  self.assertEqual(self.broker._claim()['chapter'],291)
+  # Current chapter 290 art queued explicitly; background lookahead art only >= 294
+  self.assertIn((290,True),art_calls)
+  self.assertNotIn((291,False),art_calls)
+  self.assertNotIn((293,False),art_calls)
+  for ch in (294,295,296,297):self.assertIn((ch,False),art_calls)
+  # Moving to 291 automatically queues the 8th chapter (298)
+  self.broker.window(291)
+  deadline=time.time()+3
+  while '298' not in self.ledger.read()[0]['jobs'] and time.time()<deadline:time.sleep(0.02)
+  self.assertIn('298',self.ledger.read()[0]['jobs'])
 if __name__=='__main__':unittest.main()

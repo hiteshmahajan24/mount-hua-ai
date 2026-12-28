@@ -110,7 +110,7 @@ class HostedTests(unittest.TestCase):
         self.login();r=self.client.get('/api/window/1')
         self.assertEqual(r.status_code,200)
         data=r.json();self.assertFalse(data['worker_connected'])
-        self.assertEqual([x['chapter'] for x in data['chapters']],[1,2,3])
+        self.assertEqual([x['chapter'] for x in data['chapters']],[1,2,3,4,5,6,7,8])
         self.assertEqual(data['chapters'][0]['state'],'archived_verified')
         self.assertEqual(data['chapters'][1]['state'],'missing_render')
         self.client.get('/media/1/'+VER+'/audio.mp3',headers={'Range':'bytes=0-1'})

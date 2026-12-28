@@ -8,7 +8,7 @@ from hosted_catalog import MetadataDrive,encode,decode,validate_catalog
 from hosted_sources import SourceArchive
 from hosted_qwen_render import render
 from hosted_speaker_auto import configured_reviewer,future_cast
-from hosted_art_queue import active_art,configured_queue
+from hosted_art_queue import MIN_AUTO_CHAPTER,active_art,configured_queue
 from hosted_story_art import ArtError,MAX_CUE_BYTES
 from hosted_colab_client import eligible_t4,call
 import hosted_colab_connection as colab
@@ -58,11 +58,14 @@ class JobLedger:
                 actual,_=self.read()
                 if actual!=doc:raise ArchiveError("Render ledger revision not verified")
             return result
+LOOKAHEAD_CHAPTERS=max(1,min(20,int(os.environ.get('MOUNT_HUA_LOOKAHEAD_CHAPTERS','7'))))
+
 class RenderBroker:
-    def __init__(self,archive,store,source,ledger,reviewer=None):
+    def __init__(self,archive,store,source,ledger,reviewer=None,lookahead=None):
         self.archive=archive;self.store=store;self.source=source;self.ledger=ledger;self.reviewer=reviewer;self.art_queue=configured_queue(ledger,store)
+        self.lookahead=LOOKAHEAD_CHAPTERS if lookahead is None else max(1,min(20,int(lookahead)))
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='colab-render');self.lock=threading.RLock();self.task=None;self.last_window=None
-    def queue(self,ch,retry=False):
+    def queue(self,ch,retry=False,*,priority_ts=None):
         if str(ch) in self.store.catalog()['chapters']:return {'chapter':ch,'state':'archived_verified'}
         state=self.source.status(ch)
         if state!='analyzed_ready' and not (state=='source_attribution_review' and self.reviewer and not self.source.has_review(ch)):
@@ -72,32 +75,40 @@ class RenderBroker:
         def op(doc):
             old=doc['jobs'].get(str(ch))
             if old and (old['state'] in ('queued','running','complete') or not retry):return False,dict(old)
-            row={'chapter':ch,'job':uuid.uuid4().hex,'state':'queued','phase':'queued','done':0,'total':0,'updated':time.time()}
+            stamp=time.time() if priority_ts is None else priority_ts
+            row={'chapter':ch,'job':uuid.uuid4().hex,'state':'queued','phase':'queued','done':0,'total':0,'updated':stamp}
             doc['jobs'][str(ch)]=row;return True,dict(row)
         row=self.ledger.mutate(op);self.wake();return row
     def window(self,ch):
+        # Sliding lookahead: while listening to ch, queue ch+1..ch+lookahead (default 7)
+        # sequentially one by one. Moving to ch+1 automatically queues the next 8th chapter.
         # Avoid slowing reader requests and avoid duplicate scheduling for byte ranges.
         with self.lock:
             if self.last_window==ch:return
             self.last_window=ch
         def select():
             try:
-                for n in (ch+1,ch+2,ch-1,ch-2):
-                    if 1<=n<=999999:self.queue(n)
-                for n in (ch,ch+1,ch+2,ch-1,ch-2):
-                    if n>=296:self.reconcile_art(n)
+                base=time.time()
+                upcoming=[n for n in range(ch+1,min(999999,ch+self.lookahead)+1)]
+                for idx,n in enumerate(upcoming):
+                    self.queue(n,priority_ts=base+idx*0.001)
+                # Always enqueue missing art when the user explicitly opens/plays ch.
+                self.reconcile_art(ch,explicit=True)
+                # Background lookahead auto-queues missing art only for chapters >= MIN_AUTO_CHAPTER (294).
+                for n in upcoming:
+                    if n>=MIN_AUTO_CHAPTER:self.reconcile_art(n,explicit=False)
             except Exception:pass
             self.wake()
         threading.Thread(target=select,daemon=True,name='mh-window-enqueue').start()
-    def reconcile_art(self,ch):
-        if not self.art_queue or ch<296:return
+    def reconcile_art(self,ch,*,explicit=False):
+        if not self.art_queue or (not explicit and ch<MIN_AUTO_CHAPTER):return
         try:
             row=self.store.catalog()['chapters'].get(str(ch))
-            if not row or self.art_queue.status(ch,row['version']):return
+            if not row or self.art_queue.status(ch,row['version'],explicit=explicit):return
             version=row['version'];atomic(self.archive._record(ch,version),row['archive'])
             with self.archive.lease(ch,version) as folder:
                 with (folder/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
-                self.art_queue.enqueue(ch,version,blob)
+                self.art_queue.enqueue(ch,version,blob,explicit=explicit)
         except (ArchiveError,ArtError,OSError):pass  # Art failure must not interrupt audio.
     def status(self,ch):
         source=self.source.status(ch)
@@ -198,7 +209,7 @@ class RenderBroker:
                         actual=self.store.catalog()
                         if actual!=doc:raise ArchiveError("Published edition was not verified")
                     self._mark(ch,jid,'verified_in_drive',len(plan),len(plan),'complete')
-                    if self.art_queue and ch>=296:
+                    if self.art_queue and ch>=MIN_AUTO_CHAPTER:
                         try:
                             with (dest/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
                             self.art_queue.enqueue(ch,version,blob)
