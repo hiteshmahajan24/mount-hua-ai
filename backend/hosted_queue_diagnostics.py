@@ -4,7 +4,7 @@ from collections import Counter
 from hosted_catalog import decode
 from hosted_gpu_hold import gpu_hold
 from hosted_visual_diagnostics import CODES
-from services.private_archive import _id,ArchiveMissing
+from services.private_archive import _id,ArchiveMissing,chapter_window,generation_window,work_lookahead
 
 _STATES={'queued','running','failed','complete','review_required'}
 _ATTEMPTS={'reserved','complete','unavailable','rearmed'}
@@ -45,6 +45,48 @@ def _visual_metadata(inputs,art_rows):
         if chapter is not None and isinstance(version,str) and re.fullmatch('[0-9a-f]{32}',version):presence[(chapter,version)]=bool(plans.get(f'{chapter}:{version}'))
     return {**summary,'state':'index_available','reference_records':len(refs),'approved_original_reference_records':len(approved),'well_formed_approved_reference_records':sum(_valid_ref(r) for r in approved),'indexed_plans':len(plans),'plan_presence_only':True},presence
 
+def _readiness(broker,doc):
+    """Check authenticated catalog/approved art manifest metadata; never fetch media or wake work."""
+    try:center=broker.archive.center()
+    except Exception:center=None
+    if type(center) is not int or not 1<=center<=999999:return {'state':'reading_focus_unavailable','forward_target':work_lookahead()}
+    try:
+        catalog=broker.store.catalog()['chapters']
+        if not isinstance(catalog,dict):raise ValueError()
+    except Exception:return {'state':'audio_catalog_unavailable','center':center,'forward_target':work_lookahead()}
+    try:
+        queue=broker.art_queue;approved=queue.approved_art() if queue and queue.approved_art else None
+        if not isinstance(approved,dict):approved=None
+    except Exception:approved=None
+    from hosted_art_vault import _record
+    rows=[]
+    for ch in generation_window(center):
+        audio=catalog.get(str(ch),{});version=audio.get('version');archive=audio.get('archive',{});job=doc['jobs'].get(str(ch),{})
+        # Catalog is validated and authenticated; only previously readback-verified archive entries qualify.
+        audio_ready=isinstance(version,str) and bool(re.fullmatch('[0-9a-f]{32}',version)) and archive.get('state')=='verified' and all(isinstance(archive.get(k),str) and re.fullmatch('[0-9a-f]{64}',archive[k]) for k in ('manifest_hash','cipher_hash'))
+        astatus='archived_verified' if audio_ready else job.get('state') if job.get('state') in ('queued','running','failed') else 'missing_or_unverified'
+        art_ready=False;vstatus='waiting_for_verified_audio'
+        if audio_ready:
+            artjob=doc.get('art_jobs',{}).get(f'{ch}:{version}',{});pointer=approved.get(str(ch)) if approved is not None else None
+            if pointer and pointer.get('version')==version:
+                try:
+                    blob,_=broker.ledger.transport.read(_id(pointer['id']));record=_record(decode('art-chapter-v1',blob,broker.ledger.key),ch,version,pointer['revision'])
+                    # Publisher only indexes fully readback-verified, reviewed scenes. Re-authenticate manifest/coverage metadata now.
+                    manifest=record['manifest'];scenes=manifest['scenes'];prior=0;cue_hash=manifest.get('final_cues_sha256');valid=manifest.get('schema')==1 and isinstance(cue_hash,str) and bool(re.fullmatch('[0-9a-f]{64}',cue_hash))
+                    if artjob.get('cue_hash') and artjob['cue_hash']!=cue_hash:valid=False
+                    for i,scene in enumerate(scenes,1):
+                        first,last=scene.get('first_cue'),scene.get('last_cue');image=scene.get('image',{})
+                        if scene.get('id')!=f'scene-{i:03d}' or not isinstance(first,str) or not isinstance(last,str) or not re.fullmatch(r'cue-[0-9]{4,5}',first) or not re.fullmatch(r'cue-[0-9]{4,5}',last) or int(first[4:])!=prior+1 or int(last[4:])<int(first[4:]) or image.get('mime')!='image/webp' or not isinstance(image.get('sha256'),str) or not re.fullmatch('[0-9a-f]{64}',image['sha256']) or any(type(image.get(k)) is not int or image[k]<=0 for k in ('width','height','bytes')):valid=False;break
+                        prior=int(last[4:])
+                    if type(artjob.get('cue_count')) is int and prior!=artjob['cue_count']:valid=False
+                    art_ready=valid and bool(scenes);vstatus='approved_manifest_verified' if art_ready else 'art_manifest_invalid'
+                except Exception:vstatus='art_manifest_unavailable'
+            elif approved is None:vstatus='art_index_unavailable'
+            else:vstatus='awaiting_visual_QA' if artjob.get('state')=='review_required' else artjob.get('state') if artjob.get('state') in ('queued','running','failed') else 'missing_or_unapproved'
+        rows.append({'chapter':ch,'cache_target':ch in chapter_window(center),'audio':astatus,'art':vstatus,'both_ready':bool(audio_ready and art_ready)})
+    forward=[r for r in rows if r['chapter']>center]
+    return {'state':'metadata_checked','center':center,'forward_target':len(forward),'local_cache_targets':list(chapter_window(center)),'generation_targets':list(generation_window(center)),'audio_forward_ready':sum(r['audio']=='archived_verified' for r in forward),'art_forward_approved_ready':sum(r['art']=='approved_manifest_verified' for r in forward),'both_forward_ready':sum(r['both_ready'] for r in forward),'outstanding_forward_chapters':[r['chapter'] for r in forward if not r['both_ready']],'verified_scope':'authenticated previously verified Drive audio catalog and approved artwork manifest metadata; no fresh media download','chapters':rows}
+
 def summarize(broker):
     doc=broker.ledger.read()[0]
     audio=list(doc['jobs'].values());art=list(doc.get('art_jobs',{}).values());attempts=list(doc.get('speaker_attempts',{}).values())
@@ -65,4 +107,4 @@ def summarize(broker):
     for row in attempts:
         chapter=_chapter(row);status=row.get('status')
         if chapter is not None and status in _ATTEMPTS:speaker_public.append({'chapter':chapter,'status':status})
-    return {'gpu_hold':gpu_hold(doc),'audio_counts':_count(audio,'state',_STATES),'art_counts':_count(art,'state',_STATES),'speaker_attempt_counts':_count(attempts,'status',_ATTEMPTS),'speaker_reviewer_configured':getattr(broker,'reviewer',None) is not None,'visual_registry':summary,'audio_jobs':sorted(audio_public,key=lambda r:r['chapter']),'art_jobs':sorted(art_public,key=lambda r:r['chapter']),'speaker_attempts':sorted(speaker_public,key=lambda r:r['chapter'])}
+    return {'readiness':_readiness(broker,doc),'gpu_hold':gpu_hold(doc),'audio_counts':_count(audio,'state',_STATES),'art_counts':_count(art,'state',_STATES),'speaker_attempt_counts':_count(attempts,'status',_ATTEMPTS),'speaker_reviewer_configured':getattr(broker,'reviewer',None) is not None,'visual_registry':summary,'audio_jobs':sorted(audio_public,key=lambda r:r['chapter']),'art_jobs':sorted(art_public,key=lambda r:r['chapter']),'speaker_attempts':sorted(speaker_public,key=lambda r:r['chapter'])}

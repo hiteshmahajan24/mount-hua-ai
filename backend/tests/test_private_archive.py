@@ -33,9 +33,9 @@ class ArchiveTests(unittest.TestCase):
         v='a'*32
         for ch in range(1,15):self.fixture(ch,v);self.a.archive(ch,v)
         self.a.set_window(4);self.a.prune()
-        self.assertEqual([c for c in range(1,15) if (self.root/str(c)/'versions'/v).exists()],list(range(3,12)))
+        self.assertEqual([c for c in range(1,15) if (self.root/str(c)/'versions'/v).exists()],list(range(3,8)))
         self.a.set_window(7);self.a.prefetch();self.a.prune()
-        self.assertEqual([c for c in range(1,15) if (self.root/str(c)/'versions'/v).exists()],list(range(6,15)))
+        self.assertEqual([c for c in range(1,15) if (self.root/str(c)/'versions'/v).exists()],list(range(6,11)))
         self.assertEqual((self.root/'8'/'versions'/v/'audio.mp3').read_bytes(),b'synthetic fixture')
     def test_failed_archive_does_not_evict_and_reuses_id(self):
         v='a'*32;p=self.fixture(1,v);self.drive.fail=True
@@ -65,7 +65,7 @@ class ArchiveTests(unittest.TestCase):
         v='b'*32;self.fixture(1,v);self.a.set_window(9);self.drive.fail=True
         with self.assertRaises(ArchiveError):self.a.archive(1,v)
         self.drive.fail=False;other=PrivateArchive(self.root,self.drive,b'k'*32)
-        self.assertEqual(other.window(),set(range(8,17)));other.archive(1,v)
+        self.assertEqual(other.window(),set(range(8,13)));other.archive(1,v)
         self.assertEqual(self.drive.ids,1);self.assertEqual(self.drive.puts,1)
     def test_concurrent_archive_requests_create_one_object(self):
         from concurrent.futures import ThreadPoolExecutor

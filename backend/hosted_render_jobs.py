@@ -3,7 +3,7 @@ import threading,time,tempfile,uuid,os,re,logging
 import httpx
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-from services.private_archive import ArchiveError,PrivateArchive,atomic,validate,chapter_window,CACHE_FORWARD
+from services.private_archive import ArchiveError,PrivateArchive,atomic,validate,generation_window,work_lookahead,WORK_FORWARD
 from hosted_catalog import MetadataDrive,encode,decode,validate_catalog
 from hosted_sources import SourceArchive
 from hosted_qwen_render import render
@@ -60,7 +60,7 @@ class JobLedger:
                 actual,_=self.read()
                 if actual!=doc:raise ArchiveError("Render ledger revision not verified")
             return result
-LOOKAHEAD_CHAPTERS=CACHE_FORWARD
+LOOKAHEAD_CHAPTERS=WORK_FORWARD
 AUTO_RETRY_COOLDOWN_SECONDS=max(60,int(os.environ.get('MOUNT_HUA_AUTO_RETRY_COOLDOWN_SECONDS',str(15*60))))
 MAX_AUTO_RETRIES=max(0,min(10,int(os.environ.get('MOUNT_HUA_MAX_AUTO_RETRIES','5'))))
 KEEPALIVE_INTERVAL_SECONDS=max(60,min(600,int(os.environ.get('MOUNT_HUA_KEEPALIVE_INTERVAL_SECONDS','480'))))
@@ -95,7 +95,7 @@ class _RenderKeepalive:
 class RenderBroker:
     def __init__(self,archive,store,source,ledger,reviewer=None,lookahead=None):
         self.archive=archive;self.store=store;self.source=source;self.ledger=ledger;self.reviewer=reviewer;self.art_queue=configured_queue(ledger,store,window=getattr(archive,"work_window",None));self.visual_worker=configured_visual_worker(self.art_queue,archive,ledger)
-        self.lookahead=LOOKAHEAD_CHAPTERS
+        self.lookahead=work_lookahead()
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='colab-render');self.lock=threading.RLock();self.task=None;self.last_window=None;self.window_preparing=None
     def eligible(self,row):
         scope=getattr(self.archive,"work_window",None)
@@ -148,7 +148,7 @@ class RenderBroker:
         def select():
             try:
                 base=time.time()
-                upcoming=[n for n in chapter_window(ch) if n>ch]
+                upcoming=[n for n in generation_window(ch) if n>ch]
                 # Reuse one verified catalog snapshot for lookahead discovery. Claim/publish still recheck latest catalog.
                 chapters=self.store.catalog()['chapters']
                 for idx,n in enumerate(upcoming):

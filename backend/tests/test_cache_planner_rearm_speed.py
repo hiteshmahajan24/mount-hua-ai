@@ -19,12 +19,12 @@ from test_hosted_speaker_auto import source
 
 class ScopeAndSpeed(unittest.TestCase):
  def test_exact_window_and_startup_no_previous_work(self):
-  self.assertEqual(list(chapter_window(295)),list(range(294,303)))
-  self.assertEqual(list(chapter_window(1)),list(range(1,9)))
+  self.assertEqual(list(chapter_window(295)),list(range(294,299)))
+  self.assertEqual(list(chapter_window(1)),list(range(1,5)))
   self.assertEqual(list(chapter_window(999999)),[999998,999999])
   with tempfile.TemporaryDirectory() as tmp:
    a=PrivateArchive(Path(tmp),FakeDrive(),b'x'*32);self.assertEqual(a.work_window(),set());a.set_window(295)
-   self.assertEqual(a.window(),set(range(294,303)));self.assertEqual(a.work_window(),set(range(295,303)))
+   self.assertEqual(a.window(),set(range(294,299)));self.assertEqual(a.work_window(),set(range(295,303)))
  def test_stale_audio_and_art_not_selected_or_blocking(self):
   m=Meta();l=JobLedger(m,m.key,'jobs-id');s=Store();s.rows['23']={'version':'a'*32,'archive':{'state':'verified'}}
   scope=lambda:set(range(295,303));q=ArtQueue(l,s,window=scope);blob=json.dumps([{'start':0,'end':1}]).encode()

@@ -23,7 +23,8 @@ DRIVE = "https://www.googleapis.com/drive/v3/files"
 UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
 MAGIC = b"MHARC1"
 CACHE_BEHIND=1
-CACHE_FORWARD=7
+CACHE_FORWARD=3
+WORK_FORWARD=7
 MAX_CHAPTER=999999
 
 class ArchiveError(RuntimeError): pass
@@ -51,6 +52,19 @@ def chapter_window(center):
     center=_chapter(center)
     if center>MAX_CHAPTER:raise ArchiveError("Invalid chapter")
     return range(max(1,center-CACHE_BEHIND),min(MAX_CHAPTER,center+CACHE_FORWARD)+1)
+
+def work_lookahead():
+    # Production stays at seven unless the owner later explicitly changes this config to twelve.
+    return 12 if os.environ.get("MOUNT_HUA_LOOKAHEAD_CHAPTERS",str(WORK_FORWARD))=="12" else WORK_FORWARD
+
+def generation_window(center):
+    center=_chapter(center)
+    if center>MAX_CHAPTER:raise ArchiveError("Invalid chapter")
+    return range(center,min(MAX_CHAPTER,center+work_lookahead())+1)
+
+def status_window(center):
+    # Status includes the one retained previous chapter and all pre-generation targets.
+    return range(max(1,center-CACHE_BEHIND),generation_window(center).stop)
 
 def sha(path):
     h=hashlib.sha256()
@@ -322,7 +336,7 @@ class PrivateArchive:
         center=self.center();return set(chapter_window(center)) if center is not None else set()
     def work_window(self):
         # Behind is cache-only. Never start unattended work for old chapters.
-        center=self.center();return {n for n in chapter_window(center) if n>=center} if center is not None else set()
+        center=self.center();return set(generation_window(center)) if center is not None else set()
 
     def prefetch(self):
         result={}

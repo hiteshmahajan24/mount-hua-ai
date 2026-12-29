@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from fastapi import FastAPI,Request,HTTPException
 from fastapi.responses import HTMLResponse,JSONResponse,PlainTextResponse,RedirectResponse,FileResponse,Response
 from starlette.concurrency import run_in_threadpool
-from services.private_archive import chapter_window, PrivateArchive,ArchiveError,atomic,load,MEDIA,SOURCE,_version,validate
+from services.private_archive import chapter_window,status_window, PrivateArchive,ArchiveError,atomic,load,MEDIA,SOURCE,_version,validate
 from hosted_catalog import DurableCatalog,MetadataDrive
 
 COOKIE='__Host-mh_session'; LOGIN_COOKIE='__Host-mh_login'; SESSION_SECONDS=8*3600
@@ -53,7 +53,7 @@ class Config:
 
 class Reader:
     def __init__(self,archive,store,broker=None):
-        self.archive=archive;self.store=store;self.broker=broker;self.lock=threading.RLock();self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='reader-prefetch');self.task=None;self.cached=None;self.checked=0;self.window_results={};self.window_checked=0
+        self.archive=archive;self.store=store;self.broker=broker;self.lock=threading.RLock();self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='reader-prefetch');self.task=None;self.cached=None;self.checked=0;self.window_results={};self.window_checked=0;self.art_cache=None
     def catalog(self):
         with self.lock:
             if self.cached is None or time.monotonic()-self.checked>12:self.cached=self.store.catalog();self.checked=time.monotonic()
@@ -76,7 +76,11 @@ class Reader:
         snapshot=self.catalog()
         with self.lock:
             before=self.archive.window();new_record=False
-            if self.archive.center()!=ch:self.archive.set_window(ch)
+            if self.archive.center()!=ch:
+                self.archive.set_window(ch)
+                if self.art_cache is not None and hasattr(self.art_cache,"prune_focus"):
+                    try:self.art_cache.prune_focus(ch)
+                    except (OSError,ArchiveError):pass
             for adjacent in self.archive.window():
                 row=snapshot['chapters'].get(str(adjacent))
                 if row:
@@ -99,14 +103,16 @@ class Reader:
         if self.broker and hasattr(self.broker,'ledger'):
             try:ledger_doc=self.broker.ledger.read()[0]
             except ArchiveError:ledger_doc=None
-        for n in chapter_window(ch):
+        cache_targets=set(chapter_window(ch))
+        for n in status_window(ch):
             row=catalog.get(str(n));state='missing_render'
             if row:
                 state='archived_verified'
-                try:
-                    folder=self.archive._folder(n,row['version'])
-                    if validate(folder,n)==row['archive']['manifest_hash']:state='cached_verified'
-                except (ArchiveError,OSError):pass
+                if n in cache_targets:
+                    try:
+                        folder=self.archive._folder(n,row['version'])
+                        if validate(folder,n)==row['archive']['manifest_hash']:state='cached_verified'
+                    except (ArchiveError,OSError):pass
             detail={'state':state}
             if self.broker and not row:
                 try:detail=self.broker.status(n,ledger_doc=ledger_doc)
@@ -360,9 +366,10 @@ def configured_app():
         if os.environ.get('MOUNT_HUA_ART_CATALOG_ID'):
             try:
                 from hosted_art_vault import ArtVault
-                art=ArtVault(archive.backend,MetadataDrive(archive.backend),archive.key,os.environ['MOUNT_HUA_ART_CATALOG_ID'],root/'.art')
+                art=ArtVault(archive.backend,MetadataDrive(archive.backend),archive.key,os.environ['MOUNT_HUA_ART_CATALOG_ID'],root/'.art',focus=archive.center)
             except (ArchiveError,ValueError,TypeError,KeyError,OSError):art=None
-        return create_app(config,Reader(archive,store,broker),frontend=os.environ.get("MOUNT_HUA_FRONTEND_DIST"),theme=theme,art=art)
+        reader=Reader(archive,store,broker);reader.art_cache=art
+        return create_app(config,reader,frontend=os.environ.get("MOUNT_HUA_FRONTEND_DIST"),theme=theme,art=art)
     except (ArchiveError,OSError,KeyError,ValueError,TypeError):return create_app()
 
 app=configured_app()

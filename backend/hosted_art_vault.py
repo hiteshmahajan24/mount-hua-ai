@@ -7,7 +7,7 @@ from pathlib import Path
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from hosted_catalog import encode,decode
 from hosted_story_art import ArtError,MAX_IMAGE_BYTES,validate_manifest
-from services.private_archive import _id,ArchiveError
+from services.private_archive import chapter_window, _id,ArchiveError
 MAGIC=b'MHART1'
 
 def identity(ch,version,revision,scene):
@@ -49,10 +49,10 @@ def _record(doc,ch,version,revision):
     return doc
 
 class ArtVault:
-    def __init__(self,backend,metadata,key,index_id,root):
+    def __init__(self,backend,metadata,key,index_id,root,*,focus=None):
         self.backend=backend;self.metadata=metadata;self.key=key;self.index_id=_id(index_id);self.root=Path(root).resolve();self.root.mkdir(parents=True,exist_ok=True)
         if os.name!='nt':os.chmod(self.root,0o700)
-        self.lock=threading.RLock();self.index=None;self.index_at=0;self.records={}
+        self.lock=threading.RLock();self.index=None;self.index_at=0;self.records={};self.focus=focus
     def _entry(self,ch,version):
         with self.lock:
             if self.index is None or time.monotonic()-self.index_at>15:
@@ -62,15 +62,18 @@ class ArtVault:
             k=(ch,version,entry['revision'],entry['id'])
             if k not in self.records:
                 blob,_=self.metadata.read(entry['id']);self.records[k]=_record(decode('art-chapter-v1',blob,self.key),ch,version,entry['revision'])
-            # Keep only nearby chapter records. Disk cache is private and bounded too.
-            self.records={key:value for key,value in self.records.items() if abs(key[0]-ch)<=2}
-            self._prune(ch)
-            return self.records[k]
-    def _prune(self,center):
-        for d in self.root.iterdir():
-            if not d.name.isdecimal() or d.is_symlink() or abs(int(d.name)-center)<=2:continue
-            for path in d.glob('*/*/*.webp'):
-                if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(self.root):path.unlink()
+            record=self.records[k]
+            self.prune_focus(ch if self.focus is None else self.focus())
+            return record
+    def prune_focus(self,center):
+        with self.lock:
+            keep=set(chapter_window(center)) if center is not None else set()
+            self.records={key:value for key,value in self.records.items() if key[0] in keep}
+            for d in self.root.iterdir():
+                if not d.name.isdecimal() or d.is_symlink() or int(d.name) in keep:continue
+                # Only disposable verified artwork cache paths; never touch Drive.
+                for path in d.glob('*/*/*.webp'):
+                    if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(self.root):path.unlink()
     def get_manifest(self,ch,version):
         row=self._entry(ch,version);return row['manifest'] if row else None
     def read_asset(self,ch,version,revision,scene):
@@ -80,7 +83,7 @@ class ArtVault:
             if not row or row['manifest']['art_revision']!=revision:raise ArtError('Missing approved art revision')
             rec=next((s['image'] for s in row['manifest']['scenes'] if s['id']==scene),None)
             if not rec:raise ArtError('Missing approved scene')
-            folder=self.root/str(ch)/version/revision;folder.mkdir(parents=True,exist_ok=True);target=folder/(scene+'.webp')
+            folder=self.root/str(ch)/version/revision;target=folder/(scene+'.webp')
             if target.is_file() and not target.is_symlink():
                 data=target.read_bytes()
                 if len(data)==rec['bytes'] and digest(data)==rec['sha256']:return data
@@ -88,7 +91,10 @@ class ArtVault:
                 encrypted=Path(temporary)/'image.enc';self.backend.get(row['objects'][scene],encrypted)
                 data=decrypt_image(self.key,ch,version,revision,scene,encrypted.read_bytes())
                 if len(data)!=rec['bytes'] or digest(data)!=rec['sha256']:raise ArtError('Artwork digest mismatch')
-                pending=Path(temporary)/'image.webp';pending.write_bytes(data);os.replace(pending,target)
+                center=ch if self.focus is None else self.focus()
+                if center is not None and ch in chapter_window(center):
+                    folder.mkdir(parents=True,exist_ok=True)
+                    pending=Path(temporary)/'image.webp';pending.write_bytes(data);os.replace(pending,target)
             return data
 
 def publish_approved(backend,metadata,key,index_id,manifest,cue_blob,image_dir):
