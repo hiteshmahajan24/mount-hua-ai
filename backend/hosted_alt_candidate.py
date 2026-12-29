@@ -1,5 +1,5 @@
 """Owner-supplied generated art, private exact per-scene intake. No provider calls."""
-import base64,io,json,re,tempfile,time,zipfile,html
+import base64,io,json,re,tempfile,time,zipfile,html,threading
 from pathlib import Path
 from fastapi import HTTPException,Request,BackgroundTasks
 from fastapi.responses import Response,HTMLResponse
@@ -9,12 +9,49 @@ from hosted_semantic_art import semantic_scenes
 from hosted_visual_worker import canonical,digest,verify_bundle,scene_request
 from hosted_gpu_hold import gpu_hold
 from hosted_art_queue import owner_review_hold
-from services.private_archive import ArchiveError,ArchiveMissing
+from services.private_archive import ArchiveError,ArchiveMissing,_id
 
 MODE='owner_alternate_generation_v1'
 MAX_PNG=12*1024*1024
 def plan_hash(ih):return digest(canonical({'inputs':ih,'source':MODE}))
-def context(reader,ch,v,scene):
+class AlternateContextCache:
+    """One actual authorized batch; no persistent or cross-rendition reuse.
+    Every context still verifies fresh registry, plan, ledger and catalog.
+    """
+    def __init__(self,max_reference_bytes=32*1024*1024):
+        if type(max_reference_bytes) is not int or not 0<=max_reference_bytes<=32*1024*1024:raise ArtError('Invalid batch reference cache limit')
+        self.limit=max_reference_bytes;self.size=0;self.scope=None;self.cue_blob=None;self.refs={};self.lock=threading.RLock()
+    def bind(self,scope):
+        with self.lock:
+            if self.scope is None:self.scope=scope
+            elif self.scope!=scope:raise ArtError('Verified batch context changed')
+    def cues(self,reader,ch,v,current,expected):
+        with self.lock:
+            if self.cue_blob is None:
+                reader.prepare(ch,current)
+                with reader.archive.lease(ch,v) as folder:
+                    with (folder/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
+                if not 1<=len(blob)<=MAX_CUE_BYTES or digest(blob)!=expected:raise ArtError('Cue revision changed')
+                self.cue_blob=blob
+            if digest(self.cue_blob)!=expected:raise ArtError('Cached cue identity changed')
+            return self.cue_blob
+    def reference(self,inputs,name,record):
+        expected=reference_metadata(name,record);key=(name,record['revision'],record['id'],expected)
+        with self.lock:
+            if key in self.refs:data=self.refs[key]
+            else:
+                data=inputs._reference(name,record)
+                if not isinstance(data,bytes) or digest(data)!=expected:raise ArtError('Verified reference changed')
+                if self.size+len(data)<=self.limit:self.refs[key]=data;self.size+=len(data)
+            if digest(data)!=expected:raise ArtError('Cached reference identity changed')
+            return data
+
+def reference_metadata(name,record):
+    if not isinstance(record,dict) or record.get('approved') is not True or record.get('original') is not True or not isinstance(name,str) or not re.fullmatch('[a-z0-9_-]{1,48}',name):raise ArtError('Approved reference metadata unavailable')
+    if not isinstance(record.get('revision'),str) or not re.fullmatch('[0-9a-f]{32}',record['revision']) or not isinstance(record.get('sha256'),str) or not re.fullmatch('[0-9a-f]{64}',record['sha256']):raise ArtError('Approved reference identity invalid')
+    _id(record.get('id'));return record['sha256']
+
+def context(reader,ch,v,scene,*,cache=None):
     if type(ch) is not int or not re.fullmatch('[0-9a-f]{32}',v) or not re.fullmatch('scene-[0-9]{3}',scene):raise ArtError('Invalid intake target')
     q=reader.broker.art_queue;w=reader.broker.visual_worker;center=reader.archive.center()
     if type(center) is not int or not center<=ch<=center+7 or not q or not w:raise ArtError('Outside current reading scope')
@@ -33,30 +70,45 @@ def context(reader,ch,v,scene):
     if any(plan.get(k)!=val for k,val in {'approved':True,'chapter':ch,'version':v,'cue_hash':row['cue_hash'],'art_revision':row['art_revision']}.items()):raise ArtError('Plan revision changed')
     if ch==296 and row.get('owner_plan_import',{}).get('scene_review_policy')!='all_grounded_scene_changes_v1':raise ArtError('296 revised grounded coverage not confirmed')
     if row.get('owner_plan_import',{}).get('state')=='complete' and digest(canonical(plan))!=row['owner_plan_import'].get('plan_sha256'):raise ArtError('Owner plan receipt mismatch')
-    reader.prepare(ch,current)
-    with reader.archive.lease(ch,v) as folder:
-        with (folder/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
+    if cache is not None:
+        if not isinstance(cache,AlternateContextCache):raise ArtError('Invalid batch cache')
+        # Fresh encrypted index and plan identities bind cache to exact original
+        # approved metadata and immutable archive record, not merely chapter ID.
+        cache.bind((center,ch,v,row['art_revision'],row['cue_hash'],digest(canonical(index)),digest(canonical(plan)),digest(canonical(current['archive']))))
+        blob=cache.cues(reader,ch,v,current,row['cue_hash'])
+    else:
+        reader.prepare(ch,current)
+        with reader.archive.lease(ch,v) as folder:
+            with (folder/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
     if digest(blob)!=row['cue_hash']:raise ArtError('Cue revision changed')
     cues=parse_final_cues(blob);raw=json.loads(blob);specs=semantic_scenes([c['id'] for c in cues],plan['beats'])
     timings=[{k:s[k] for k in ('id','first_cue','last_cue')} for s in specs]
     if row.get('semantic_bound') and row['scenes']!=timings:raise ArtError('Bound scene revision changed')
-    refs={}
-    for spec in specs:
-        for char in spec['characters']:
-            name=char['id']
-            if name not in refs:refs[name]=inputs._reference(name,index['refs'].get(name,{}))
-    ih=digest(canonical({'plan':plan,'references':{k:digest(b) for k,b in refs.items()}}));ph=plan_hash(ih)
-    if alt and (alt.get('plan_hash')!=ph or row.get('candidate_plan_hash')!=ph):raise ArtError('Alternate candidate plan changed')
     pos=next((i for i,s in enumerate(specs) if s['id']==scene),None)
     if pos is None:raise ArtError('Unknown exact scene')
-    spec=specs[pos];selected={c['id']:refs[c['id']] for c in spec['characters']}
+    spec=specs[pos];refs={};reference_hashes={}
+    # In a verified batch the encrypted registry's original hashes identify
+    # every reference for the plan hash; download/decrypt only selected bytes.
+    # Manual contexts still verify all reference bytes as before.
+    for item in specs:
+        for char in item['characters']:
+            name=char['id']
+            if name not in reference_hashes:
+                record=index['refs'].get(name,{})
+                if cache is None:
+                    refs[name]=inputs._reference(name,record);reference_hashes[name]=digest(refs[name])
+                else:reference_hashes[name]=reference_metadata(name,record)
+    ih=digest(canonical({'plan':plan,'references':reference_hashes}));ph=plan_hash(ih)
+    if alt and (alt.get('plan_hash')!=ph or row.get('candidate_plan_hash')!=ph):raise ArtError('Alternate candidate plan changed')
+    if cache is None:selected={c['id']:refs[c['id']] for c in spec['characters']}
+    else:selected={c['id']:cache.reference(inputs,c['id'],index['refs'][c['id']]) for c in spec['characters']}
     positions={c['id']:i for i,c in enumerate(cues)};lo,hi=positions[spec['first_cue']],positions[spec['last_cue']]
     identity={'chapter':ch,'version':v,'art_revision':row['art_revision'],'cue_hash':row['cue_hash'],'plan_hash':ph,'scene':spec,'references':{k:digest(b) for k,b in selected.items()}}
     fp=digest(canonical(identity))
     evidence=[{'cue':cues[i],'text':raw[i].get('text',''),'speaker':raw[i].get('speaker',''),'semantic':{k:plan['beats'][i][k] for k in ('location','cast','action','memory','emotion')}} for i in range(lo,hi+1)]
     saved={r['start'] for r in row.get('candidate_batches',[])}
     missing=next((s['id'] for i,s in enumerate(specs) if i not in saved),None)
-    public={'context':fp,'identity':identity,'evidence':evidence,'scene_index':pos,'total':len(specs),'done':row.get('done',0),'qa_only':True,'repair_pending':row.get('repair_pending',{}).get(scene,0),'next_upload_scene':missing,'scene_saved':pos in saved and not row.get('repair_pending',{}).get(scene),'upload_pending':row.get('candidate_upload',{}).get('scene')==scene}
+    public={'context':fp,'identity':identity,'registry_sha256':digest(canonical(index)),'evidence':evidence,'scene_index':pos,'total':len(specs),'done':row.get('done',0),'qa_only':True,'repair_pending':row.get('repair_pending',{}).get(scene,0),'next_upload_scene':missing,'scene_saved':pos in saved and not row.get('repair_pending',{}).get(scene),'upload_pending':row.get('candidate_upload',{}).get('scene')==scene}
     return q,w,row,center,specs,timings,selected,public
 
 def provenance(x):
@@ -98,10 +150,35 @@ def verify_alternate(blob,req,receipt):
             im.load()
         return b
 
-def upload(reader,ch,v,scene,body):
+def cloudflare_intake_guard(doc,ch,v,row,scene,run):
+    """Block manual candidate races against a granted/active CF batch.
+
+    Only the internal provider adapter may supply a matching reserved run.
+    A different scene's provider hold does not invalidate a legitimate already
+    returned image; exact revision/scene/run and existing upload CAS still do.
+    """
+    usage=doc.get('cloudflare_image_usage',{});runs=usage.get('active_runs',{});attempts=usage.get('attempts',{});single=usage.get('active')
+    if not isinstance(runs,dict) or not isinstance(attempts,dict) or single and runs:raise ArtError('Cloudflare candidate state unavailable')
+    if run is None:
+        if single or runs or usage.get('batch',{}).get('status')=='running':raise ArtError('Cloudflare batch owns candidate intake')
+        return None
+    identity=runs.get(run)
+    if single==run:
+        identities=[key for key,value in attempts.items() if isinstance(value,dict) and value.get('run')==run]
+        if len(identities)!=1:raise ArtError('Cloudflare exact candidate reservation unavailable')
+        identity=identities[0]
+    attempt=attempts.get(identity,{})
+    if (not identity or not isinstance(attempt,dict) or attempt.get('identity')!=identity or attempt.get('run')!=run
+        or attempt.get('status')!='reserved' or attempt.get('chapter')!=ch or attempt.get('version')!=v
+        or attempt.get('art_revision')!=row.get('art_revision') or attempt.get('scene')!=scene):raise ArtError('Cloudflare exact candidate reservation unavailable')
+    return attempt
+
+def upload(reader,ch,v,scene,body,*,cloudflare_run=None,context_cache=None):
     if set(body)!={'context','png_base64','png_sha256','provenance','confirm'} or body['confirm'] is not True:raise ArtError('Exact owner alternate candidate upload required')
-    q,w,row,center,specs,timings,refs,info=context(reader,ch,v,scene)
+    q,w,row,center,specs,timings,refs,info=context(reader,ch,v,scene,cache=context_cache)
     if info['context']!=body['context']:raise ArtError('Stale scene context')
+    cf=cloudflare_intake_guard(q.ledger.read()[0],ch,v,row,scene,cloudflare_run)
+    if cf is not None and (not isinstance(body.get('provenance'),dict) or body['provenance'].get('provider')!='Cloudflare Workers AI' or body['provenance'].get('model')!=cf.get('model') or body['provenance'].get('generation_id')!='client-'+cloudflare_run):raise ArtError('Cloudflare candidate provenance mismatch')
     data=base64.b64decode(body['png_base64'],validate=True)
     if digest(data)!=body['png_sha256']:raise ArtError('Original PNG hash mismatch')
     pos=info['scene_index'];attempt=info['repair_pending'];ph=info['identity']['plan_hash']
@@ -133,6 +210,7 @@ def upload(reader,ch,v,scene,body):
         old=doc.get('art_jobs',{}).get(f'{ch}:{v}')
         if reader.archive.center()!=center or reader.store.catalog()['chapters'].get(str(ch),{}).get('version')!=v or not old or any(old.get(k)!=row.get(k) for k in ('job','art_revision','cue_hash','state','done','candidate_plan_hash','candidate_upload','repair_pending')):raise ArtError('Intake revision changed')
         if old.get('qa_publish_claim') or old.get('state') not in ('queued','failed') or not old.get('alternate_intake') and (not gpu_hold(doc) or owner_review_hold(old) or old.get('candidate_batches')):raise ArtError('Alternate intake no longer eligible')
+        cloudflare_intake_guard(doc,ch,v,old,scene,cloudflare_run)
         if not old.get('alternate_intake'):
             old.update(alternate_intake={'source':MODE,'plan_hash':ph,'started_at':time.time(),'prior_worker_state':old['state'],'prior_worker_phase':old['phase'],'preserved_gpu_hold':gpu_hold(doc)},semantic_bound=True,scenes=timings,scene_mode='semantic',total=len(specs),candidate_plan_hash=ph,state='queued',phase='waiting_approved_worker')
         old['candidate_upload']=pending;old['updated']=time.time()
@@ -144,6 +222,7 @@ def upload(reader,ch,v,scene,body):
     def complete(doc):
         old=doc.get('art_jobs',{}).get(f'{ch}:{v}')
         if not old or old.get('candidate_upload')!=pending or reader.archive.center()!=center or old.get('art_revision')!=row['art_revision']:raise ArtError('Reserved upload changed')
+        cloudflare_intake_guard(doc,ch,v,old,scene,cloudflare_run)
         if attempt:
             if old.get('repair_pending',{}).get(scene)!=attempt:raise ArtError('Repair revision changed')
             old.setdefault('candidate_repairs',{})[scene]={'attempt':attempt,'receipt':r};old['repair_pending'].pop(scene)
@@ -157,7 +236,7 @@ def upload(reader,ch,v,scene,body):
     return q.ledger.mutate(complete)
 
 CSS="""body{font:16px/1.5 system-ui;background:#122025;color:#eaf3ee;max-width:1000px;margin:24px auto;padding:0 16px}h1,h2{line-height:1.2}a{color:#92dfda}section,form{border:1px solid #52706a;padding:16px;margin:16px 0}figure{display:inline-block;vertical-align:top;max-width:360px;margin:12px}img{display:block;max-width:100%;height:auto}label{display:block;margin:10px 0}input:not([type=checkbox]),textarea{display:block;box-sizing:border-box;width:100%;max-width:640px;padding:8px}button{padding:12px;font-weight:bold}pre{white-space:pre-wrap;overflow-wrap:anywhere}#preview{max-width:min(100%,680px)}"""
-JS="""(()=>{'use strict';const batch=document.getElementById('cf-batch');if(batch){const button=document.getElementById('cf-start'),check=document.getElementById('cf-confirm'),resume=document.getElementById('cf-resume'),notice=document.getElementById('cf-status');button.disabled=true;check.addEventListener('change',()=>button.disabled=!check.checked);batch.addEventListener('submit',async e=>{e.preventDefault();if(button.disabled||!check.checked)return;button.disabled=true;check.disabled=true;resume.disabled=true;notice.textContent='Requesting one bounded batch grant…';try{const r=await fetch(batch.dataset.endpoint,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':batch.dataset.csrf},body:JSON.stringify({confirm:true,context:batch.dataset.context,resume:resume.checked})});if(!r.ok)throw Error();const d=await r.json();if(d.state!=='batch_authorized')throw Error();notice.textContent='Batch authorized. Only verified missing candidates will be generated, then visual QA is required.'}catch{notice.textContent='Batch outcome unconfirmed or held. Check read-only status before any new action.'}});}const $=id=>document.getElementById(id),form=$('candidate-form'),file=$('png'),preview=$('preview'),submit=$('submit'),status=$('status'),msg=s=>status.textContent=s;if(form.hidden)return;let bytes=null,dataURL='',sha='',seq=0,busy=false;const reset=()=>{$('confirmed').checked=false;submit.disabled=true};function ready(){submit.disabled=busy||!bytes||!$('confirmed').checked||!form.checkValidity()}for(const e of form.querySelectorAll('input,textarea'))e.addEventListener('input',ready);file.addEventListener('change',async()=>{let active=++seq;bytes=null;sha='';preview.removeAttribute('src');reset();const f=file.files?.[0];if(!f)return;try{if(f.size<8||f.size>12*1024*1024)throw Error();const b=new Uint8Array(await f.arrayBuffer());if(b.slice(0,8).join(',')!=='137,80,78,71,13,10,26,10')throw Error();const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',b))).map(x=>x.toString(16).padStart(2,'0')).join('');let binary='';for(let i=0;i<b.length;i+=16384)binary+=String.fromCharCode(...b.subarray(i,i+16384));const encoded=btoa(binary),url='data:image/png;base64,'+encoded,im=new Image();im.src=url;await im.decode();if(im.naturalWidth!==1344||im.naturalHeight!==768)throw Error();if(active!==seq)return;bytes=b;sha=digest;dataURL=encoded;preview.src=url;$('hash').textContent=digest;msg('PNG checked locally. Review exact reference and scene, then confirm.');ready()}catch{if(active===seq){bytes=null;sha='';$('hash').textContent='';msg('Choose a static, opaque RGB/RGBA PNG exactly 1344 × 768, at most 12 MiB.');reset()}}});form.addEventListener('submit',async e=>{e.preventDefault();if(submit.disabled||!bytes||busy)return;busy=true;ready();const body={context:form.dataset.context,png_base64:dataURL,png_sha256:sha,provenance:{provider:$('provider').value,model:$('model').value,generation_id:$('generation-id').value,reference_conditioned:true,notes:$('notes').value},confirm:true};msg('Saving private candidate and verifying encrypted Drive readback…');try{const res=await fetch(form.dataset.endpoint,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':form.dataset.csrf},body:JSON.stringify(body)});if(!res.ok)throw Error();const d=await res.json();if(d.state!=='private_candidate_verified'||d.published!==false||d.qa_required!==true)throw Error();msg((d.already_verified?'Already verified: ':'Encrypted Drive candidate verified: ')+d.scene+' · '+d.done+'/'+d.total+' unique saved scenes. Not published; genuine visual QA required.');form.replaceChildren();if(d.done===d.total)$('qa').hidden=false}catch{msg('Upload outcome unconfirmed. Reload this exact scene before retrying with identical file and provenance.');form.querySelectorAll('input,textarea,button').forEach(el=>el.disabled=true)}});})();"""
+JS="""(()=>{'use strict';const batch=document.getElementById('cf-batch');if(batch){const button=document.getElementById('cf-start'),check=document.getElementById('cf-confirm'),resume=document.getElementById('cf-resume'),upgrade=document.getElementById('cf-parallel-upgrade'),notice=document.getElementById('cf-status');button.disabled=true;check.addEventListener('change',()=>button.disabled=!check.checked);resume.addEventListener('change',()=>{upgrade.disabled=!resume.checked;if(!resume.checked)upgrade.checked=false});batch.addEventListener('submit',async e=>{e.preventDefault();if(button.disabled||!check.checked)return;button.disabled=true;check.disabled=true;resume.disabled=true;upgrade.disabled=true;notice.textContent='Requesting one bounded batch grant…';try{const r=await fetch(batch.dataset.endpoint,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':batch.dataset.csrf},body:JSON.stringify({confirm:true,context:batch.dataset.context,resume:resume.checked,parallel_upgrade:upgrade.checked})});if(!r.ok)throw Error();const d=await r.json();if(d.state!=='batch_authorized')throw Error();notice.textContent='Batch authorized. Up to '+String(d.parallelism||1)+' distinct scenes in flight; only verified missing candidates will be generated, then visual QA is required.'}catch{notice.textContent='Batch outcome unconfirmed or held. Check read-only status before any new action.'}});}const usage=document.getElementById('cf-usage');if(usage){const mode=document.getElementById('cf-usage-mode'),check=document.getElementById('cf-usage-confirm'),button=document.getElementById('cf-usage-submit'),count=document.getElementById('cf-usage-count'),observed=document.getElementById('cf-usage-observed'),total=document.getElementById('cf-usage-total'),status=document.getElementById('cf-usage-status');const controls=()=>{count.disabled=mode.value==='reconcile';observed.disabled=total.disabled=mode.value!=='import-baseline';button.disabled=!check.checked};mode.addEventListener('change',()=>{check.checked=false;controls()});check.addEventListener('change',controls);controls();usage.addEventListener('submit',async e=>{e.preventDefault();if(button.disabled||!check.checked)return;const type=mode.value,body={confirm:true,context:usage.dataset.context};if(type!=='reconcile'){body.expected_external_count=Number(count.value);if(!Number.isSafeInteger(body.expected_external_count)||body.expected_external_count<0||!count.value.trim())return}if(type==='import-baseline'){body.pre_call_readback_confirmed=true;body.observed_at=observed.value.trim();body.external_neurons_decimal=total.value.trim();if(!body.observed_at||!body.external_neurons_decimal)return}button.disabled=true;check.disabled=true;mode.disabled=true;status.textContent='Checking read-only account usage. No image generation requested…';try{const r=await fetch(usage.dataset.base+'/cloudflare-usage-'+type,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':usage.dataset.csrf},body:JSON.stringify(body)});const d=await r.json();if(!r.ok){status.textContent='Usage held: '+String(d.detail??'unconfirmed');return}status.textContent='Usage result: '+String(d.state)+(d.effective_reserved_neurons!==undefined?' · effective reserved '+d.effective_reserved_neurons+' / '+d.budget+' neurons; original receipts preserved.':'')+'. No resume authorized.'}catch{status.textContent='Usage outcome unconfirmed. Check status before another action.'}});}const $=id=>document.getElementById(id),form=$('candidate-form'),file=$('png'),preview=$('preview'),submit=$('submit'),status=$('status'),msg=s=>status.textContent=s;if(form.hidden)return;let bytes=null,dataURL='',sha='',seq=0,busy=false;const reset=()=>{$('confirmed').checked=false;submit.disabled=true};function ready(){submit.disabled=busy||!bytes||!$('confirmed').checked||!form.checkValidity()}for(const e of form.querySelectorAll('input,textarea'))e.addEventListener('input',ready);file.addEventListener('change',async()=>{let active=++seq;bytes=null;sha='';preview.removeAttribute('src');reset();const f=file.files?.[0];if(!f)return;try{if(f.size<8||f.size>12*1024*1024)throw Error();const b=new Uint8Array(await f.arrayBuffer());if(b.slice(0,8).join(',')!=='137,80,78,71,13,10,26,10')throw Error();const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',b))).map(x=>x.toString(16).padStart(2,'0')).join('');let binary='';for(let i=0;i<b.length;i+=16384)binary+=String.fromCharCode(...b.subarray(i,i+16384));const encoded=btoa(binary),url='data:image/png;base64,'+encoded,im=new Image();im.src=url;await im.decode();if(im.naturalWidth!==1344||im.naturalHeight!==768)throw Error();if(active!==seq)return;bytes=b;sha=digest;dataURL=encoded;preview.src=url;$('hash').textContent=digest;msg('PNG checked locally. Review exact reference and scene, then confirm.');ready()}catch{if(active===seq){bytes=null;sha='';$('hash').textContent='';msg('Choose a static, opaque RGB/RGBA PNG exactly 1344 × 768, at most 12 MiB.');reset()}}});form.addEventListener('submit',async e=>{e.preventDefault();if(submit.disabled||!bytes||busy)return;busy=true;ready();const body={context:form.dataset.context,png_base64:dataURL,png_sha256:sha,provenance:{provider:$('provider').value,model:$('model').value,generation_id:$('generation-id').value,reference_conditioned:true,notes:$('notes').value},confirm:true};msg('Saving private candidate and verifying encrypted Drive readback…');try{const res=await fetch(form.dataset.endpoint,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':form.dataset.csrf},body:JSON.stringify(body)});if(!res.ok)throw Error();const d=await res.json();if(d.state!=='private_candidate_verified'||d.published!==false||d.qa_required!==true)throw Error();msg((d.already_verified?'Already verified: ':'Encrypted Drive candidate verified: ')+d.scene+' · '+d.done+'/'+d.total+' unique saved scenes. Not published; genuine visual QA required.');form.replaceChildren();if(d.done===d.total)$('qa').hidden=false}catch{msg('Upload outcome unconfirmed. Reload this exact scene before retrying with identical file and provenance.');form.querySelectorAll('input,textarea,button').forEach(el=>el.disabled=true)}});})();"""
 
 def review_page(info,csrf,cloudflare_enabled=False):
     esc=lambda x:html.escape(str(x),quote=True)
@@ -171,7 +250,9 @@ def review_page(info,csrf,cloudflare_enabled=False):
     saved=info['scene_saved'];form_hidden=' hidden' if saved else '';initial='Exact candidate checkpoint already recorded. No duplicate upload is needed.' if saved else ('Prior upload outcome pending. Use the identical original PNG and provenance to reconcile.' if info['upload_pending'] else 'No new candidate submitted.')
     cf=''
     if cloudflare_enabled and not full and ch==296:
-        cf=f'<form id="cf-batch" data-context="{esc(info["context"])}" data-endpoint="{esc(base+"/generate-cloudflare-batch")}" data-csrf="{esc(csrf)}"><h2>Generate remaining scenes on verified Cloudflare Free</h2><p>One bounded background batch for this exact 296 scene plan. Each candidate is encrypted and verified before the next. Mandatory revision-aware visual QA remains; no paid requests or automatic retries.</p><label><input type="checkbox" id="cf-confirm"> Confirm all remaining exact scenes, approved source and reference processing, verified current free-only allocation.</label><label><input type="checkbox" id="cf-resume"> Explicitly resume only genuinely unstarted scenes after verifying no active or uncertain request.</label><button id="cf-start" type="submit" disabled>Start bounded batch</button><p id="cf-status" role="status">No batch start requested.</p><a href="/api/art/{ch}/{v}/alternate/cloudflare-batch-status">Read-only batch status</a></form>'
+        cf=f'<form id="cf-batch" data-context="{esc(info["context"])}" data-endpoint="{esc(base+"/generate-cloudflare-batch")}" data-csrf="{esc(csrf)}"><h2>Generate remaining scenes on verified Cloudflare Free</h2><p>One bounded background batch for this exact 296 scene plan. Each candidate is encrypted and verified before the next. Mandatory revision-aware visual QA remains; no paid requests or automatic retries.</p><label><input type="checkbox" id="cf-confirm"> Confirm all remaining exact scenes, approved source and reference processing, verified current free-only allocation.</label><label><input type="checkbox" id="cf-resume"> Explicitly resume only genuinely unstarted scenes after verifying no active or uncertain request.</label><label><input type="checkbox" id="cf-parallel-upgrade" disabled> Explicitly upgrade a PAUSED legacy serial grant to at most three concurrent inference requests. No running or unresolved grant is modified.</label><button id="cf-start" type="submit" disabled>Start bounded batch</button><p id="cf-status" role="status">No batch start requested.</p><a href="/api/art/{ch}/{v}/alternate/cloudflare-batch-status">Read-only batch status</a></form>'
+    if cloudflare_enabled and ch==296:
+        cf+=f'<form id="cf-usage" data-context="{esc(info["context"])}" data-base="{esc(base)}" data-csrf="{esc(csrf)}"><h2>Verified account usage reconciliation</h2><p>Read-only provider check, no new image requests. Reconcile only fully settled account usage with exact matching count. Original reservations and all uncertainty are retained.</p><label>Action<select id="cf-usage-mode"><option value="reconcile">Reconcile completed usage</option><option value="baseline">Record pre-call baseline before first provider request</option><option value="import-baseline">Import genuine earlier pre-call readback</option></select></label><label>Verified external request count<input id="cf-usage-count" type="number" min="0" step="1" disabled></label><label>Exact earlier UTC observed timestamp<input id="cf-usage-observed" maxlength="40" disabled></label><label>Exact earlier provider neuron total (decimal)<input id="cf-usage-total" maxlength="64" disabled></label><label><input id="cf-usage-confirm" type="checkbox"> Confirm exact genuine account readback and known invocation count; no uncertain or active request. Import only a verified observation made before any Render inference.</label><button type="submit" id="cf-usage-submit" disabled>Verify usage once</button><p id="cf-usage-status" role="status">No usage check requested.</p></form>'
     return f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Private alternate scene candidate</title><link rel="stylesheet" href="/alternate-review.css"><main><h1>Chapter {ch} · {esc(name)}</h1><p>Private exact grounded scene · {info['done']}/{info['total']} unique candidate images stored. A saved candidate is not published artwork.</p><nav>{nav}</nav><section><h2>Exact scene identity and cue evidence</h2><p>Context SHA-256: <code>{esc(info['context'])}</code></p><pre>{esc(json.dumps({'identity':identity,'evidence':info['evidence']},ensure_ascii=False,indent=2))}</pre></section><section><h2>Approved character references for this scene only</h2>{''.join(refs) if refs else '<p>This exact scene has no named character reference requirement.</p>'}</section><form id="candidate-form"{form_hidden} data-context="{esc(info['context'])}" data-csrf="{esc(csrf)}" data-endpoint="{esc(base+'/candidate')}"><h2>Save generated candidate PNG</h2><p>Use an actually generated scene image conditioned on the exact context and selected references. This is an encrypted checkpoint only, not a visual approval.</p><label>Generated PNG (1344 × 768)<input type="file" id="png" accept="image/png,.png" required></label><img id="preview" alt="Local candidate preview"><p>Local SHA-256: <code id="hash"></code></p><label>Actual generation provider<input id="provider" maxlength="80" required autocomplete="off"></label><label>Actual model or documented tool name<input id="model" maxlength="120" required autocomplete="off"></label><label>Actual generation identifier<input id="generation-id" maxlength="120" required autocomplete="off"></label><label>Provenance notes, references used and any framing or PNG conversion<textarea id="notes" maxlength="500" required rows="4"></textarea></label><label><input type="checkbox" id="confirmed" required> Confirm actual generated scene, exact grounding and selected references as applicable. I understand independent visual QA is still required before publication.</label><button id="submit" disabled>Save encrypted candidate and verify Drive</button></form>{cf}<p id="status" role="status" aria-live="polite">{esc(initial)}</p><p id="qa"{qa}><a href="/review/{ch}/{v}">Open full visual QA review</a></p></main><script src="/alternate-review.js" defer></script></html>'''
 
 def install(app,reader):
@@ -198,6 +279,28 @@ def install(app,reader):
         result=guarded(context,reader,chapter,version,scene);refs,info=result[-2:]
         if context_sha256!=info['context'] or name not in refs:raise HTTPException(404,'Exact selected reference unavailable')
         return Response(refs[name],media_type='image/png')
+    @app.post('/api/art/{chapter}/{version}/alternate/{scene}/cloudflare-usage-import-baseline')
+    @app.post('/api/art/{chapter}/{version}/alternate/{scene}/cloudflare-usage-baseline')
+    @app.post('/api/art/{chapter}/{version}/alternate/{scene}/cloudflare-usage-reconcile')
+    async def cloudflare_usage(chapter:int,version:str,scene:str,request:Request):
+        from hosted_cloudflare_image import record_baseline,reconcile_completed_usage,import_observed_baseline,Held
+        raw=bytearray()
+        async for part in request.stream():
+            raw.extend(part)
+            if len(raw)>4096:raise HTTPException(413)
+        try:body=json.loads(raw)
+        except (ValueError,UnicodeError):raise HTTPException(400) from None
+        baseline=request.url.path.endswith('/cloudflare-usage-baseline')
+        imported=request.url.path.endswith('/cloudflare-usage-import-baseline')
+        expected=({'confirm','context','pre_call_readback_confirmed','observed_at','expected_external_count','external_neurons_decimal'} if imported else {'confirm','context','expected_external_count'} if baseline else {'confirm','context'})
+        if chapter!=296 or not isinstance(body,dict) or set(body)!=expected or body['confirm'] is not True:raise HTTPException(400,'Exact usage confirmation required')
+        try:
+            info=await run_in_threadpool(context,reader,chapter,version,scene)
+            if body['context']!=info[-1]['context']:raise Held('cf_scope_changed')
+            body.pop('context')
+            return await run_in_threadpool(import_observed_baseline if imported else record_baseline if baseline else reconcile_completed_usage,reader,body)
+        except Held as exc:raise HTTPException(409,exc.code) from None
+        except (ArtError,ArchiveError,ValueError,KeyError,TypeError,OSError):raise HTTPException(409,'cf_analytics_held') from None
     @app.get('/api/art/{chapter}/{version}/alternate/cloudflare-batch-status')
     def cloudflare_batch_status(chapter:int,version:str):
         from hosted_cloudflare_image import batch_status
@@ -215,7 +318,7 @@ def install(app,reader):
         except Held as exc:raise HTTPException(409,exc.code) from None
         except (ArtError,ArchiveError,ValueError,KeyError,TypeError,OSError):raise HTTPException(409,'cf_batch_held') from None
         background_tasks.add_task(run_batch,reader,grant)
-        return {'state':'batch_authorized','total':grant['total'],'qa_required':True,'published':False}
+        return {'state':'batch_authorized','total':grant['total'],'parallelism':grant.get('parallelism',1),'qa_required':True,'published':False}
     @app.post('/api/art/{chapter}/{version}/alternate/{scene}/generate-cloudflare')
     async def cloudflare_candidate(chapter:int,version:str,scene:str,request:Request):
         from hosted_cloudflare_image import generate_scene,Held

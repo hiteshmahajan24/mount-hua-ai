@@ -14,7 +14,11 @@ def png(w=1344,h=768):
 
 class CloudflareAdapterTests(AlternateTests):
  def setUp(self):
-  super().setUp();self.env={'MOUNT_HUA_CF_FREE_CONFIRMED':'1','MOUNT_HUA_CF_SOURCE_CONSENT':'1','MOUNT_HUA_CF_DEDICATED_USAGE_CONFIRMED':'1','MOUNT_HUA_CF_ACCOUNT_ID':'a'*32,'MOUNT_HUA_CF_TOKEN':'fixture_token_only_not_real','MOUNT_HUA_CF_NEURON_BUDGET':'4000','MOUNT_HUA_CF_BUDGET_UTC_DAY':day(time.time())}
+  super().setUp()
+  from hosted_visual_worker import digest
+  refmeta=self.worker.inputs.read('visual-inputs-v1',self.worker.inputs.index)['refs']['char_a']
+  refmeta.update(revision='1'*32,id='fixture-ref-id',sha256=digest(self.worker.inputs._reference('char_a',refmeta)))
+  self.env={'MOUNT_HUA_CF_FREE_CONFIRMED':'1','MOUNT_HUA_CF_SOURCE_CONSENT':'1','MOUNT_HUA_CF_DEDICATED_USAGE_CONFIRMED':'1','MOUNT_HUA_CF_ACCOUNT_ID':'a'*32,'MOUNT_HUA_CF_TOKEN':'fixture_token_only_not_real','MOUNT_HUA_CF_NEURON_BUDGET':'4000','MOUNT_HUA_CF_BUDGET_UTC_DAY':day(time.time())}
   self.path=self.alt+'scene-001/generate-cloudflare'
  def test_exact_route_private_generation_and_durable_storage(self):
   self.login_alt();ctx=self.get_context(1);body={'context':ctx['context'],'confirm':True};b=png();before=self.q.ledger.read()[0]['gpu_hold']
