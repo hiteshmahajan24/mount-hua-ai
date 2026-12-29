@@ -253,6 +253,12 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
     def catalog(request:Request):
         rows=reader.catalog()['chapters'];progress=reader.store.progress()
         return {'chapters':[{'chapter':int(ch),**{k:row[k] for k in ('title','version','duration','source_text_authorized')}} for ch,row in sorted(rows.items(),key=lambda k:int(k[0]))],'progress':progress,'csrf':request.state.session['csrf']}
+    @app.get('/api/work-queue/diagnostics')
+    def work_queue_diagnostics():
+        if not reader.broker:raise HTTPException(503,'Remote render worker not configured')
+        from hosted_queue_diagnostics import summarize
+        try:return summarize(reader.broker)
+        except (ArchiveError,ValueError,TypeError,KeyError):raise HTTPException(503,'Queue metadata unavailable') from None
     @app.get('/api/window/{chapter}')
     def window_status(chapter:int):return reader.window_status(chapter)
     @app.post('/api/render/{chapter}',status_code=202)
