@@ -10,7 +10,7 @@ VER='a'*32
 class GroqTests(unittest.TestCase):
  def test_strict_schema_one_request_and_formal_errors(self):
   client=GroqClient('x'*32,free_confirmed=True,privacy_confirmed=True,text_consent=True);schema={'type':'OBJECT','properties':{'a':{'type':'STRING'}},'required':['a']};p=request_payload('synthetic','fixture',schema);self.assertEqual(p['model'],MODEL);self.assertTrue(p['response_format']['json_schema']['strict']);self.assertFalse(p['response_format']['json_schema']['schema']['additionalProperties'])
-  for status,code in [(429,'groq_provider_429'),(503,'groq_provider_503'),(403,'groq_provider_denied')]:
+  for status,code in [(429,'groq_provider_429'),(503,'groq_provider_503'),(403,'groq_provider_permissions_denied')]:
    with patch('hosted_groq_review.urllib.request.build_opener') as op:
     op.return_value.open.side_effect=urllib.error.HTTPError('https://example.invalid',status,'private',{},None)
     with self.assertRaisesRegex(GroqIssue,code):client.request('synthetic','fixture',schema)
