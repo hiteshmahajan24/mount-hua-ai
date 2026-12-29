@@ -21,6 +21,55 @@ def uncipher(key,domain,b):
     except Exception:raise ArtError('Visual object authentication failed') from None
 def revision(v):return isinstance(v,str) and bool(re.fullmatch('[0-9a-f]{40}',v))
 class InputsNotReady(VisualInputIssue):pass
+class PlannerCheckpoint:
+    """Encrypted validated batch checkpoints. No raw cue/evidence is retained.
+    All reservations and receipts bind exact audio/art job and planner attempt.
+    """
+    def __init__(self,queue,metadata,backend,key,row):
+        from hosted_visual_planner import PLANNER_PROTOCOL_REVISION
+        self.queue=queue;self.metadata=metadata;self.backend=backend;self.key=key;self.row=row;self.protocol=PLANNER_PROTOCOL_REVISION
+    def _entry(self,doc):
+        row=doc.get('art_jobs',{}).get(f"{self.row['chapter']}:{self.row['version']}")
+        if not row or row.get('job')!=self.row['job'] or row.get('art_revision')!=self.row['art_revision'] or row.get('cue_hash')!=self.row['cue_hash'] or row.get('state')!='queued' or row.get('phase')!='planning_visual_evidence':raise InputsNotReady('planner_checkpoint_invalid')
+        return row
+    def _slot(self,slot):
+        if type(slot) is not int or not 0<=slot<16:raise InputsNotReady('planner_checkpoint_invalid')
+        return f'{self.protocol}:{slot}'
+    def load(self,slot,context):
+        row=self._entry(self.queue.ledger.read()[0]);old=row.get('planner_batches',{}).get(self._slot(slot))
+        if not old:return None
+        if old.get('context')!=context:raise InputsNotReady('planner_checkpoint_invalid')
+        if old.get('status')!='complete':return None
+        try:
+            blob,_=self.metadata.read(_id(old['id']));value=decode('visual-planner-batch-v1',blob,self.key)
+            if value.get('context')!=context or value.get('job')!=self.row['job'] or digest(canonical(value['payload']))!=old['payload_sha256']:raise ValueError()
+            return value['payload']
+        except Exception:raise InputsNotReady('planner_checkpoint_invalid') from None
+    def reserve(self,slot,context):
+        key=self._slot(slot)
+        def op(doc):
+            row=self._entry(doc);attempt=int(row.get('planner_attempt_count',0));batches=row.setdefault('planner_batches',{});old=batches.get(key)
+            if not isinstance(context,str) or not re.fullmatch('[0-9a-f]{64}',context) or attempt<1:raise InputsNotReady('planner_checkpoint_invalid')
+            if old and (old.get('context')!=context or old.get('status')=='complete'):raise InputsNotReady('planner_checkpoint_invalid')
+            if old and int(old.get('attempt',0))>=attempt:return False,False
+            batches[key]={'context':context,'status':'reserved','attempt':attempt};return True,True
+        if not self.queue.ledger.mutate(op):raise InputsNotReady('planner_checkpoint_reserved')
+    def save(self,slot,context,payload):
+        key=self._slot(slot);row=self._entry(self.queue.ledger.read()[0]);old=row.get('planner_batches',{}).get(key,{})
+        if old.get('context')!=context or old.get('status')!='reserved' or int(old.get('attempt',0))!=int(row.get('planner_attempt_count',0)):raise InputsNotReady('planner_checkpoint_invalid')
+        try:
+            value={'context':context,'job':self.row['job'],'payload':payload};oid=self.backend.reserve()
+            with tempfile.TemporaryDirectory(prefix='mh-visual-batch-') as temp:
+                p=Path(temp)/'batch.enc';p.write_bytes(encode('visual-planner-batch-v1',value,self.key));self.backend.put(oid,p)
+            blob,_=self.metadata.read(_id(oid))
+            if decode('visual-planner-batch-v1',blob,self.key)!=value:raise ValueError()
+            def op(doc):
+                current=self._entry(doc);batch=current.get('planner_batches',{}).get(key)
+                if batch!=old:raise ValueError()
+                batch.update(status='complete',id=oid,payload_sha256=digest(canonical(payload)));return True,None
+            self.queue.ledger.mutate(op)
+        except Exception:raise InputsNotReady('planner_checkpoint_storage_failure') from None
+
 class ApprovedInputs:
     def __init__(self,metadata,backend,key,index,archive,store,planner=None,queue=None,model_valid=True):self.metadata=metadata;self.backend=backend;self.key=key;self.index=index;self.archive=archive;self.store=store;self.planner=planner;self.queue=queue;self.model_valid=model_valid
     def read(self,kind,oid):
@@ -52,6 +101,13 @@ class ApprovedInputs:
             if size>MAX_BYTES:raise InputsNotReady('visual_reference_invalid')
             cache[name]=data
         return cache
+    def revision_plan_absent(self,ch,version):
+        # Read registry metadata only; no source/media or provider request.
+        if self.planner is None or not self.model_valid or not self.index:return False
+        try:
+            blob,_=self.metadata.read(_id(self.index));index=decode('visual-inputs-v1',blob,self.key)
+            return isinstance(index,dict) and index.get('schema')==1 and isinstance(index.get('plans',{}),dict) and isinstance(index.get('refs'),dict) and any(isinstance(v,dict) and v.get('approved') is True and v.get('original') is True for v in index['refs'].values()) and not index.get('plans',{}).get(f'{ch}:{version}')
+        except Exception:return False
     def prepare(self,row):
         if not self.model_valid:raise InputsNotReady('visual_model_revision_invalid')
         if not self.index:raise InputsNotReady('visual_index_missing')
@@ -65,7 +121,8 @@ class ApprovedInputs:
         if not isinstance(index,dict) or index.get('schema')!=1 or not isinstance(index.get('plans',{}),dict) or not isinstance(index.get('refs'),dict) or any(not isinstance(v,dict) for v in index['refs'].values()):raise InputsNotReady('visual_index_invalid')
         oid=index.get('plans',{}).get(f"{row['chapter']}:{row['version']}")
         if not oid:
-            if row.get('planner_attempted') and row.get('planner_retry_authorized') is not True:
+            from hosted_visual_planner import PLANNER_PROTOCOL_REVISION
+            if row.get('planner_attempted') and row.get('planner_retry_authorized') is not True and row.get('planner_revision_authorized')!=PLANNER_PROTOCOL_REVISION:
                 raise InputsNotReady('planner_attempt_reserved' if row.get('phase')=='planning_visual_evidence' else 'planner_attempt_already_used')
             if self.planner is None:raise InputsNotReady('planner_unavailable')
             if not any(v.get('approved') is True and v.get('original') is True for v in index['refs'].values()):raise InputsNotReady('visual_references_unapproved')
@@ -91,26 +148,29 @@ class ApprovedInputs:
             if self.queue is None or not self.queue.reserve_planner(row):
                 if self.queue is not None and self.queue.planner_cooldown():raise InputsNotReady('planner_cooldown')
                 raise InputsNotReady('planner_attempt_already_used')
-            try:beats=self.planner.plan(raw_rows,index)
+            try:beats=self.planner.plan(raw_rows,index,checkpoint=PlannerCheckpoint(self.queue,self.metadata,self.backend,self.key,row))
             except VisualInputIssue:raise
             except Exception:raise InputsNotReady('planner_attempt_failed') from None
             plan={'approved':True,'chapter':row['chapter'],'version':row['version'],'cue_hash':row['cue_hash'],'art_revision':row['art_revision'],'beats':beats,'origin':'automatic_validated_visual_draft'}
         if not isinstance(plan,dict):raise InputsNotReady('visual_plan_invalid')
         if (plan.get('approved') is not True or plan.get('chapter')!=row['chapter'] or plan.get('version')!=row['version'] or plan.get('cue_hash')!=row['cue_hash'] or plan.get('art_revision')!=row['art_revision']):raise InputsNotReady('visual_plan_unapproved')
-        scenes=semantic_scenes([c['id'] for c in cues],plan.get('beats'))
+        if new_plan:
+            from hosted_visual_planner import validated_semantics
+            scenes=validated_semantics([c['id'] for c in cues],plan.get('beats'))
+        else:scenes=semantic_scenes([c['id'] for c in cues],plan.get('beats'))
         timings=[{k:s[k] for k in ('id','first_cue','last_cue')} for s in scenes]
         if row.get('semantic_bound') and timings!=row['scenes']:raise ArtError('Semantic revision changed')
         refs={}
         for spec,timing in zip(scenes,timings):
-            if not isinstance(spec,dict) or set(spec)!={'id','first_cue','last_cue','prompt','negative','characters','seed'} or {k:spec[k] for k in timing}!=timing:raise ArtError('Visual plan exact cue mismatch')
-            if not isinstance(spec['prompt'],str) or not 20<=len(spec['prompt'])<=1600 or not isinstance(spec['negative'],str) or len(spec['negative'])>1000 or type(spec['seed']) is not int or not 0<=spec['seed']<2**32:raise ArtError('Invalid minimal visual prompt')
+            if not isinstance(spec,dict) or set(spec)!={'id','first_cue','last_cue','prompt','negative','characters','seed'} or {k:spec[k] for k in timing}!=timing:raise InputsNotReady('planner_validation_shape' if new_plan else 'visual_plan_invalid')
+            if not isinstance(spec['prompt'],str) or not 20<=len(spec['prompt'])<=1600 or not isinstance(spec['negative'],str) or len(spec['negative'])>1000 or type(spec['seed']) is not int or not 0<=spec['seed']<2**32:raise InputsNotReady('planner_validation_prompt' if new_plan else 'visual_plan_invalid')
             cast=spec['characters']
-            if not isinstance(cast,list) or len(cast)>3:raise ArtError('Invalid visual cast')
+            if not isinstance(cast,list) or len(cast)>3:raise InputsNotReady('planner_validation_reference_region' if new_plan else 'visual_plan_invalid')
             seen=set()
             for item in cast:
-                if not isinstance(item,dict) or set(item)!={'id','region'}:raise ArtError('Invalid character region')
+                if not isinstance(item,dict) or set(item)!={'id','region'}:raise InputsNotReady('planner_validation_reference_region' if new_plan else 'visual_plan_invalid')
                 name=item['id'];box=item['region']
-                if not isinstance(name,str) or not re.fullmatch('[a-z0-9_-]{1,48}',name) or name in seen or not isinstance(box,list) or len(box)!=4 or any(type(x) not in (float,int) or not math.isfinite(x) or not 0<=x<=1 for x in box) or not (box[0]<box[2] and box[1]<box[3]):raise ArtError('Invalid approved reference region')
+                if not isinstance(name,str) or not re.fullmatch('[a-z0-9_-]{1,48}',name) or name in seen or not isinstance(box,list) or len(box)!=4 or any(type(x) not in (float,int) or not math.isfinite(x) or not 0<=x<=1 for x in box) or not (box[0]<box[2] and box[1]<box[3]):raise InputsNotReady('planner_validation_reference_region' if new_plan else 'visual_plan_invalid')
                 seen.add(name)
                 if name in refs:continue
                 refs[name]=preflight_refs[name] if name in preflight_refs else self._reference(name,index.get('refs',{}).get(name,{}))

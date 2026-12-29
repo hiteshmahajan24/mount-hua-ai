@@ -8,8 +8,9 @@ CODES=frozenset({
     'planner_unavailable','planner_cooldown','planner_attempt_reserved','planner_attempt_already_used',
     'planner_provider_429','planner_provider_503','planner_provider_denied','planner_provider_unavailable',
     'planner_response_invalid','planner_transport_failure','planner_attempt_failed','visual_input_invalid',
+    'planner_validation_shape','planner_validation_evidence','planner_validation_prompt','planner_validation_source_echo','planner_validation_semantic','planner_validation_scene_count','planner_validation_reference_region','planner_checkpoint_invalid','planner_checkpoint_reserved','planner_checkpoint_storage_failure',
 })
-PROVIDER_CODES=frozenset(c for c in CODES if c.startswith('planner_provider_') or c in ('planner_response_invalid','planner_transport_failure','planner_attempt_failed'))
+PROVIDER_CODES=frozenset(c for c in CODES if c.startswith(('planner_provider_','planner_validation_','planner_checkpoint_')) or c in ('planner_response_invalid','planner_transport_failure','planner_attempt_failed'))
 class VisualInputIssue(ArtError):
     def __init__(self,code):
         self.code=code if code in CODES else 'visual_input_invalid'

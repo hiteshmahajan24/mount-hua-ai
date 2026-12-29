@@ -117,6 +117,8 @@ class ArtQueue:
         if row.get('planner_attempted') is True:result['planner_attempted']=True
         result['planner_attempt_count']=int(row.get('planner_attempt_count',1 if row.get('planner_attempted') else 0))
         if row.get('planner_retry_authorized') is True:result['planner_retry_authorized']=True
+        if row.get('planner_revision_authorized'):result['planner_revision_authorized']=True
+        if row.get('planner_revision_attempt_count'):result['planner_revision_attempt_count']=int(row['planner_revision_attempt_count'])
         return result
     def pending(self):
         doc=self.ledger.read()[0]
@@ -164,6 +166,23 @@ class ArtQueue:
             row.update(planner_retry_authorized=True,planner_rearm_reason=row['visual_input_error'],planner_attempt_count=count,phase='waiting_approved_visual_inputs',updated=self.clock())
             return True,{'state':'rearmed','chapter':ch,'attempt_count':count}
         return self.ledger.mutate(op)
+    def rearm_planner_revision(self,ch,version,*,provider_ready=False,plan_absent_verified=False,protocol=None):
+        from hosted_visual_planner import PLANNER_PROTOCOL_REVISION
+        if provider_ready is not True or plan_absent_verified is not True or protocol!=PLANNER_PROTOCOL_REVISION:return {'state':'held','reason':'revision_not_confirmed'}
+        if self.already_approved(ch,version):return {'state':'held','reason':'already_approved'}
+        current=self.store.catalog()['chapters'].get(str(ch),{})
+        if current.get('version')!=version:return {'state':'held','reason':'audio_version_changed'}
+        def op(doc):
+            row=_jobs(doc).get(_key(ch,version,explicit=True))
+            if not row or row.get('state')!='queued' or row.get('done')!=0 or not self.eligible(row) or row.get('phase')=='planning_visual_evidence' or row.get('planner_retry_authorized') or row.get('planner_revision_authorized') or row.get('planner_revision_attempt_count',0) or row.get('planner_revision_history') or row.get('planner_protocol_revision')==PLANNER_PROTOCOL_REVISION:return False,{'state':'held','reason':'not_rearmable'}
+            code=row.get('visual_input_error');count=int(row.get('planner_attempt_count',1 if row.get('planner_attempted') else 0))
+            if count!=2 or not isinstance(code,str) or (code!='planner_attempt_failed' and not code.startswith('planner_validation_')) or code not in CODES:return False,{'state':'held','reason':'not_rearmable'}
+            if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,{'state':'held','reason':'shared_worker_active'}
+            stamp=float(row.get('planner_attempt_finished_at',row.get('updated',0)))
+            if self.clock()<stamp+PLANNER_REARM_COOLDOWN:return False,{'state':'held','reason':'cooldown'}
+            row['planner_revision_history']={'legacy_attempt_count':count,'legacy_failure':code,'legacy_finished_at':stamp,'new_protocol':protocol,'authorized_at':self.clock()}
+            row.update(planner_revision_authorized=protocol,planner_revision_attempt_count=0,updated=self.clock());return True,{'state':'revision_rearmed','chapter':ch,'attempt_count':count}
+        return self.ledger.mutate(op)
     def planner_cooldown(self):return self.clock()<float(self.ledger.read()[0].get("visual_planner_next_allowed",0))
     def reserve_planner(self,row):
         # CAS one initial attempt plus at most one owner-approved rearm. No elapsed-only retries.
@@ -171,9 +190,13 @@ class ArtQueue:
             old=_jobs(doc).get(_key(row['chapter'],row['version'],explicit=True))
             if not old or old['job']!=row['job'] or old['state']!='queued' or not self.eligible(old):return False,False
             count=int(old.get('planner_attempt_count',1 if old.get('planner_attempted') else 0))
-            if count>=2 or (count and not (old.get('planner_retry_authorized') is True and old.get('planner_rearm_reason') in PLANNER_REARM_CODES)):return False,False
+            from hosted_visual_planner import PLANNER_PROTOCOL_REVISION
+            revision_grant=count==2 and old.get('planner_revision_authorized')==PLANNER_PROTOCOL_REVISION and old.get('planner_revision_attempt_count',0)==0
+            if not revision_grant and (count>=2 or (count and not (old.get('planner_retry_authorized') is True and old.get('planner_rearm_reason') in PLANNER_REARM_CODES))):return False,False
             if self.clock()<float(doc.get('visual_planner_next_allowed',0)):return False,False
-            old.update(planner_attempted=True,planner_attempt_count=count+1,planner_attempt_started_at=self.clock(),phase='planning_visual_evidence',visual_input_error='planner_attempt_reserved',updated=self.clock())
+            old.update(planner_attempted=True,planner_attempt_count=count+1,planner_protocol_revision=PLANNER_PROTOCOL_REVISION,planner_attempt_started_at=self.clock(),phase='planning_visual_evidence',visual_input_error='planner_attempt_reserved',updated=self.clock())
+            if revision_grant:
+                old['planner_revision_attempt_count']=1;old['planner_protocol_revision']=PLANNER_PROTOCOL_REVISION;old.pop('planner_revision_authorized',None)
             old.pop('planner_retry_authorized',None);old.pop('planner_rearm_reason',None);old.pop('planner_attempt_finished_at',None)
             return True,True
         return self.ledger.mutate(op)

@@ -1,28 +1,102 @@
 """Optional automatic semantic planning using separately consented free Gemini.
 The image provider receives only compact original visual prompts, never source text.
 """
-import json,re,hashlib,urllib.request,urllib.error
+import json,re,hashlib,math,urllib.request,urllib.error
 from hosted_story_art import ArtError
 from hosted_visual_diagnostics import VisualInputIssue
-from hosted_speaker_review import ENDPOINT,NoRedirect
+from hosted_speaker_review import ENDPOINT,NoRedirect,MODEL
 from hosted_semantic_art import semantic_scenes
 FIELDS={'cue','location','cast','action','memory','emotion','prompt','negative','characters','seed','evidence'}
+PLANNER_PROTOCOL_REVISION='structured-checkpoint-v2'
+
+def response_schema():
+    # Use the same simple Gemini responseSchema dialect already used for speaker review.
+    # Local validators still enforce exact count/order, approved IDs and grounded evidence.
+    props={k:{'type':'STRING'} for k in ('cue','location','action','memory','emotion','prompt','negative','evidence')}
+    props['cast']={'type':'ARRAY','items':{'type':'STRING'}}
+    props['characters']={'type':'ARRAY','items':{'type':'OBJECT','properties':{'id':{'type':'STRING'},'region':{'type':'ARRAY','items':{'type':'NUMBER'}}},'required':['id','region']}}
+    props['seed']={'type':'INTEGER'}
+    return {'type':'ARRAY','items':{'type':'OBJECT','properties':props,'required':sorted(FIELDS)}}
+
+def validated_semantics(cue_ids,beats):
+    try:return semantic_scenes(cue_ids,beats)
+    except ArtError as exc:
+        code={'Missing semantic evidence for final cues':'planner_validation_shape','Unexpected semantic cue':'planner_validation_shape','Semantic scene count exceeds resource bound; review required':'planner_validation_scene_count','Semantic cast/reference mismatch':'planner_validation_reference_region','Bad semantic cast':'planner_validation_reference_region'}.get(str(exc),'planner_validation_semantic')
+        raise VisualInputIssue(code) from None
+    except Exception:raise VisualInputIssue('planner_validation_semantic') from None
+
+def _hash(value):return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode()).hexdigest()
+
+def checkpoint_payload(candidate,validated,cues):
+    # No source excerpt in the encrypted checkpoint; retain only exact evidence span and digest.
+    evidence=[]
+    for item,c in zip(candidate,cues):
+        raw=item['evidence'];start=c['text'].index(raw);evidence.append({'start':start,'end':start+len(raw),'sha256':hashlib.sha256(raw.encode()).hexdigest()})
+    return {'decisions':validated,'evidence':evidence}
+
+def restore_checkpoint(payload,cues,allowed,previous):
+    try:
+        decisions=payload['decisions'];receipts=payload['evidence']
+        if len(decisions)!=len(cues) or len(receipts)!=len(cues):raise ValueError()
+        candidate=[]
+        for item,receipt,c in zip(decisions,receipts,cues):
+            if type(receipt['start']) is not int or type(receipt['end']) is not int or not 0<=receipt['start']<receipt['end']<=len(c['text']):raise ValueError()
+            raw=c['text'][receipt['start']:receipt['end']]
+            if hashlib.sha256(raw.encode()).hexdigest()!=receipt['sha256']:raise ValueError()
+            candidate.append({**item,'evidence':raw})
+        return validate_decisions(candidate,cues,allowed,previous)
+    except Exception:raise VisualInputIssue('planner_checkpoint_invalid') from None
+
+def validate_visual_fields(item):
+    # Validate every returned cue before checkpointing, even if same-state grouping later uses only the first.
+    if not isinstance(item.get('negative'),str) or len(item['negative'])>1000 or type(item.get('seed')) is not int or not 0<=item['seed']<2**32:raise VisualInputIssue('planner_validation_prompt')
+    cast=item.get('characters')
+    if not isinstance(cast,list) or len(cast)>3:raise VisualInputIssue('planner_validation_reference_region')
+    seen=set()
+    for ref in cast:
+        if not isinstance(ref,dict) or set(ref)!={'id','region'}:raise VisualInputIssue('planner_validation_reference_region')
+        name=ref['id'];box=ref['region']
+        if not isinstance(name,str) or not re.fullmatch('[a-z0-9_-]{1,48}',name) or name in seen or not isinstance(box,list) or len(box)!=4 or any(type(x) not in (float,int) or not math.isfinite(x) or not 0<=x<=1 for x in box) or not (box[0]<box[2] and box[1]<box[3]):raise VisualInputIssue('planner_validation_reference_region')
+        seen.add(name)
+def micro_cue(cue):return len(cue['text'])<3
+
+def _state_fields(item):return {k:item[k] for k in FIELDS-{'cue','evidence'}}
+
+def assemble_micro_cues(cues,grounded,previous):
+    # Host-generated carry-forward, never ask provider to assert a micro-cue transition.
+    by_id={item['cue']:item for item in grounded};state=previous;out=[]
+    for cue in cues:
+        if not micro_cue(cue):
+            item=by_id[cue['id']];state=item;out.append(item);continue
+        if state is None:state=next((by_id[c['id']] for c in cues if not micro_cue(c)),None)
+        if state is None:raise VisualInputIssue('planner_validation_evidence')
+        out.append({'cue':cue['id'],**_state_fields(state),'evidence':cue['text']})
+    return out
+
 def validate_decisions(items,cues,allowed,previous=None):
-    if not isinstance(items,list) or len(items)!=len(cues):raise ArtError('Missing automatic cue evidence')
-    out=[]
-    for item,c in zip(items,cues):
-        if not isinstance(item,dict) or set(item)!=FIELDS or item['cue']!=c['id']:raise ArtError('Unexpected semantic decision')
+    if not isinstance(items,list) or len(items)!=len(cues):raise VisualInputIssue('planner_validation_shape')
+    out=[];grounded=previous
+    for i,(item,c) in enumerate(zip(items,cues)):
+        if not isinstance(item,dict) or set(item)!=FIELDS or item['cue']!=c['id']:raise VisualInputIssue('planner_validation_shape')
         evidence=item['evidence']
-        if not isinstance(evidence,str) or not 3<=len(evidence)<=160 or evidence not in c['text']:raise ArtError('Unverified semantic evidence')
+        if micro_cue(c):
+            if not isinstance(evidence,str) or evidence!=c['text']:raise VisualInputIssue('planner_validation_evidence')
+            reference=grounded
+            if reference is None:reference=next((items[j] for j in range(i+1,len(cues)) if not micro_cue(cues[j])),None)
+            if not isinstance(reference,dict) or not (FIELDS-{'cue','evidence'})<=set(reference) or _state_fields(item)!=_state_fields(reference):raise VisualInputIssue('planner_validation_semantic')
+        else:
+            if not isinstance(evidence,str) or not 3<=len(evidence)<=160 or evidence not in c['text']:raise VisualInputIssue('planner_validation_evidence')
+            grounded=item
         if not isinstance(item['cast'],list) or any(not isinstance(x,str) or x not in allowed for x in item['cast']):raise VisualInputIssue('visual_references_unapproved')
-        if not isinstance(item['prompt'],str) or not 20<=len(item['prompt'])<=1600:raise ArtError('Invalid generated visual prompt')
+        if not isinstance(item['prompt'],str) or not 20<=len(item['prompt'])<=1600:raise VisualInputIssue('planner_validation_prompt')
         # Do not allow an actual source passage to travel to the image generator.
         words=lambda x:re.findall(r'[\w]+',x.casefold())
         src=words(c['text']);outwords=words(item['prompt']);grams={tuple(src[i:i+8]) for i in range(len(src)-7)}
-        if (len(evidence)>=24 and evidence.casefold() in item['prompt'].casefold()) or any(tuple(outwords[i:i+8]) in grams for i in range(len(outwords)-7)):raise ArtError('Visual prompt reproduces source')
+        if (len(evidence)>=24 and evidence.casefold() in item['prompt'].casefold()) or any(tuple(outwords[i:i+8]) in grams for i in range(len(outwords)-7)):raise VisualInputIssue('planner_validation_source_echo')
+        validate_visual_fields(item)
         # Explicit model state transitions must use a grounded event; final visual fidelity still requires review.
         item=dict(item);item.pop('evidence');out.append(item)
-    semantic_scenes([c['id'] for c in cues],out)
+    validated_semantics([c['id'] for c in cues],out)
     return out
 class AutomaticVisualPlanner:
     def __init__(self,key,*,free_confirmed,text_consent):
@@ -36,7 +110,7 @@ class AutomaticVisualPlanner:
          "For each cue return JSON objects exactly with cue,location,cast,action,memory,emotion,prompt,negative,characters (id and normalized [left,top,right,bottom] region per character),seed,evidence (short exact literal excerpt from that cue). "
          "Use rich original cinematic illustration prompts, no novel text or dialogue in prompts; preserve labels across batches. Return only JSON array.")
         data={'cues':cues,'approved_character_ids':allowed,'prior_visual_state':previous}
-        payload={'systemInstruction':{'parts':[{'text':instruction}]},'contents':[{'role':'user','parts':[{'text':json.dumps(data,ensure_ascii=False)}]}],'generationConfig':{'responseMimeType':'application/json','temperature':0.1,'maxOutputTokens':12000}}
+        payload={'systemInstruction':{'parts':[{'text':instruction}]},'contents':[{'role':'user','parts':[{'text':json.dumps(data,ensure_ascii=False)}]}],'generationConfig':{'responseMimeType':'application/json','responseSchema':response_schema(),'temperature':0.1,'maxOutputTokens':12000}}
         req=urllib.request.Request(ENDPOINT,data=json.dumps(payload).encode(),headers={'x-goog-api-key':self.key,'Content-Type':'application/json'},method='POST')
         try:
             with urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect).open(req,timeout=80) as r:b=r.read(512*1024+1)
@@ -58,16 +132,29 @@ class AutomaticVisualPlanner:
             if not isinstance(t,str) or not 1<=len(t)<=2000:raise VisualInputIssue('visual_audio_revision_invalid')
             cues.append({'id':f'cue-{i:04d}','speaker':str(r.get('speaker',''))[:100],'text':t})
         if not 1<=len(cues)<=301:raise VisualInputIssue('visual_audio_revision_invalid')
+        # Leading micro-cues may bind to the first grounded cue in the first batch; no grounded state means hold.
+        if not any(not micro_cue(c) for c in cues[:20]):raise VisualInputIssue('planner_validation_evidence')
         return cues,allowed
-    def plan(self,rows,index):
+    def plan(self,rows,index,*,checkpoint=None):
         cues,allowed=self.preflight(rows,index)
         result=[]
         for i in range(0,len(cues),20):
             batch=cues[i:i+20]
-            previous={k:result[-1][k] for k in ('location','cast','action','memory','emotion')} if result else None
-            candidate=self.request(batch,allowed,previous)
-            result.extend(validate_decisions(candidate,batch,allowed,previous))
-        semantic_scenes([c['id'] for c in cues],result)
+            previous=result[-1] if result else None
+            provider_previous={k:previous[k] for k in ('location','cast','action','memory','emotion')} if previous else None
+            context=_hash({'protocol':PLANNER_PROTOCOL_REVISION,'model':MODEL,'batch':i//20,'cues':batch,'allowed':allowed,'registry':index['refs'],'previous':previous})
+            cached=checkpoint.load(i//20,context) if checkpoint is not None else None
+            if cached is not None:
+                result.extend(restore_checkpoint(cached,batch,allowed,previous));continue
+            if checkpoint is not None:checkpoint.reserve(i//20,context)
+            normal=[c for c in batch if not micro_cue(c)]
+            grounded=self.request(normal,allowed,provider_previous) if normal else []
+            if normal:validate_decisions(grounded,normal,allowed,previous)
+            candidate=assemble_micro_cues(batch,grounded,previous)
+            checked=validate_decisions(candidate,batch,allowed,previous)
+            if checkpoint is not None:checkpoint.save(i//20,context,checkpoint_payload(candidate,checked,batch))
+            result.extend(checked)
+        validated_semantics([c['id'] for c in cues],result)
         return result
 def configured_planner():
     import os

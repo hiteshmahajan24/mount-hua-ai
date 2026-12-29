@@ -96,7 +96,7 @@ def summarize(broker):
     for row in art:
         chapter=_chapter(row)
         if chapter is None:continue
-        state=row.get('state');phase=row.get('phase');entry={'chapter':chapter,'state':state if state in _STATES else 'unknown','phase':phase if phase in _ART_PHASES else 'other','planner_attempted':row.get('planner_attempted') is True,'planner_attempt_count':int(row.get('planner_attempt_count',1 if row.get('planner_attempted') else 0)),'planner_retry_authorized':row.get('planner_retry_authorized') is True,'candidate_batches':len(row.get('candidate_batches',[])) if isinstance(row.get('candidate_batches',[]),list) else 0}
+        state=row.get('state');phase=row.get('phase');entry={'chapter':chapter,'state':state if state in _STATES else 'unknown','phase':phase if phase in _ART_PHASES else 'other','planner_attempted':row.get('planner_attempted') is True,'planner_attempt_count':int(row.get('planner_attempt_count',1 if row.get('planner_attempted') else 0)),'planner_retry_authorized':row.get('planner_retry_authorized') is True,'planner_revision_authorized':bool(row.get('planner_revision_authorized')),'planner_revision_attempt_count':int(row.get('planner_revision_attempt_count',0)),'candidate_batches':len(row.get('candidate_batches',[])) if isinstance(row.get('candidate_batches',[]),list) else 0}
         if row.get('visual_input_error') in CODES:entry['visual_input_error']=row['visual_input_error']
         if (chapter,row.get('version')) in presence:entry['indexed_plan_present']=presence[(chapter,row['version'])]
         art_public.append(entry)
