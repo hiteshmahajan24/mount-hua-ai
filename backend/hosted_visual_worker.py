@@ -196,6 +196,57 @@ class ApprovedInputs:
             blob,_=self.metadata.read(_id(self.index));index=decode('visual-inputs-v1',blob,self.key)
             return isinstance(index,dict) and index.get('schema')==1 and isinstance(index.get('plans',{}),dict) and isinstance(index.get('refs'),dict) and any(isinstance(v,dict) and v.get('approved') is True and v.get('original') is True for v in index['refs'].values()) and not index.get('plans',{}).get(f'{ch}:{version}')
         except Exception:return False
+    def owner_import_context(self,ch,version,center):
+        if not self.model_valid or not self.index or self.queue is None:raise InputsNotReady('visual_index_invalid')
+        row=self.queue.owner_import_row(ch,version,center,self.queue.ledger.read()[0])
+        if row is None:raise ArtError('Owner import unavailable')
+        blob,tag=self.metadata.read(_id(self.index));index=decode('visual-inputs-v1',blob,self.key)
+        if not isinstance(index,dict) or index.get('schema')!=1 or not isinstance(index.get('plans'),dict) or not isinstance(index.get('refs'),dict) or any(not isinstance(v,dict) for v in index['refs'].values()) or index['plans'].get(f'{ch}:{version}'):raise ArtError('Owner import unavailable')
+        allowed=sorted(k for k,v in index['refs'].items() if v.get('approved') is True and v.get('original') is True)
+        if not allowed:raise InputsNotReady('visual_references_unapproved')
+        public={'chapter':ch,'version':version,'center':center,'cue_hash':row['cue_hash'],'art_revision':row['art_revision'],'registry_sha256':digest(canonical(index['refs'])),'cue_count':row['cue_count'],'approved_character_ids':allowed,'approved_references':[{'id':name,'title':name.replace('_',' ').replace('-',' ')} for name in allowed],'verified_cue_path':f'/api/art/{ch}/{version}/owner-plan-cues?center={center}'}
+        return row,index,tag,public
+    def owner_verified_cues(self,ch,version,center):
+        from hosted_story_art import parse_final_cues,MAX_CUE_BYTES
+        row,_,_,_=self.owner_import_context(ch,version,center)
+        current=self.store.catalog()['chapters'].get(str(ch),{})
+        if current.get('version')!=version or current.get('archive',{}).get('state')!='verified':raise InputsNotReady('visual_audio_revision_invalid')
+        atomic(self.archive._record(ch,version),current['archive'])
+        with self.archive.lease(ch,version) as folder:
+            with (folder/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
+        if digest(blob)!=row['cue_hash'] or len(parse_final_cues(blob))!=row['cue_count']:raise InputsNotReady('visual_audio_revision_invalid')
+        return blob
+    def import_owner_plan(self,ch,version,body):
+        from hosted_visual_planner import validate_import_decisions,PLANNER_PROTOCOL_REVISION
+        from hosted_story_art import parse_final_cues,MAX_CUE_BYTES
+        row,index,tag,context=self.owner_import_context(ch,version,body['center'])
+        if any(body[k]!=context[k] for k in ('cue_hash','art_revision','registry_sha256')) or body['planner_revision']!=PLANNER_PROTOCOL_REVISION:raise ArtError('Owner import identity mismatch')
+        current=self.store.catalog()['chapters'].get(str(ch),{})
+        if current.get('version')!=version or current.get('archive',{}).get('state')!='verified':raise InputsNotReady('visual_audio_revision_invalid')
+        atomic(self.archive._record(ch,version),current['archive'])
+        with self.archive.lease(ch,version) as folder:
+            with (folder/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
+        if digest(blob)!=row['cue_hash'] or len(parse_final_cues(blob))!=row['cue_count']:raise InputsNotReady('visual_audio_revision_invalid')
+        self._preflight_references(index)
+        beats=validate_import_decisions(body['decisions'],json.loads(blob),index)
+        plan={'approved':True,'chapter':ch,'version':version,'cue_hash':row['cue_hash'],'art_revision':row['art_revision'],'beats':beats,'origin':'owner_grounding_reviewed_visual_draft'}
+        plan_hash=digest(canonical(plan))
+        if not self.queue.reserve_owner_plan_import(row,body['center'],plan_hash):raise ArtError('Owner import unavailable')
+        try:
+            oid=self.backend.reserve()
+            with tempfile.TemporaryDirectory(prefix='mh-owner-visual-plan-') as temp:
+                p=Path(temp)/'plan.enc';p.write_bytes(encode('visual-plan-v1',plan,self.key));self.backend.put(oid,p)
+            if self.read('visual-plan-v1',oid)!=plan:raise ArtError('Owner draft readback failure')
+            if gpu_hold(self.queue.ledger.read()[0]) or self.store.progress().get('current')!=str(body['center']) or self.queue.already_approved(ch,version) or self.store.catalog()['chapters'].get(str(ch),{}).get('version')!=version:raise ArtError('Owner import focus changed')
+            index['plans'][f'{ch}:{version}']=oid
+            self.metadata.replace(self.index,encode('visual-inputs-v1',index,self.key),tag)
+            if self.read('visual-inputs-v1',self.index)!=index:raise ArtError('Owner draft index readback failure')
+            if not self.queue.finish_owner_plan_import(row,plan_hash,complete=True):raise ArtError('Owner import ledger readback failure')
+        except Exception:
+            try:self.queue.finish_owner_plan_import(row,plan_hash,complete=False)
+            except Exception:pass
+            raise InputsNotReady('visual_plan_storage_failure') from None
+        return {'state':'validated_draft_imported','chapter':ch,'version':version,'artwork_approved':False,'provider_attempt_count':4}
     def prepare(self,row):
         if not self.model_valid:raise InputsNotReady('visual_model_revision_invalid')
         if not self.index:raise InputsNotReady('visual_index_missing')
@@ -208,9 +259,11 @@ class ApprovedInputs:
         except Exception:raise InputsNotReady('visual_index_invalid') from None
         if not isinstance(index,dict) or index.get('schema')!=1 or not isinstance(index.get('plans',{}),dict) or not isinstance(index.get('refs'),dict) or any(not isinstance(v,dict) for v in index['refs'].values()):raise InputsNotReady('visual_index_invalid')
         oid=index.get('plans',{}).get(f"{row['chapter']}:{row['version']}")
+        owner_import=row.get('owner_plan_import',{});manual_ready=owner_import.get('state')=='complete' and bool(oid)
+        if owner_import.get('state') in ('reserved','storage_uncertain') or owner_import.get('state')=='complete' and not oid:raise GroqDeferred()
         groq_state=row.get('groq_visual',{}).get('status')
         use_groq=not oid and groq_state in ('authorized','running')
-        if groq_state in ('failed','storage_uncertain') or oid and groq_state in ('authorized','running'):raise GroqDeferred()
+        if (groq_state in ('failed','storage_uncertain') and not manual_ready) or oid and groq_state in ('authorized','running'):raise GroqDeferred()
         if not oid and not use_groq:
             from hosted_visual_planner import PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION
             if row.get('planner_attempted') and row.get('planner_retry_authorized') is not True and row.get('planner_revision_authorized')!=PLANNER_PROTOCOL_REVISION and row.get('planner_503_continuation_authorized')!=PLANNER_PROTOCOL_REVISION and row.get('planner_evidence_revision_authorized')!=EVIDENCE_PROTOCOL_REVISION:
@@ -220,6 +273,7 @@ class ApprovedInputs:
             if self.queue is not None and self.queue.planner_cooldown():raise InputsNotReady('planner_cooldown')
         try:plan=self.read('visual-plan-v1',oid) if oid else None
         except Exception:raise InputsNotReady('visual_plan_invalid') from None
+        if manual_ready and (not isinstance(plan,dict) or plan.get('origin')!='owner_grounding_reviewed_visual_draft' or digest(canonical(plan))!=owner_import.get('plan_sha256')):raise InputsNotReady('visual_plan_invalid')
         from hosted_story_art import parse_final_cues,MAX_CUE_BYTES
         from hosted_semantic_art import semantic_scenes
         current=self.store.catalog()['chapters'].get(str(row['chapter']),{})

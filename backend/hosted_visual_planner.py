@@ -169,6 +169,39 @@ def validate_decisions(items,cues,allowed,previous=None):
         item=dict(item);item.pop('evidence');out.append(item)
     validated_semantics([c['id'] for c in cues],out)
     return out
+def planner_preflight(rows,index):
+    allowed=sorted(k for k,v in index['refs'].items() if v.get('approved') is True and v.get('original') is True)
+    if not allowed:raise VisualInputIssue('visual_references_unapproved')
+    cues=[]
+    for i,r in enumerate(rows,1):
+        t=r.get('text')
+        if not isinstance(t,str) or not 1<=len(t)<=2000:raise VisualInputIssue('visual_audio_revision_invalid')
+        cues.append({'id':f'cue-{i:04d}','speaker':str(r.get('speaker',''))[:100],'text':t})
+    if not 1<=len(cues)<=301:raise VisualInputIssue('visual_audio_revision_invalid')
+    # Leading micro-cues may bind to the first grounded cue in the first batch; no grounded state means hold.
+    if not any(not micro_cue(c) for c in cues[:20]):raise VisualInputIssue('planner_validation_evidence')
+    return cues,allowed
+def validate_import_decisions(items,rows,index):
+    """Same V2 validators, no provider call. Owner attests semantic fidelity separately."""
+    cues,allowed=planner_preflight(rows,index)
+    if not isinstance(items,list) or len(items)!=len(cues):raise VisualInputIssue('planner_validation_shape')
+    result=[]
+    # Detect cross-cue source echo in all textual fields that could be persisted or rendered.
+    words=lambda text:re.findall(r'[\w]+',text.casefold())
+    grams=set()
+    for cue in cues:
+        src=words(cue['text']);grams.update(tuple(src[i:i+8]) for i in range(len(src)-7))
+    for i in range(0,len(cues),20):
+        batch=cues[i:i+20];candidate=items[i:i+20]
+        checked=validate_decisions(candidate,batch,allowed,result[-1] if result else None)
+        for raw,item in zip(candidate,checked):
+            for field in ('prompt','negative','location','action','memory','emotion'):
+                tokens=words(item[field])
+                if (len(raw['evidence'])>=24 and raw['evidence'].casefold() in item[field].casefold()) or any(tuple(tokens[j:j+8]) in grams for j in range(len(tokens)-7)):raise VisualInputIssue('planner_validation_source_echo')
+        result.extend(checked)
+    validated_semantics([c['id'] for c in cues],result)
+    return result
+
 class AutomaticVisualPlanner:
     def __init__(self,key,*,free_confirmed,text_consent):
         if not free_confirmed or not text_consent or not re.fullmatch(r'[A-Za-z0-9_.~+=-]{20,256}',key or ''):raise ArtError('Free visual text processing not authorized')
