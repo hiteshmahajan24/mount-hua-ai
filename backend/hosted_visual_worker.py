@@ -196,19 +196,26 @@ class ApprovedInputs:
             blob,_=self.metadata.read(_id(self.index));index=decode('visual-inputs-v1',blob,self.key)
             return isinstance(index,dict) and index.get('schema')==1 and isinstance(index.get('plans',{}),dict) and isinstance(index.get('refs'),dict) and any(isinstance(v,dict) and v.get('approved') is True and v.get('original') is True for v in index['refs'].values()) and not index.get('plans',{}).get(f'{ch}:{version}')
         except Exception:return False
-    def owner_import_context(self,ch,version,center):
+    def owner_import_context(self,ch,version,center,*,write_required=True):
         if not self.model_valid or not self.index or self.queue is None:raise InputsNotReady('visual_index_invalid')
-        row=self.queue.owner_import_row(ch,version,center,self.queue.ledger.read()[0])
-        if row is None:raise ArtError('Owner import unavailable')
+        doc=self.queue.ledger.read()[0];conditions=self.queue.owner_import_conditions(ch,version,center,doc)
+        row=doc.get('art_jobs',{}).get(f'{ch}:{version}')
+        # Read-only metadata is separately scoped to the actual selected reading center,
+        # current verified audio and exact queued job identity; it cannot grant a write.
+        actual_center=self.archive.center() if hasattr(self.archive,'center') else center if conditions['focus_matches_persisted_progress'] else None
+        if ch!=296 or type(center) is not int or not center<ch<=center+7 or actual_center!=center or not conditions['current_verified_rendition'] or not row:raise ArtError('Owner import unavailable')
         blob,tag=self.metadata.read(_id(self.index));index=decode('visual-inputs-v1',blob,self.key)
-        if not isinstance(index,dict) or index.get('schema')!=1 or not isinstance(index.get('plans'),dict) or not isinstance(index.get('refs'),dict) or any(not isinstance(v,dict) for v in index['refs'].values()) or index['plans'].get(f'{ch}:{version}'):raise ArtError('Owner import unavailable')
+        if not isinstance(index,dict) or index.get('schema')!=1 or not isinstance(index.get('plans',{}),dict) or not isinstance(index.get('refs'),dict) or any(not isinstance(v,dict) for v in index['refs'].values()):raise ArtError('Owner import unavailable')
         allowed=sorted(k for k,v in index['refs'].items() if v.get('approved') is True and v.get('original') is True)
         if not allowed:raise InputsNotReady('visual_references_unapproved')
-        public={'chapter':ch,'version':version,'center':center,'cue_hash':row['cue_hash'],'art_revision':row['art_revision'],'registry_sha256':digest(canonical(index['refs'])),'cue_count':row['cue_count'],'approved_character_ids':allowed,'approved_references':[{'id':name,'title':name.replace('_',' ').replace('-',' ')} for name in allowed],'verified_cue_path':f'/api/art/{ch}/{version}/owner-plan-cues?center={center}'}
+        conditions.update(no_indexed_plan=f'{ch}:{version}' not in index.get('plans',{}),approved_references_present=bool(allowed))
+        eligible=all(conditions.values())
+        if write_required and not eligible:raise ArtError('Owner import unavailable')
+        public={'chapter':ch,'version':version,'center':center,'cue_hash':row['cue_hash'],'art_revision':row['art_revision'],'registry_sha256':digest(canonical(index['refs'])),'cue_count':row['cue_count'],'approved_character_ids':allowed,'approved_references':[{'id':name,'title':name.replace('_',' ').replace('-',' ')} for name in allowed],'verified_cue_path':f'/api/art/{ch}/{version}/owner-plan-cues?center={center}','write_eligible':eligible,'write_conditions':conditions,'registry_plans_map_present':'plans' in index}
         return row,index,tag,public
     def owner_verified_cues(self,ch,version,center):
         from hosted_story_art import parse_final_cues,MAX_CUE_BYTES
-        row,_,_,_=self.owner_import_context(ch,version,center)
+        row,_,_,_=self.owner_import_context(ch,version,center,write_required=False)
         current=self.store.catalog()['chapters'].get(str(ch),{})
         if current.get('version')!=version or current.get('archive',{}).get('state')!='verified':raise InputsNotReady('visual_audio_revision_invalid')
         atomic(self.archive._record(ch,version),current['archive'])
@@ -238,7 +245,7 @@ class ApprovedInputs:
                 p=Path(temp)/'plan.enc';p.write_bytes(encode('visual-plan-v1',plan,self.key));self.backend.put(oid,p)
             if self.read('visual-plan-v1',oid)!=plan:raise ArtError('Owner draft readback failure')
             if gpu_hold(self.queue.ledger.read()[0]) or self.store.progress().get('current')!=str(body['center']) or self.queue.already_approved(ch,version) or self.store.catalog()['chapters'].get(str(ch),{}).get('version')!=version:raise ArtError('Owner import focus changed')
-            index['plans'][f'{ch}:{version}']=oid
+            index.setdefault('plans',{})[f'{ch}:{version}']=oid
             self.metadata.replace(self.index,encode('visual-inputs-v1',index,self.key),tag)
             if self.read('visual-inputs-v1',self.index)!=index:raise ArtError('Owner draft index readback failure')
             if not self.queue.finish_owner_plan_import(row,plan_hash,complete=True):raise ArtError('Owner import ledger readback failure')

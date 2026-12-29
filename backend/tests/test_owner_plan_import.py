@@ -41,9 +41,12 @@ class OwnerPlanImportTests(unittest.TestCase):
  def test_scope_gpu_hold_and_candidacy_block_both_export_and_import(self):
   body=self.body();self.login();self.assertEqual(self.client.get(self.path+'-cues?center=294').status_code,409)
   self.ledger.mutate(lambda d:(d.update(gpu_hold={'code':'colab_allocate_failed_precondition','at':10}) is None,None))
-  self.assertEqual(self.client.get(self.path+'-cues?center=295').status_code,409);self.assertEqual(self.client.post(self.path,json=body,headers=self.headers).status_code,409)
+  r=self.client.get(self.path+'-context?center=295');self.assertEqual(r.status_code,200);self.assertFalse(r.json()['write_eligible']);self.assertFalse(r.json()['write_conditions']['no_gpu_hold']);self.assertEqual(self.client.post(self.path,json=body,headers=self.headers).status_code,409)
   self.ledger.mutate(lambda d:(d.pop('gpu_hold',None) is not None,None));self.ledger.mutate(lambda d:(d['art_jobs'][self.key].update(candidate_batches=[{'synthetic':True}]) is None,None))
-  self.assertEqual(self.client.get(self.path+'-context?center=295').status_code,409);self.assertEqual(self.client.post(self.path,json=body,headers=self.headers).status_code,409);self.assertNotIn('owner_plan_import',self.ledger.read()[0]['art_jobs'][self.key])
+  r=self.client.get(self.path+'-context?center=295');self.assertEqual(r.status_code,200);self.assertFalse(r.json()['write_conditions']['queued_unstarted_no_candidates']);self.assertEqual(self.client.post(self.path,json=body,headers=self.headers).status_code,409);self.assertNotIn('owner_plan_import',self.ledger.read()[0]['art_jobs'][self.key])
+ def test_missing_plans_map_is_exact_empty_legacy_registry_but_malformed_denied(self):
+  self.login();del self.index['plans'];self.objects.values['index_id']=encode('visual-inputs-v1',self.index,self.meta.key);r=self.client.get(self.path+'-context?center=295');self.assertEqual(r.status_code,200);ctx=r.json();self.assertFalse(ctx['registry_plans_map_present']);self.assertTrue(ctx['write_eligible']);body=self.body();self.assertEqual(self.client.post(self.path,json=body,headers=self.headers).status_code,202);self.assertIn(self.key,decode('visual-inputs-v1',self.objects.values['index_id'],self.meta.key)['plans'])
+  self.setUp();self.login();self.index['plans']=None;self.objects.values['index_id']=encode('visual-inputs-v1',self.index,self.meta.key);self.assertEqual(self.client.get(self.path+'-context?center=295').status_code,409)
  def test_failed_storage_is_one_shot_and_no_index_overwrite(self):
   body=self.body();self.login()
   with patch.object(self.objects,'replace',side_effect=RuntimeError('CAS conflict')):

@@ -416,7 +416,7 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
         if not 1<=chapter<=999999 or not re.fullmatch('[0-9a-f]{32}',version) or not 1<=center<=999999:raise HTTPException(400,'Invalid import identity')
         worker=getattr(reader.broker,'visual_worker',None)
         if worker is None:raise HTTPException(503,'Visual worker unavailable')
-        try:return worker.inputs.owner_import_context(chapter,version,center)[3]
+        try:return worker.inputs.owner_import_context(chapter,version,center,write_required=False)[3]
         except (ArtError,VisualInputIssue,ArchiveError,ValueError,TypeError,KeyError):raise HTTPException(409,'Owner import unavailable') from None
     @app.get('/api/art/{chapter}/{version}/owner-plan-cues')
     def owner_plan_cues(chapter:int,version:str,center:int):

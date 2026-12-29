@@ -260,20 +260,26 @@ class ArtQueue:
             if code:grant['failure_code']=code;record_failure(doc,code,self.clock())
             return True,None
         return self.ledger.mutate(op)
-    def owner_import_row(self,ch,version,center,doc):
+    def owner_import_conditions(self,ch,version,center,doc):
         from hosted_visual_planner import PLANNER_PROTOCOL_REVISION
         from hosted_batch_recovery import readiness_probe_active
-        row=_jobs(doc).get(_key(ch,version,explicit=True))
-        if ch!=296 or type(center) is not int or not center<ch<=center+7 or self.store.progress().get('current')!=str(center):return None
-        if not row or not self.eligible(row) or row.get('state')!='queued' or row.get('done')!=0 or row.get('semantic_bound') or row.get('scene_mode')!='pending_semantic' or row.get('owner_plan_import') or row.get('candidate_batches') or row.get('candidate_plan_hash'):return None
-        if row.get('phase')=='planning_visual_evidence' or row.get('planner_attempt_count')!=4 or row.get('planner_503_continuation_count')!=1 or row.get('planner_revision_attempt_count')!=1 or row.get('planner_protocol_revision')!=PLANNER_PROTOCOL_REVISION or row.get('visual_input_error')!='planner_provider_503' or not row.get('planner_attempt_finished_at'):return None
-        groq=row.get('groq_visual',{});hold=doc.get('groq_usage',{}).get('hold',{})
-        if groq.get('status')!='failed' or groq.get('failure_code')!='groq_provider_denied' or hold.get('code')!='groq_provider_denied' or gpu_hold(doc):return None
-        revised=row.get('planner_revision_history',{});continued=row.get('planner_503_continuation_history',{})
-        if revised.get('legacy_attempt_count')!=2 or revised.get('new_protocol')!=PLANNER_PROTOCOL_REVISION or continued.get('previous_attempt_count')!=3 or continued.get('previous_failure')!='planner_provider_503' or continued.get('protocol')!=PLANNER_PROTOCOL_REVISION:return None
-        if any(row.get(k) for k in ('planner_retry_authorized','planner_revision_authorized','planner_503_continuation_authorized')) or any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc) or any(r.get('phase')=='planning_visual_evidence' for r in _jobs(doc).values()) or readiness_probe_active(doc,self.clock()):return None
-        if self.already_approved(ch,version) or self.store.catalog()['chapters'].get(str(ch),{}).get('version')!=version:return None
-        return row
+        row=_jobs(doc).get(_key(ch,version,explicit=True)) or {}
+        groq=row.get('groq_visual',{});hold=doc.get('groq_usage',{}).get('hold',{});revised=row.get('planner_revision_history',{});continued=row.get('planner_503_continuation_history',{})
+        current=self.store.catalog()['chapters'].get(str(ch),{})
+        return {
+            'focus_matches_persisted_progress':ch==296 and type(center) is int and center<ch<=center+7 and self.store.progress().get('current')==str(center),
+            'current_verified_rendition':bool(row) and self.eligible(row) and current.get('version')==version and current.get('archive',{}).get('state')=='verified',
+            'queued_unstarted_no_candidates':bool(row) and row.get('state')=='queued' and row.get('done')==0 and not row.get('semantic_bound') and row.get('scene_mode')=='pending_semantic' and not row.get('owner_plan_import') and not row.get('candidate_batches') and not row.get('candidate_plan_hash'),
+            'gemini_exhausted_503':row.get('phase')!='planning_visual_evidence' and row.get('planner_attempt_count')==4 and row.get('planner_503_continuation_count')==1 and row.get('planner_revision_attempt_count')==1 and row.get('planner_protocol_revision')==PLANNER_PROTOCOL_REVISION and row.get('visual_input_error')=='planner_provider_503' and bool(row.get('planner_attempt_finished_at')),
+            'groq_failed_denial':groq.get('status')=='failed' and groq.get('failure_code')=='groq_provider_denied' and hold.get('code')=='groq_provider_denied',
+            'gemini_revision_history_verified':revised.get('legacy_attempt_count')==2 and revised.get('new_protocol')==PLANNER_PROTOCOL_REVISION and continued.get('previous_attempt_count')==3 and continued.get('previous_failure')=='planner_provider_503' and continued.get('protocol')==PLANNER_PROTOCOL_REVISION,
+            'shared_worker_idle':not any(row.get(k) for k in ('planner_retry_authorized','planner_revision_authorized','planner_503_continuation_authorized')) and not any(r.get('state')=='running' for r in doc['jobs'].values()) and not active_art(doc) and not any(r.get('phase')=='planning_visual_evidence' for r in _jobs(doc).values()) and not readiness_probe_active(doc,self.clock()),
+            'no_gpu_hold':not bool(gpu_hold(doc)),
+            'no_approved_art':not self.already_approved(ch,version),
+        }
+    def owner_import_row(self,ch,version,center,doc):
+        if not all(self.owner_import_conditions(ch,version,center,doc).values()):return None
+        return _jobs(doc).get(_key(ch,version,explicit=True))
     def reserve_owner_plan_import(self,row,center,plan_hash):
         def op(doc):
             old=self.owner_import_row(row['chapter'],row['version'],center,doc)
