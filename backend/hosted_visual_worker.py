@@ -21,6 +21,8 @@ def uncipher(key,domain,b):
     except Exception:raise ArtError('Visual object authentication failed') from None
 def revision(v):return isinstance(v,str) and bool(re.fullmatch('[0-9a-f]{40}',v))
 class InputsNotReady(VisualInputIssue):pass
+class OwnerContextIssue(ArtError):
+    def __init__(self,code):self.code=code;super().__init__(code)
 class PlannerCheckpoint:
     """Encrypted validated batch checkpoints. No raw cue/evidence is retained.
     All reservations and receipts bind exact audio/art job and planner attempt.
@@ -197,17 +199,33 @@ class ApprovedInputs:
             return isinstance(index,dict) and index.get('schema')==1 and isinstance(index.get('plans',{}),dict) and isinstance(index.get('refs'),dict) and any(isinstance(v,dict) and v.get('approved') is True and v.get('original') is True for v in index['refs'].values()) and not index.get('plans',{}).get(f'{ch}:{version}')
         except Exception:return False
     def owner_import_context(self,ch,version,center,*,write_required=True):
-        if not self.model_valid or not self.index or self.queue is None:raise InputsNotReady('visual_index_invalid')
-        doc=self.queue.ledger.read()[0];conditions=self.queue.owner_import_conditions(ch,version,center,doc)
-        row=doc.get('art_jobs',{}).get(f'{ch}:{version}')
-        # Read-only metadata is separately scoped to the actual selected reading center,
-        # current verified audio and exact queued job identity; it cannot grant a write.
-        actual_center=self.archive.center() if hasattr(self.archive,'center') else center if conditions['focus_matches_persisted_progress'] else None
-        if ch!=296 or type(center) is not int or not center<ch<=center+7 or actual_center!=center or not conditions['current_verified_rendition'] or not row:raise ArtError('Owner import unavailable')
-        blob,tag=self.metadata.read(_id(self.index));index=decode('visual-inputs-v1',blob,self.key)
-        if not isinstance(index,dict) or index.get('schema')!=1 or not isinstance(index.get('plans',{}),dict) or not isinstance(index.get('refs'),dict) or any(not isinstance(v,dict) for v in index['refs'].values()):raise ArtError('Owner import unavailable')
+        if not self.model_valid:raise OwnerContextIssue('owner_context_model_pins_invalid')
+        if not self.index or self.queue is None:raise OwnerContextIssue('owner_context_registry_unconfigured')
+        if ch!=296 or type(center) is not int or not center<ch<=center+7:raise OwnerContextIssue('owner_context_scope_invalid')
+        try:actual_center=self.archive.center() if hasattr(self.archive,'center') else int(self.store.progress().get('current'))
+        except Exception:raise OwnerContextIssue('owner_context_focus_unavailable') from None
+        if actual_center!=center:raise OwnerContextIssue('owner_context_focus_mismatch')
+        try:doc=self.queue.ledger.read()[0];row=doc.get('art_jobs',{}).get(f'{ch}:{version}')
+        except Exception:raise OwnerContextIssue('owner_context_ledger_unavailable') from None
+        if not row:raise OwnerContextIssue('owner_context_exact_job_missing')
+        try:eligible=self.queue.eligible(row)
+        except Exception:raise OwnerContextIssue('owner_context_window_unavailable') from None
+        if not eligible:raise OwnerContextIssue('owner_context_outside_work_window')
+        try:current=self.store.catalog()['chapters'].get(str(ch),{})
+        except Exception:raise OwnerContextIssue('owner_context_catalog_unavailable') from None
+        if current.get('version')!=version:raise OwnerContextIssue('owner_context_rendition_mismatch')
+        if current.get('archive',{}).get('state')!='verified':raise OwnerContextIssue('owner_context_archive_not_verified')
+        try:blob,tag=self.metadata.read(_id(self.index));index=decode('visual-inputs-v1',blob,self.key)
+        except Exception:raise OwnerContextIssue('owner_context_registry_unavailable') from None
+        if not isinstance(index,dict) or index.get('schema')!=1:raise OwnerContextIssue('owner_context_registry_schema_invalid')
+        if not isinstance(index.get('plans',{}),dict):raise OwnerContextIssue('owner_context_registry_plans_invalid')
+        if not isinstance(index.get('refs'),dict) or any(not isinstance(v,dict) for v in index['refs'].values()):raise OwnerContextIssue('owner_context_registry_refs_invalid')
         allowed=sorted(k for k,v in index['refs'].items() if v.get('approved') is True and v.get('original') is True)
-        if not allowed:raise InputsNotReady('visual_references_unapproved')
+        if not allowed or any(not isinstance(k,str) or not re.fullmatch('[a-z0-9_-]{1,48}',k) for k in allowed):raise OwnerContextIssue('owner_context_approved_refs_invalid')
+        # Only read-write authorization checks run after independent scoped read proof;
+        # unavailable write state is false, never a grant. Read metadata may still be useful.
+        try:conditions=self.queue.owner_import_conditions(ch,version,center,doc)
+        except Exception:conditions={'write_conditions_available':False}
         conditions.update(no_indexed_plan=f'{ch}:{version}' not in index.get('plans',{}),approved_references_present=bool(allowed))
         eligible=all(conditions.values())
         if write_required and not eligible:raise ArtError('Owner import unavailable')

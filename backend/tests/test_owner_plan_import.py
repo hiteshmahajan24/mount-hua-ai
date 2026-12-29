@@ -6,6 +6,7 @@ from PIL import Image
 from fastapi.testclient import TestClient
 from hosted_reader import Config,create_app,COOKIE,hash_password
 from hosted_catalog import encode,decode
+from services.private_archive import ArchiveError
 from hosted_art_queue import ArtQueue
 from hosted_render_jobs import JobLedger
 from hosted_visual_worker import ApprovedInputs,cipher,digest
@@ -47,6 +48,10 @@ class OwnerPlanImportTests(unittest.TestCase):
  def test_missing_plans_map_is_exact_empty_legacy_registry_but_malformed_denied(self):
   self.login();del self.index['plans'];self.objects.values['index_id']=encode('visual-inputs-v1',self.index,self.meta.key);r=self.client.get(self.path+'-context?center=295');self.assertEqual(r.status_code,200);ctx=r.json();self.assertFalse(ctx['registry_plans_map_present']);self.assertTrue(ctx['write_eligible']);body=self.body();self.assertEqual(self.client.post(self.path,json=body,headers=self.headers).status_code,202);self.assertIn(self.key,decode('visual-inputs-v1',self.objects.values['index_id'],self.meta.key)['plans'])
   self.setUp();self.login();self.index['plans']=None;self.objects.values['index_id']=encode('visual-inputs-v1',self.index,self.meta.key);self.assertEqual(self.client.get(self.path+'-context?center=295').status_code,409)
+ def test_precise_read_gate_and_unavailable_write_dependency_never_grants_write(self):
+  self.login();self.archive.center=lambda:294;r=self.client.get(self.path+'-context?center=295');self.assertEqual(r.status_code,409);self.assertEqual(r.json()['detail'],'owner_context_focus_mismatch')
+  self.archive.center=lambda:295;body=self.body();self.q.approved_art=lambda:(_ for _ in ()).throw(ArchiveError('unavailable approved metadata'))
+  r=self.client.get(self.path+'-context?center=295');self.assertEqual(r.status_code,200);self.assertFalse(r.json()['write_eligible']);self.assertFalse(r.json()['write_conditions']['no_approved_art']);self.assertEqual(self.client.post(self.path,json=body,headers=self.headers).status_code,409)
  def test_failed_storage_is_one_shot_and_no_index_overwrite(self):
   body=self.body();self.login()
   with patch.object(self.objects,'replace',side_effect=RuntimeError('CAS conflict')):
