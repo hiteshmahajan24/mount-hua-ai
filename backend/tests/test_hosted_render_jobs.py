@@ -126,4 +126,19 @@ class TestJobs(unittest.TestCase):
   # Review gate must NOT auto-retry even after cooldown
   r2=self.broker.queue(296) if False else self.ledger.mutate(lambda d:(True,d['jobs'].setdefault('296',{'chapter':296,'job':'j2','state':'failed','phase':'speaker_attribution_review_required','done':0,'total':0,'updated':now-99999})))
   self.assertEqual(self.broker.auto_retry_eligible_failures(now=now+99999),[])
+ def test_render_keepalive_pings_only_while_active(self):
+  import time
+  from hosted_render_jobs import _RenderKeepalive
+  hits=[]
+  with _RenderKeepalive('https://mount-hua-private.onrender.com',interval=0.05,ping=lambda u:hits.append(u)):
+   time.sleep(0.18)
+  self.assertGreaterEqual(len(hits),2)
+  self.assertTrue(all(u=='https://mount-hua-private.onrender.com/login' for u in hits))
+  count=len(hits);time.sleep(0.12)
+  self.assertEqual(len(hits),count)
+  # Non-HTTPS or missing origin is a safe no-op
+  hits2=[]
+  with _RenderKeepalive(None,interval=0.02,ping=lambda u:hits2.append(u)):
+   time.sleep(0.06)
+  self.assertEqual(hits2,[])
 if __name__=='__main__':unittest.main()

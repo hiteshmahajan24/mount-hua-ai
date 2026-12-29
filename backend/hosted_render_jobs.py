@@ -61,8 +61,34 @@ class JobLedger:
 LOOKAHEAD_CHAPTERS=max(1,min(20,int(os.environ.get('MOUNT_HUA_LOOKAHEAD_CHAPTERS','7'))))
 AUTO_RETRY_COOLDOWN_SECONDS=max(60,int(os.environ.get('MOUNT_HUA_AUTO_RETRY_COOLDOWN_SECONDS',str(15*60))))
 MAX_AUTO_RETRIES=max(0,min(10,int(os.environ.get('MOUNT_HUA_MAX_AUTO_RETRIES','5'))))
+KEEPALIVE_INTERVAL_SECONDS=max(60,min(600,int(os.environ.get('MOUNT_HUA_KEEPALIVE_INTERVAL_SECONDS','480'))))
 NON_RETRYABLE_PHASES={'speaker_attribution_review_required','cast_review_required'}
 NON_RETRYABLE_ERRORS={'invalid_render_input'}
+
+def _keepalive_ping(url):
+    """Send a lightweight unauthenticated GET to the public /login endpoint so
+    Render Free does not spin down mid-render. Never raises or leaks secrets.
+    """
+    try:
+        with httpx.Client(timeout=15.0,follow_redirects=False) as client:
+            client.get(url)
+    except Exception:pass
+
+class _RenderKeepalive:
+    def __init__(self,origin,interval=KEEPALIVE_INTERVAL_SECONDS,ping=_keepalive_ping):
+        self.url=origin.rstrip('/')+'/login' if isinstance(origin,str) and origin.startswith('https://') else None
+        self.interval=interval;self.ping=ping;self._stop=threading.Event();self._thread=None
+    def __enter__(self):
+        if self.url:
+            def loop():
+                while not self._stop.wait(self.interval):
+                    self.ping(self.url)
+            self._thread=threading.Thread(target=loop,daemon=True,name='mh-render-keepalive')
+            self._thread.start()
+        return self
+    def __exit__(self,*_):
+        self._stop.set()
+        if self._thread is not None:self._thread.join(timeout=1.0)
 
 class RenderBroker:
     def __init__(self,archive,store,source,ledger,reviewer=None,lookahead=None):
@@ -231,7 +257,7 @@ class RenderBroker:
                 except ArchiveError:
                     self._mark(ch,jid,'speaker_attribution_review_required',0,0,'failed');continue
                 mark('source_plan_verified',0,len(plan))
-                with tempfile.TemporaryDirectory(prefix='.mh-colab-',dir=self.archive.root) as temp:
+                with _RenderKeepalive(os.environ.get('MOUNT_HUA_HOSTED_ORIGIN')), tempfile.TemporaryDirectory(prefix='.mh-colab-',dir=self.archive.root) as temp:
                     folder,duration=render(ch,plan,jid,Path(temp),mark)
                     mark('validating_final_audio',len(plan),len(plan))
                     version=jid;dest=self.archive._folder(ch,version);dest.parent.mkdir(parents=True,exist_ok=True)
