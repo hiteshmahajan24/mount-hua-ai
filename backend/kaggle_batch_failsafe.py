@@ -40,7 +40,7 @@ class BudgetConfig:
         )
 
 
-def resolve_ip_adapter_weights(repo_id: str, subfolder: str = "sdxl_models", weight_name: str = "ip-adapter_sdxl.safetensors", cache_dir: str | None = None) -> tuple[str, str]:
+def resolve_ip_adapter_weights(repo_id: str, subfolder: str = "sdxl_models", weight_name: str = "ip-adapter_sdxl.bin", cache_dir: str | None = None) -> tuple[str, str]:
     """Ensure the exact IP-Adapter weight exists locally before `load_ip_adapter`.
 
     Fixes Kaggle Run 388489347:
@@ -61,7 +61,7 @@ def resolve_ip_adapter_weights(repo_id: str, subfolder: str = "sdxl_models", wei
     return folder, os.path.basename(downloaded)
 
 
-def load_sdxl_ip_adapter_safe(pipe, repo_id: str = "h94/IP-Adapter", subfolder: str = "sdxl_models", weight_name: str = "ip-adapter_sdxl.safetensors", image_encoder_folder: str = "sdxl_models/image_encoder", cache_dir: str | None = None):
+def load_sdxl_ip_adapter_safe(pipe, repo_id: str = "h94/IP-Adapter", subfolder: str = "sdxl_models", weight_name: str = "ip-adapter_sdxl.bin", image_encoder_folder: str = "sdxl_models/image_encoder", cache_dir: str | None = None):
     """Safely download and load SDXL IP-Adapter weights without snapshot-path OSError."""
     folder, resolved_weight = resolve_ip_adapter_weights(
         repo_id=repo_id,
