@@ -5,7 +5,7 @@ Reservation is persisted before network access; uncertain crash is not retried.
 All model evidence receipts remain in the existing encrypted job ledger.
 """
 import hashlib,json,os,time
-from hosted_speaker_review import MODEL,apply_artifact,review_gemini
+from hosted_speaker_review import MODEL,apply_artifact,review_gemini,GeminiSpeakerIssue,review_groq
 from services.private_archive import ArchiveError
 SPEAKER_REARM_COOLDOWN=30*60
 
@@ -13,16 +13,21 @@ def content_hash(raw,legacy):
     return hashlib.sha256(json.dumps({'source':raw,'legacy':legacy,'model':MODEL,'review_schema':1},sort_keys=True,separators=(',',':'),ensure_ascii=False).encode('utf8')).hexdigest()
 
 class DurableSpeakerReviewer:
-    def __init__(self,ledger,provider,clock=time.time):
-        self.ledger=ledger;self.provider=provider;self.clock=clock
+    def __init__(self,ledger,provider,clock=time.time,groq=None):
+        self.ledger=ledger;self.provider=provider;self.clock=clock;self.groq=groq
     def reserve(self,digest,ch):
         now=self.clock()
         def op(doc):
             attempts=doc.setdefault('speaker_attempts',{})
             if not isinstance(attempts,dict):raise ArchiveError('Invalid speaker attempt ledger')
             old=attempts.get(digest)
+            if old and old.get('groq_attempt',{}).get('status')=='authorized':
+                from hosted_groq_review import reserve_request
+                if not reserve_request(doc,now):return False,{'status':'cooldown'}
+                old['groq_attempt'].update(status='reserved',started_at=now)
+                return True,{'status':'groq_start'}
             if old is not None and old.get('status')!='rearmed':return False,dict(old)
-            if old is None and any(a.get('chapter')==ch and a.get('status')=='rearmed' for a in attempts.values()):return False,{'status':'rearm_source_changed'}
+            if old is None and any(a.get('chapter')==ch and (a.get('status')=='rearmed' or a.get('groq_attempt')) for a in attempts.values()):return False,{'status':'rearm_source_changed'}
             from hosted_batch_recovery import readiness_probe_active
             if readiness_probe_active(doc,now) or now<float(doc.get('speaker_review_next_allowed',0)):return False,{'status':'cooldown'}
             # Durable claim first, so concurrent or lost responses do not retry.
@@ -42,6 +47,7 @@ class DurableSpeakerReviewer:
             matches=[a for a in attempts.values() if a.get('chapter')==ch and a.get('status')=='unavailable']
             if len(matches)!=1 or any(a.get('chapter')==ch and a.get('status') in ('reserved','rearmed','complete') for a in attempts.values()):return False,{'state':'held','reason':'attempt_ambiguous'}
             attempt=matches[0];count=int(attempt.get('attempt_count',1))
+            if attempt.get('groq_attempt') or attempt.get('failure_code') in ('speaker_provider_429','speaker_provider_denied','speaker_provider_unavailable'):return False,{'state':'held','reason':'provider_or_groq_hold'}
             if count!=1:return False,{'state':'held','reason':'retry_limit'}
             if now<float(attempt.get('finished_at',attempt.get('at',now)))+SPEAKER_REARM_COOLDOWN or now<float(doc.get('speaker_review_next_allowed',0)):return False,{'state':'held','reason':'cooldown'}
             if batch_policy_id is not None:
@@ -55,13 +61,14 @@ class DurableSpeakerReviewer:
             row.update(state='queued',phase='speaker_review_rearmed',updated=now)
             return True,{'state':'rearmed','chapter':ch,'attempt_count':count}
         return self.ledger.mutate(op)
-    def finish(self,digest,receipt=None):
+    def finish(self,digest,receipt=None,*,code=None):
         now=self.clock()
         def op(doc):
             row=doc.get('speaker_attempts',{}).get(digest)
             if not row or row.get('status')!='reserved':raise ArchiveError('Speaker attempt identity changed')
             row['status']='complete' if receipt is not None else 'unavailable'
             row['finished_at']=now
+            if code in ('speaker_provider_503','speaker_provider_429','speaker_provider_denied','speaker_provider_unavailable'):row['failure_code']=code
             if receipt is not None:
                 row['receipt']=receipt
                 from hosted_batch_recovery import record_gemini_success
@@ -70,6 +77,29 @@ class DurableSpeakerReviewer:
                 doc['speaker_review_next_allowed']=max(float(doc.get('speaker_review_next_allowed',0)),now+300)
                 from hosted_batch_recovery import record_gemini_failure
                 record_gemini_failure(doc,now,'speaker_unavailable')
+            return True,dict(row)
+        return self.ledger.mutate(op)
+    def authorize_groq(self,ch,*,free_confirmed=False,eligible=None):
+        from hosted_groq_review import MODEL as GROQ_MODEL,PROTOCOL
+        if free_confirmed is not True or self.groq is None:return {'state':'held','reason':'groq_not_configured'}
+        now=self.clock()
+        def op(doc):
+            row=doc.get('jobs',{}).get(str(ch));attempts=[a for a in doc.get('speaker_attempts',{}).values() if a.get('chapter')==ch]
+            if not row or row.get('state')!='failed' or row.get('phase')!='speaker_attribution_review_required' or not eligible or not eligible(row) or len(attempts)!=1:return False,{'state':'held','reason':'not_eligible'}
+            old=attempts[0]
+            if old.get('status')!='unavailable' or old.get('failure_code')!='speaker_provider_503' or old.get('groq_attempt') or old.get('attempt_count',1)!=1:return False,{'state':'held','reason':'not_formal_503'}
+            if any(r.get('state')=='running' for r in doc['jobs'].values()) or any(r.get('state')=='running' for r in doc.get('art_jobs',{}).values()) or now<max(float(old.get('finished_at',now))+SPEAKER_REARM_COOLDOWN,float(doc.get('speaker_review_next_allowed',0))) or doc.get('groq_usage',{}).get('hold'):return False,{'state':'held','reason':'cooldown_or_worker_active'}
+            old['groq_attempt']={'status':'authorized','model':GROQ_MODEL,'protocol':PROTOCOL,'authorized_at':now};row.update(state='queued',phase='speaker_groq_authorized',updated=now);return True,{'state':'groq_authorized','chapter':ch}
+        return self.ledger.mutate(op)
+    def finish_groq(self,digest,receipt=None,code=None):
+        from hosted_groq_review import record_failure
+        now=self.clock()
+        def op(doc):
+            row=doc.get('speaker_attempts',{}).get(digest,{});grant=row.get('groq_attempt',{})
+            if grant.get('status')!='reserved':raise ArchiveError('Groq speaker claim changed')
+            grant.update(status='complete' if receipt is not None else 'failed',finished_at=now)
+            if receipt is not None:grant['receipt']=receipt
+            else:grant['failure_code']=code;record_failure(doc,code,now)
             return True,dict(row)
         return self.ledger.mutate(op)
     def resolve(self,source,ch):
@@ -89,10 +119,24 @@ class DurableSpeakerReviewer:
             try:
                 receipt=self.provider(raw,legacy,plan)
                 apply_artifact(raw,legacy,plan,receipt)
+            except GeminiSpeakerIssue as exc:attempt=self.finish(digest,code=exc.code)
             except Exception:
                 # No response/error bodies or keys enter the ledger/logs.
                 attempt=self.finish(digest)
             else:attempt=self.finish(digest,receipt)
+        if attempt.get('status')=='groq_start':
+            from hosted_groq_review import MODEL as GROQ_MODEL,GroqIssue
+            try:
+                receipt=review_groq(raw,legacy,plan,self.groq);apply_artifact(raw,legacy,plan,receipt,model=GROQ_MODEL)
+            except GroqIssue as exc:attempt=self.finish_groq(digest,code=exc.code)
+            except Exception:attempt=self.finish_groq(digest,code='groq_validation_failed')
+            else:attempt=self.finish_groq(digest,receipt)
+        groq_attempt=attempt.get('groq_attempt',{})
+        if groq_attempt.get('status')=='complete':
+            from hosted_groq_review import MODEL as GROQ_MODEL
+            plan=apply_artifact(raw,legacy,plan,groq_attempt['receipt'],model=GROQ_MODEL);count=sum(c['attribution']['confidence']=='unresolved' for c in plan)
+            return {'plan':plan if not count else None,'deferred':False,'audit':{'review_status':'verified' if not count else 'partial','unresolved':count,'total':len(plan),'legacy_fallback':False}}
+        if groq_attempt:return {'plan':None,'deferred':False,'audit':{'review_status':'provider_unavailable','unresolved':count,'total':len(plan),'legacy_fallback':False}}
         if attempt.get('status')=='complete':
             plan=apply_artifact(raw,legacy,plan,attempt['receipt'])
             count=sum(c['attribution']['confidence']=='unresolved' for c in plan)
@@ -109,7 +153,10 @@ def configured_reviewer(ledger):
     if not key or os.environ.get('MOUNT_HUA_GEMINI_REVIEW_FREE_CONFIRMED')!='1' or os.environ.get('MOUNT_HUA_GEMINI_REVIEW_TEXT_CONSENT')!='1':return None
     def provider(raw,legacy,plan):
         return review_gemini(raw,legacy,plan,key,free_confirmed=True,text_consent=True)
-    return DurableSpeakerReviewer(ledger,provider)
+    from hosted_groq_review import configured_client,GroqIssue
+    try:groq=configured_client('speaker')
+    except GroqIssue:groq=None
+    return DurableSpeakerReviewer(ledger,provider,groq=groq)
 
 
 def nearby_collisions(plan):

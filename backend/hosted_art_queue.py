@@ -232,6 +232,34 @@ class ArtQueue:
             row.update(planner_evidence_revision_authorized=protocol,planner_evidence_revision_count=0,updated=now)
             return True,{'state':'evidence_revision_rearmed','chapter':ch,'attempt_count':2}
         return self.ledger.mutate(op)
+    def authorize_groq_visual(self,ch,version,center,*,free_confirmed=False,plan_absent_verified=False):
+        from hosted_visual_planner import PLANNER_PROTOCOL_REVISION
+        from hosted_groq_review import MODEL,VISUAL_PROTOCOL
+        from hosted_batch_recovery import readiness_probe_active,latest_failure
+        if free_confirmed is not True or plan_absent_verified is not True or type(center) is not int or not center<ch<=center+7:return {'state':'held','reason':'scope_unconfirmed'}
+        def op(doc):
+            row=_jobs(doc).get(_key(ch,version,explicit=True));now=self.clock()
+            if not row or self.store.progress().get('current')!=str(center) or not self.eligible(row) or self.already_approved(ch,version) or self.store.catalog()['chapters'].get(str(ch),{}).get('version')!=version:return False,{'state':'held','reason':'focus_or_version_changed'}
+            if row.get('state')!='queued' or row.get('done')!=0 or row.get('scene_mode')!='pending_semantic' or row.get('phase')=='planning_visual_evidence' or row.get('groq_visual') or row.get('planner_attempt_count')!=4 or row.get('planner_503_continuation_count')!=1 or row.get('planner_revision_attempt_count')!=1 or row.get('planner_protocol_revision')!=PLANNER_PROTOCOL_REVISION or row.get('visual_input_error')!='planner_provider_503':return False,{'state':'held','reason':'not_eligible'}
+            revised=row.get('planner_revision_history',{});continued=row.get('planner_503_continuation_history',{})
+            if revised.get('legacy_attempt_count')!=2 or revised.get('new_protocol')!=PLANNER_PROTOCOL_REVISION or continued.get('previous_attempt_count')!=3 or continued.get('previous_failure')!='planner_provider_503' or continued.get('protocol')!=PLANNER_PROTOCOL_REVISION:return False,{'state':'held','reason':'legacy_history_unconfirmed'}
+            if row.get('planner_retry_authorized') or row.get('planner_revision_authorized') or row.get('planner_503_continuation_authorized') or row.get('planner_evidence_revision_authorized') or any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc) or any(r.get('phase')=='planning_visual_evidence' or r.get('planner_evidence_revision_authorized') or r.get('planner_revision_authorized') or r.get('planner_503_continuation_authorized') or r.get('planner_retry_authorized') for r in _jobs(doc).values()) or readiness_probe_active(doc,now):return False,{'state':'held','reason':'shared_worker_active'}
+            if type(row.get('planner_attempt_finished_at')) not in (int,float) or row['planner_attempt_finished_at']<=0:return False,{'state':'held','reason':'prior_failure_unconfirmed'}
+            latest,latest_code=latest_failure(doc)
+            if latest>=row['planner_attempt_finished_at'] and latest_code!='planner_provider_503':return False,{'state':'held','reason':'later_provider_failure_unconfirmed'}
+            if now<max(float(row['planner_attempt_finished_at'])+PLANNER_REARM_COOLDOWN,float(doc.get('visual_planner_next_allowed',0)),float(doc.get('speaker_review_next_allowed',0))) or doc.get('groq_usage',{}).get('hold'):return False,{'state':'held','reason':'cooldown_or_groq_hold'}
+            row['groq_visual']={'status':'authorized','center':center,'model':MODEL,'protocol':VISUAL_PROTOCOL,'authorized_at':now,'gemini_failed_at':row['planner_attempt_finished_at'],'gemini_attempt_count':4}
+            return True,{'state':'groq_authorized','chapter':ch,'gemini_attempt_count':4}
+        return self.ledger.mutate(op)
+    def finish_groq_visual(self,row,status,code=None):
+        from hosted_groq_review import record_failure
+        def op(doc):
+            old=_jobs(doc).get(_key(row['chapter'],row['version'],explicit=True));grant=old.get('groq_visual',{}) if old else {}
+            if not old or old['job']!=row['job'] or grant.get('status') not in ('authorized','running'):return False,None
+            grant.update(status=status,finished_at=self.clock())
+            if code:grant['failure_code']=code;record_failure(doc,code,self.clock())
+            return True,None
+        return self.ledger.mutate(op)
     def planner_cooldown(self):
         from hosted_batch_recovery import readiness_probe_active
         doc=self.ledger.read()[0];return readiness_probe_active(doc,self.clock()) or self.clock()<float(doc.get("visual_planner_next_allowed",0))

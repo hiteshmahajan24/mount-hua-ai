@@ -42,3 +42,5 @@
 !backend/hosted_visual_diagnostics.py
 !backend/hosted_queue_diagnostics.py
 !backend/hosted_batch_recovery.py
+
+!backend/hosted_groq_review.py

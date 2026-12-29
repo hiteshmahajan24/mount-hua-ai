@@ -74,8 +74,39 @@ class PlannerCheckpoint:
             self.queue.ledger.mutate(op)
         except Exception:raise InputsNotReady('planner_checkpoint_storage_failure') from None
 
+class GroqDeferred(Exception):pass
+class GroqCheckpoint(PlannerCheckpoint):
+    def __init__(self,*args):
+        super().__init__(*args)
+        from hosted_groq_review import VISUAL_PROTOCOL,MODEL
+        self.protocol=VISUAL_PROTOCOL;self.model=MODEL
+    def _entry(self,doc):
+        row=doc.get('art_jobs',{}).get(f"{self.row['chapter']}:{self.row['version']}")
+        grant=row.get('groq_visual',{}) if row else {}
+        if not row or any(row.get(k)!=self.row.get(k) for k in ('job','art_revision','cue_hash')) or row.get('state')!='queued' or grant.get('status') not in ('authorized','running') or grant.get('protocol')!=self.protocol or grant.get('model')!=self.model or grant.get('gemini_attempt_count')!=4 or row.get('planner_attempt_count')!=4 or self.queue.store.progress().get('current')!=str(grant.get('center')) or not self.queue.eligible(row):raise InputsNotReady('planner_checkpoint_invalid')
+        return row
+    def _slot(self,slot):
+        if type(slot) is not int or not 0<=slot<90:raise InputsNotReady('planner_checkpoint_invalid')
+        return f'{self.protocol}:{slot}'
+    def reserve(self,slot,context,*,provider_call):
+        from hosted_groq_review import reserve_request,GroqIssue
+        key=self._slot(slot)
+        def op(doc):
+            row=self._entry(doc);batches=row.setdefault('planner_batches',{});old=batches.get(key)
+            if old:raise GroqIssue('groq_checkpoint_uncertain')
+            from hosted_batch_recovery import readiness_probe_active,latest_failure
+            latest,latest_code=latest_failure(doc)
+            if latest>=float(row['groq_visual'].get('gemini_failed_at',0)) and latest_code!='planner_provider_503':return False,False
+            if readiness_probe_active(doc,self.queue.clock()) or any(r.get('phase')=='planning_visual_evidence' or r.get('state')=='running' for r in doc.get('art_jobs',{}).values()) or any(r.get('state')=='running' for r in doc.get('jobs',{}).values()):return False,False
+            if provider_call and not reserve_request(doc,self.queue.clock()):return False,False
+            batches[key]={'context':context,'status':'reserved','attempt':4};row['groq_visual']['status']='running';return True,True
+        if not self.queue.ledger.mutate(op):raise GroqDeferred()
+    def save(self,slot,context,payload,*,provider_verified=False):
+        # The same verified encrypted checkpoint path, never record Groq as Gemini success.
+        return super().save(slot,context,payload,provider_verified=False)
+
 class ApprovedInputs:
-    def __init__(self,metadata,backend,key,index,archive,store,planner=None,queue=None,model_valid=True):self.metadata=metadata;self.backend=backend;self.key=key;self.index=index;self.archive=archive;self.store=store;self.planner=planner;self.queue=queue;self.model_valid=model_valid
+    def __init__(self,metadata,backend,key,index,archive,store,planner=None,queue=None,model_valid=True,groq=None):self.groq=groq;self.metadata=metadata;self.backend=backend;self.key=key;self.index=index;self.archive=archive;self.store=store;self.planner=planner;self.queue=queue;self.model_valid=model_valid
     def read(self,kind,oid):
         b,_=self.metadata.read(_id(oid));return decode(kind,b,self.key)
     def _reference(self,name,record):
@@ -141,7 +172,10 @@ class ApprovedInputs:
         except Exception:raise InputsNotReady('visual_index_invalid') from None
         if not isinstance(index,dict) or index.get('schema')!=1 or not isinstance(index.get('plans',{}),dict) or not isinstance(index.get('refs'),dict) or any(not isinstance(v,dict) for v in index['refs'].values()):raise InputsNotReady('visual_index_invalid')
         oid=index.get('plans',{}).get(f"{row['chapter']}:{row['version']}")
-        if not oid:
+        groq_state=row.get('groq_visual',{}).get('status')
+        use_groq=not oid and groq_state in ('authorized','running')
+        if groq_state in ('failed','storage_uncertain') or oid and groq_state in ('authorized','running'):raise GroqDeferred()
+        if not oid and not use_groq:
             from hosted_visual_planner import PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION
             if row.get('planner_attempted') and row.get('planner_retry_authorized') is not True and row.get('planner_revision_authorized')!=PLANNER_PROTOCOL_REVISION and row.get('planner_503_continuation_authorized')!=PLANNER_PROTOCOL_REVISION and row.get('planner_evidence_revision_authorized')!=EVIDENCE_PROTOCOL_REVISION:
                 raise InputsNotReady('planner_attempt_reserved' if row.get('phase')=='planning_visual_evidence' else 'planner_attempt_already_used')
@@ -163,18 +197,31 @@ class ApprovedInputs:
         if new_plan:
             # Confirm approved original reference bytes and actual source cue shape before spending a provider attempt.
             preflight_refs=self._preflight_references(index)
-            try:raw_rows=json.loads(blob);self.planner.preflight(raw_rows,index)
+            planner=self.groq if use_groq else self.planner
+            if planner is None:raise GroqDeferred() if use_groq else InputsNotReady('planner_unavailable')
+            try:raw_rows=json.loads(blob);planner.preflight(raw_rows,index)
             except VisualInputIssue:raise
             except Exception:raise InputsNotReady('visual_audio_revision_invalid') from None
-            from hosted_visual_planner import protocol_for
-            protocol=protocol_for(row)
-            if self.queue is None or not self.queue.reserve_planner(row,protocol=protocol):
-                if self.queue is not None and self.queue.planner_cooldown():raise InputsNotReady('planner_cooldown')
-                raise InputsNotReady('planner_attempt_already_used')
-            try:beats=self.planner.plan(raw_rows,index,checkpoint=PlannerCheckpoint(self.queue,self.metadata,self.backend,self.key,row,protocol),protocol=protocol)
-            except VisualInputIssue:raise
-            except Exception:raise InputsNotReady('planner_attempt_failed') from None
-            plan={'approved':True,'chapter':row['chapter'],'version':row['version'],'cue_hash':row['cue_hash'],'art_revision':row['art_revision'],'beats':beats,'origin':'automatic_validated_visual_draft'}
+            if use_groq:
+                from hosted_groq_review import GroqIssue
+                try:
+                    beats=planner.plan_next(raw_rows,index,GroqCheckpoint(self.queue,self.metadata,self.backend,self.key,row))
+                    if beats is None:raise GroqDeferred()
+                except GroqDeferred:raise
+                except GroqIssue as exc:
+                    self.queue.finish_groq_visual(row,'failed',exc.code);raise GroqDeferred() from None
+                except Exception:
+                    self.queue.finish_groq_visual(row,'failed','groq_validation_failed');raise GroqDeferred() from None
+            else:
+                from hosted_visual_planner import protocol_for
+                protocol=protocol_for(row)
+                if self.queue is None or not self.queue.reserve_planner(row,protocol=protocol):
+                    if self.queue is not None and self.queue.planner_cooldown():raise InputsNotReady('planner_cooldown')
+                    raise InputsNotReady('planner_attempt_already_used')
+                try:beats=planner.plan(raw_rows,index,checkpoint=PlannerCheckpoint(self.queue,self.metadata,self.backend,self.key,row,protocol),protocol=protocol)
+                except VisualInputIssue:raise
+                except Exception:raise InputsNotReady('planner_attempt_failed') from None
+            plan={'approved':True,'chapter':row['chapter'],'version':row['version'],'cue_hash':row['cue_hash'],'art_revision':row['art_revision'],'beats':beats,'origin':'groq_validated_visual_draft' if use_groq else 'automatic_validated_visual_draft'}
         if not isinstance(plan,dict):raise InputsNotReady('visual_plan_invalid')
         if (plan.get('approved') is not True or plan.get('chapter')!=row['chapter'] or plan.get('version')!=row['version'] or plan.get('cue_hash')!=row['cue_hash'] or plan.get('art_revision')!=row['art_revision']):raise InputsNotReady('visual_plan_unapproved')
         if new_plan:
@@ -205,7 +252,13 @@ class ApprovedInputs:
                 if self.read('visual-plan-v1',oid)!=plan:raise ArtError('Visual draft readback failure')
                 index.setdefault('plans',{})[f"{row['chapter']}:{row['version']}"]=oid
                 self.metadata.replace(self.index,encode('visual-inputs-v1',index,self.key),index_tag)
-            except Exception:raise InputsNotReady('visual_plan_storage_failure') from None
+                if use_groq:
+                    if self.read('visual-inputs-v1',self.index)!=index:raise ValueError()
+                    self.queue.finish_groq_visual(row,'complete')
+            except Exception:
+                if use_groq:
+                    self.queue.finish_groq_visual(row,'storage_uncertain','groq_storage_uncertain');raise GroqDeferred() from None
+                raise InputsNotReady('visual_plan_storage_failure') from None
         fingerprint=digest(canonical({'plan':plan,'references':{k:digest(v) for k,v in refs.items()}}))
         return scenes,refs,fingerprint,timings
 
@@ -261,6 +314,7 @@ class VisualWorker:
     def run_one(self):
         for row in self.queue.pending():
             try:scenes,refs,plan_hash,timings=self.inputs.prepare(row)
+            except GroqDeferred:continue
             except VisualInputIssue as exc:
                 changed=self.queue.wait_for_inputs(row,exc.phase,code=exc.code)
                 if changed:LOG.info('Mount Hua visual input hold chapter=%d category=%s',row['chapter'],changed.get('visual_input_error',exc.code))
@@ -317,4 +371,8 @@ def configured_visual_worker(queue,archive,ledger):
     from hosted_visual_planner import configured_planner
     try:planner=configured_planner()
     except ArtError:planner=None
-    return VisualWorker(queue,ApprovedInputs(ledger.transport,archive.backend,ledger.key,index,archive,queue.store,planner,queue,all(revision(v) for v in model.values())),CandidateStore(archive.backend,ledger.key),RemoteVisualSession,model)
+    from hosted_groq_review import configured_client,GroqIssue
+    from hosted_visual_planner import GroqVisualPlanner
+    try:client=configured_client('visual');groq=GroqVisualPlanner(client) if client else None
+    except GroqIssue:groq=None
+    return VisualWorker(queue,ApprovedInputs(ledger.transport,archive.backend,ledger.key,index,archive,queue.store,planner,queue,all(revision(v) for v in model.values()),groq),CandidateStore(archive.backend,ledger.key),RemoteVisualSession,model)
