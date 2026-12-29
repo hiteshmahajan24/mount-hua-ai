@@ -37,3 +37,39 @@ def check():
         if subscription.status_code!=200 or specs.status_code!=200:return {"ok":False}
         return {"ok":True,"tier":subscription.json().get("tier"),"specs":[{k:v for k,v in item.items() if k in {"key","eligible"}} for item in specs.json().get("runtimeSpecs",[])]}
     except Exception:return {"ok":False}
+
+
+def diagnostic_subscription():
+    """Explicit read-only subscription/spec checks; return only fixed safe categories."""
+    result={"auth":"unconfigured" if not configured() else "unavailable","subscription_http":None,"runtime_specs_http":None,"subscription_tier":"unknown","runtime_specs_state":"not_checked","free_t4_spec_eligible":None}
+    if not configured():return result
+    try:token=_access()
+    except Exception:return result
+    result["auth"]="authorized"
+    try:
+        with httpx.Client(timeout=25,trust_env=False,follow_redirects=False,headers={"Authorization":"Bearer "+token,"x-goog-user-project":PROJECT}) as h:
+            for endpoint,field in (("subscription","subscription_http"),("runtimespecs","runtime_specs_http")):
+                try:r=h.get(API+endpoint)
+                except Exception:continue
+                status=r.status_code
+                if type(status) is int and 100<=status<=599:result[field]=status
+                if status in (401,403):result["auth"]="provider_denied"
+                if status!=200:continue
+                try:doc=r.json()
+                except Exception:
+                    if endpoint=="runtimespecs":result["runtime_specs_state"]="malformed"
+                    continue
+                if not isinstance(doc,dict):
+                    if endpoint=="runtimespecs":result["runtime_specs_state"]="malformed"
+                    continue
+                if endpoint=="subscription":
+                    tier=doc.get("tier");result["subscription_tier"]="free" if tier=="SUBSCRIPTION_TIER_FREE" else "not_free" if isinstance(tier,str) and tier.startswith("SUBSCRIPTION_TIER_") else "unknown"
+                else:
+                    if "runtimeSpecs" not in doc:result["runtime_specs_state"]="missing_field";continue
+                    specs=doc["runtimeSpecs"]
+                    if not isinstance(specs,list) or any(not isinstance(v,dict) or not isinstance(v.get("key"),dict) for v in specs):result["runtime_specs_state"]="malformed";continue
+                    result["runtime_specs_state"]="explicit_list"
+                    matches=[v for v in specs if v["key"].get("variant")=="VARIANT_GPU" and v["key"].get("accelerator")=="T4" and v["key"].get("shape")=="SHAPE_STANDARD"]
+                    result["free_t4_spec_eligible"]=True if any(v.get("eligible") is True for v in matches) else False if not matches or all(v.get("eligible") is False for v in matches) else None
+    except Exception:pass
+    return result

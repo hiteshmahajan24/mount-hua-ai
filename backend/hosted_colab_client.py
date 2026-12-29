@@ -2,7 +2,15 @@
 import uuid, httpx, json
 import hosted_colab_connection as conn
 ENDPOINT="https://colaboratory.googleapis.com/mcp"
-def call(name, args, timeout=90):
+def normalize_runtime_list(value):
+    """Official ListRuntimes response has only repeated runtimes; ProtoJSON omits empty arrays.
+    Call only after successful authenticated HTTP/RPC/tool and structured response validation.
+    """
+    if value=={}:return {"runtimes":[]}
+    if isinstance(value,dict) and set(value)=={"runtimes"} and isinstance(value["runtimes"],list) and all(isinstance(item,dict) for item in value["runtimes"]):return value
+    raise RuntimeError("Unverified Colab runtime list")
+
+def call(name, args, timeout=90, *, normalize_list=True):
     with httpx.Client(timeout=timeout,trust_env=False,follow_redirects=False) as h:
         r=h.post(ENDPOINT,headers={"Authorization":"Bearer "+conn._access(),"x-goog-user-project":conn.PROJECT,"Accept":"application/json, text/event-stream"},json={"method":"tools/call","params":{"name":name,"arguments":args},"jsonrpc":"2.0","id":1})
     if r.status_code!=200: raise RuntimeError("Colab MCP HTTP "+str(r.status_code))
@@ -11,10 +19,13 @@ def call(name, args, timeout=90):
         for line in r.text.splitlines():
             if line.startswith("data:"):
                 item=json.loads(line[5:].strip())
-                if item.get("id")==1: d=item
+                if isinstance(item,dict) and type(item.get("id")) is int and item["id"]==1: d=item
         if d is None: raise RuntimeError("No final Colab MCP response")
     else:
         d=r.json()
+    if name=="list_runtimes":
+        if not isinstance(d,dict) or type(d.get("id")) is not int or d["id"]!=1 or "error" in d or not isinstance(d.get("result"),dict):raise RuntimeError("Unverified Colab runtime list envelope")
+        if "isError" in d["result"] and d["result"]["isError"] is not False:raise RuntimeError("Unverified Colab runtime list result")
     if d.get("error"): raise RuntimeError("Colab MCP RPC error "+str(d["error"].get("code","unknown")))
     result=d.get("result",{})
     if result.get("isError"):
@@ -22,7 +33,9 @@ def call(name, args, timeout=90):
         raw=json.dumps(result)
         safe=next((x for x in ("FAILED_PRECONDITION","RESOURCE_EXHAUSTED","PERMISSION_DENIED","UNAVAILABLE","DEADLINE_EXCEEDED","NOT_FOUND") if x in raw),"UNKNOWN")
         raise RuntimeError("Colab tool reported "+safe+" ("+name+")")
-    if isinstance(result.get("structuredContent"),dict): return result["structuredContent"]
+    if isinstance(result.get("structuredContent"),dict):
+        structured=result["structuredContent"]
+        return normalize_runtime_list(structured) if name=="list_runtimes" and normalize_list else structured
     raise RuntimeError("Unexpected Colab response")
 def allocation_error(error, http_status=None):
     """Return only formal structured status and ErrorInfo reason (not tokens or messages)."""
@@ -72,6 +85,34 @@ def create_runtime_rest(uid,timeout=180):
             if r.status_code==200 and r.json().get("name")==name:return r.json()
             raise RuntimeError("Unexpected runtime identity")
         return result
+def diagnostic_status():
+    """Read-only explicit owner check. No allocation, hold mutation, or raw responses."""
+    import re
+    result=conn.diagnostic_subscription()
+    result.update(list_runtimes_http=None,list_runtimes_state="not_checked",runtime_count=None,idle_verified=False,free_t4_ready_for_existing_gate=False)
+    if result["auth"] not in ("authorized","provider_denied"):return result
+    try:
+        data=call("list_runtimes",{},timeout=25,normalize_list=False);result["list_runtimes_http"]=200
+        if not isinstance(data,dict):result["list_runtimes_state"]="malformed"
+        elif data=={}:
+            result["list_runtimes_state"]="verified_empty_omission";result["runtime_count"]=0;result["idle_verified"]=True
+        else:
+            try:
+                normalized=normalize_runtime_list(data);result["list_runtimes_state"]="explicit_list";result["runtime_count"]=len(normalized["runtimes"]);result["idle_verified"]=normalized["runtimes"]==[]
+            except RuntimeError:result["list_runtimes_state"]="malformed"
+    except Exception as exc:
+        result["list_runtimes_state"]="unavailable"
+        # Strict match known messages only. Never emit exception or response text.
+        msg=str(exc);match=re.fullmatch(r"Colab MCP HTTP ([1-5][0-9]{2})",msg)
+        if match:
+            result["list_runtimes_http"]=int(match[1]);result["list_runtimes_state"]="http_error"
+            if int(match[1]) in (401,403):result["auth"]="provider_denied"
+        elif msg=="Colab authorization unavailable":result["auth"]="unavailable";result["list_runtimes_state"]="auth_unavailable"
+        elif re.fullmatch(r"Colab tool reported (FAILED_PRECONDITION|RESOURCE_EXHAUSTED|PERMISSION_DENIED|UNAVAILABLE|DEADLINE_EXCEEDED|NOT_FOUND|UNKNOWN) \(list_runtimes\)",msg):result["list_runtimes_state"]="tool_error";result["list_runtimes_http"]=200
+        elif re.fullmatch(r"Colab MCP RPC error -?[0-9]{1,8}",msg):result["list_runtimes_state"]="rpc_error";result["list_runtimes_http"]=200
+    result["free_t4_ready_for_existing_gate"]=result["subscription_http"]==200 and result["runtime_specs_http"]==200 and result["subscription_tier"]=="free" and result["free_t4_spec_eligible"] is True and result["idle_verified"] is True
+    return result
+
 def eligible_t4():
     info=conn.check()
     return info.get("ok") and info.get("tier")=="SUBSCRIPTION_TIER_FREE" and any(s.get("eligible") and s.get("key",{}).get("variant")=="VARIANT_GPU" and s["key"].get("accelerator")=="T4" and s["key"].get("shape")=="SHAPE_STANDARD" for s in info.get("specs",[]))
