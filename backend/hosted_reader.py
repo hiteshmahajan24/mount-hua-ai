@@ -427,7 +427,8 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
     def owner_plan_cues(chapter:int,version:str,center:int):
         from hosted_story_art import ArtError
         from hosted_visual_diagnostics import VisualInputIssue
-        if chapter!=296 or not re.fullmatch('[0-9a-f]{32}',version) or not 1<=center<=999999:raise HTTPException(400,'Invalid import identity')
+        from hosted_forward_owner_plan import valid_scope
+        if not (chapter==296 and re.fullmatch('[0-9a-f]{32}',version) and 1<=center<=999999 or valid_scope(chapter,version,center)):raise HTTPException(400,'Invalid import identity')
         worker=getattr(reader.broker,'visual_worker',None)
         if worker is None:raise HTTPException(503,'Visual worker unavailable')
         try:return Response(worker.inputs.owner_verified_cues(chapter,version,center),media_type='application/json')

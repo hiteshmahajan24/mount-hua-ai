@@ -133,10 +133,13 @@ class ArtQueue:
         if row.get('planner_evidence_revision_authorized'):result['planner_evidence_revision_authorized']=True
         if row.get('planner_evidence_revision_count'):result['planner_evidence_revision_count']=int(row['planner_evidence_revision_count'])
         return result
+    def forward_priority_blocked(self,doc,row):
+        from hosted_forward_owner_plan import forward_priority_blocked
+        return forward_priority_blocked(self,doc,row)
     def pending(self):
         doc=self.ledger.read()[0]
         if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return []
-        if not any(r.get('state')=='queued' and not owner_review_hold(r) and self.eligible(r) for r in _jobs(doc).values()):return []
+        if not any(r.get('state')=='queued' and not owner_review_hold(r) and not self.forward_priority_blocked(doc,r) and self.eligible(r) for r in _jobs(doc).values()):return []
         self.reconcile_approved()
         current=self.store.catalog()["chapters"];doc=self.ledger.read()[0]
         if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return []
@@ -144,11 +147,11 @@ class ArtQueue:
         earliest=min(queued) if queued else None
         held=[int(r['chapter']) for r in _jobs(doc).values() if owner_review_hold(r) and not r.get('alternate_intake') and self.eligible(r)]
         if held:earliest=min([min(held)]+([earliest] if earliest is not None else []))
-        return sorted((dict(r) for r in _jobs(doc).values() if r["state"]=="queued" and not owner_review_hold(r) and self.eligible(r) and (earliest is None or r["chapter"]<earliest) and current.get(str(r["chapter"]),{}).get("version")==r["version"]),key=lambda r:(r["chapter"],r["updated"]))
+        return sorted((dict(r) for r in _jobs(doc).values() if r["state"]=="queued" and not owner_review_hold(r) and not self.forward_priority_blocked(doc,r) and self.eligible(r) and (earliest is None or r["chapter"]<earliest) and current.get(str(r["chapter"]),{}).get("version")==r["version"]),key=lambda r:(r["chapter"],r["updated"]))
     def bind_semantic(self,row,scenes):
         def op(doc):
             old=_jobs(doc).get(_key(row['chapter'],row['version'],explicit=True))
-            if not old or old['job']!=row['job'] or old['state']!='queued' or old['done']!=0 or owner_review_hold(old) or any(old.get(k)!=row.get(k) for k in ('art_revision','cue_hash')):return False,None
+            if not old or old['job']!=row['job'] or old['state']!='queued' or old['done']!=0 or owner_review_hold(old) or self.forward_priority_blocked(doc,old) or any(old.get(k)!=row.get(k) for k in ('art_revision','cue_hash')):return False,None
             if not isinstance(scenes,list) or not 1<=len(scenes)<=min(120,old.get('cue_count',10000)):raise ArtError('Invalid semantic scenes')
             previous=0
             for i,scene in enumerate(scenes,1):
@@ -272,6 +275,8 @@ class ArtQueue:
             return True,None
         return self.ledger.mutate(op)
     def owner_import_conditions(self,ch,version,center,doc):
+        from hosted_forward_owner_plan import FORWARD,conditions
+        if ch in FORWARD:return conditions(self,ch,version,center,doc)
         from hosted_visual_planner import PLANNER_PROTOCOL_REVISION
         from hosted_batch_recovery import readiness_probe_active
         row=_jobs(doc).get(_key(ch,version,explicit=True)) or {}
@@ -299,13 +304,27 @@ class ArtQueue:
             if not old or any(old[k]!=row[k] for k in ('job','art_revision','cue_hash')) or type(verified_cue_count) is not int or not 1<=verified_cue_count<=301 or row.get('cue_count')!=verified_cue_count or ('cue_count' in old and (type(old['cue_count']) is not int or old['cue_count']!=verified_cue_count)):return False,False
             # Only the verified import path may fill the missing legacy metadata field.
             old.setdefault('cue_count',verified_cue_count)
-            old['owner_plan_import']={'state':'reserved','center':center,'plan_sha256':plan_hash,'prior_error':'planner_provider_503','prior_groq_error':'groq_provider_denied','at':self.clock()}
+            from hosted_forward_owner_plan import FORWARD,MODE,POLICY,prior_stage_proof
+            if row['chapter'] in FORWARD:
+                if verified_cue_count!=FORWARD[row['chapter']][1]:return False,False
+                proof=prior_stage_proof(self,doc)
+                if proof is None:return False,False
+                old['owner_plan_import']={'state':'reserved','mode':MODE,'scene_review_policy':POLICY,'center':center,'plan_sha256':plan_hash,'prior_error':old['visual_input_error'],'prior_groq_error':old.get('groq_visual',{}).get('failure_code'),'prior_gpu_hold':gpu_hold(doc),'prior_provider_attempt_count':old['planner_attempt_count'],'prior_296_stage_proof':proof,'at':self.clock()}
+                doc['forward_plan_stage']={'chapter':row['chapter'],'version':row['version'],'job':row['job'],'plan_sha256':plan_hash,'at':self.clock()}
+            else:old['owner_plan_import']={'state':'reserved','center':center,'plan_sha256':plan_hash,'prior_error':'planner_provider_503','prior_groq_error':'groq_provider_denied','at':self.clock()}
             return True,True
         return self.ledger.mutate(op)
     def finish_owner_plan_import(self,row,plan_hash,*,complete):
         def op(doc):
             old=_jobs(doc).get(_key(row['chapter'],row['version'],explicit=True));record=old.get('owner_plan_import',{}) if old else {}
             if not old or old['job']!=row['job'] or record.get('state')!='reserved' or record.get('plan_sha256')!=plan_hash:return False,False
+            from hosted_forward_owner_plan import MODE,conditions,fence_matches
+            if record.get('mode')==MODE:
+                if not fence_matches(doc,row,plan_hash):return False,False
+                if complete and (not all(conditions(self,row['chapter'],row['version'],record['center'],doc,reserved=True).values()) or any(old.get(k)!=row.get(k) for k in ('job','art_revision','cue_hash')) or old.get('planner_attempt_count')!=record.get('prior_provider_attempt_count')):return False,False
+                # Synchronous stage completion/failure is fenced. A crashed
+                # reservation remains durable and cannot auto-expire/retry.
+                doc.pop('forward_plan_stage')
             record['state']='complete' if complete else 'storage_uncertain';record['finished_at']=self.clock()
             return True,True
         return self.ledger.mutate(op)
@@ -442,6 +461,7 @@ class ArtQueue:
                     r for r in _jobs(doc).values()
                     if r['state']=='queued'
                     and not owner_review_hold(r)
+                    and not self.forward_priority_blocked(doc,r)
                     and self.eligible(r)
                     and r.get('scene_mode')!='pending_semantic'
                     and r.get('phase') not in ('waiting_approved_visual_inputs','waiting_approved_references')

@@ -212,7 +212,8 @@ class ApprovedInputs:
     def owner_import_context(self,ch,version,center,*,write_required=True):
         if not self.model_valid:raise OwnerContextIssue('owner_context_model_pins_invalid')
         if not self.index or self.queue is None:raise OwnerContextIssue('owner_context_registry_unconfigured')
-        if ch!=296 or type(center) is not int or not center<ch<=center+7:raise OwnerContextIssue('owner_context_scope_invalid')
+        from hosted_forward_owner_plan import FORWARD,valid_scope,verify_text_array
+        if not (ch==296 and type(center) is int and center<ch<=center+7 or valid_scope(ch,version,center)):raise OwnerContextIssue('owner_context_scope_invalid')
         try:actual_center=self.archive.center() if hasattr(self.archive,'center') else int(self.store.progress().get('current'))
         except Exception:raise OwnerContextIssue('owner_context_focus_unavailable') from None
         if actual_center!=center:raise OwnerContextIssue('owner_context_focus_mismatch')
@@ -242,10 +243,12 @@ class ApprovedInputs:
         except Exception:conditions={'write_conditions_available':False}
         conditions.update(no_indexed_plan=f'{ch}:{version}' not in index.get('plans',{}),approved_references_present=bool(allowed))
         legacy_count='cue_count' not in row
-        if legacy_count:
-            # Legacy 3532da3 art rows did not store cue_count. Derive only from its
-            # immutable cue hash and the verified exact audio archive, no ledger write here.
-            try:_,count=self._owner_cue_blob(ch,version,row)
+        if legacy_count or ch in FORWARD:
+            # Forward editions additionally require the exact witnessed cue-text hash.
+            # Legacy rows derive count only from immutable actual audio cue bytes.
+            try:
+                exact_blob,count=self._owner_cue_blob(ch,version,row)
+                if ch in FORWARD:verify_text_array(ch,version,center,exact_blob,count)
             except OwnerContextIssue:raise
             except Exception:raise OwnerContextIssue('owner_context_verified_cues_unavailable') from None
             row={**row,'cue_count':count}
@@ -268,6 +271,11 @@ class ApprovedInputs:
         self._preflight_references(index)
         beats=validate_import_decisions(body['decisions'],json.loads(blob),index)
         plan={'approved':True,'chapter':ch,'version':version,'cue_hash':row['cue_hash'],'art_revision':row['art_revision'],'beats':beats,'origin':'owner_grounding_reviewed_visual_draft'}
+        from hosted_forward_owner_plan import FORWARD,MODE,POLICY,verify_text_array,conditions
+        forward=ch in FORWARD
+        if forward:
+            verify_text_array(ch,version,body['center'],blob,verified_count)
+            plan['scene_review_policy']=POLICY
         plan_hash=digest(canonical(plan))
         if not self.queue.reserve_owner_plan_import(row,body['center'],plan_hash,verified_cue_count=verified_count):raise ArtError('Owner import unavailable')
         try:
@@ -275,7 +283,10 @@ class ApprovedInputs:
             with tempfile.TemporaryDirectory(prefix='mh-owner-visual-plan-') as temp:
                 p=Path(temp)/'plan.enc';p.write_bytes(encode('visual-plan-v1',plan,self.key));self.backend.put(oid,p)
             if self.read('visual-plan-v1',oid)!=plan:raise ArtError('Owner draft readback failure')
-            if gpu_hold(self.queue.ledger.read()[0]) or self.store.progress().get('current')!=str(body['center']) or self.queue.already_approved(ch,version) or self.store.catalog()['chapters'].get(str(ch),{}).get('version')!=version:raise ArtError('Owner import focus changed')
+            durable=self.queue.ledger.read()[0]
+            if forward:
+                if not all(conditions(self.queue,ch,version,body['center'],durable,reserved=True).values()):raise ArtError('Forward import prerequisites changed')
+            elif gpu_hold(durable) or self.store.progress().get('current')!=str(body['center']) or self.queue.already_approved(ch,version) or self.store.catalog()['chapters'].get(str(ch),{}).get('version')!=version:raise ArtError('Owner import focus changed')
             index.setdefault('plans',{})[f'{ch}:{version}']=oid
             self.metadata.replace(self.index,encode('visual-inputs-v1',index,self.key),tag)
             if self.read('visual-inputs-v1',self.index)!=index:raise ArtError('Owner draft index readback failure')
@@ -284,7 +295,9 @@ class ApprovedInputs:
             try:self.queue.finish_owner_plan_import(row,plan_hash,complete=False)
             except Exception:pass
             raise InputsNotReady('visual_plan_storage_failure') from None
-        return {'state':'validated_draft_imported','chapter':ch,'version':version,'artwork_approved':False,'provider_attempt_count':4}
+        result={'state':'validated_draft_imported','chapter':ch,'version':version,'artwork_approved':False,'provider_attempt_count':row['planner_attempt_count']}
+        if forward:result.update(metadata_only=True,generation_still_held=True)
+        return result
     def supersede_owner_plan(self,ch,version,body):
         from hosted_visual_planner import validate_import_decisions,PLANNER_PROTOCOL_REVISION
         from hosted_semantic_art import semantic_scenes

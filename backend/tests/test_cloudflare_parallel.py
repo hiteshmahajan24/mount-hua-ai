@@ -33,6 +33,13 @@ class ParallelTests(CloudflareAdapterTests):
  def grant(self,cfg=None):
   info=self.get_context(1)
   return start_batch(self.reader,C,V,'scene-001',{'confirm':True,'context':info['context'],'resume':False},config=cfg or self.cfg)
+ def test_forward_stage_blocks_new_cf_grant_before_any_provider_call(self):
+  info=self.get_context(1);body={'confirm':True,'context':info['context'],'resume':False}
+  self.q.ledger.mutate(lambda d:(True,d.update(forward_plan_stage={'chapter':297,'version':'b'*32,'job':'c'*32,'plan_sha256':'d'*64})))
+  with patch.object(cf.httpx,'stream') as post:
+   with self.assertRaises(Held) as exc:start_batch(self.reader,C,V,'scene-001',body,config=self.cfg)
+   self.assertEqual(exc.exception.code,'cf_forward_metadata_stage_active');post.assert_not_called();self.assertNotIn('cloudflare_image_usage',self.q.ledger.read()[0])
+  self.q.ledger.mutate(lambda d:(True,d.pop('forward_plan_stage')));grant=self.grant();self.assertEqual(grant['chapter'],296)
  def test_parallel_real_overlap_and_first_checkpoint_does_not_wait_for_others(self):
   grant=self.grant();self.assertEqual(grant['parallelism'],MAX_PARALLEL)
   started=[];lock=threading.Lock();first=threading.Barrier(3);saved=threading.Event();counter={'active':0,'peak':0}
@@ -157,6 +164,14 @@ class ParallelTests(CloudflareAdapterTests):
   registry=self.worker.inputs.read('visual-inputs-v1',self.worker.inputs.index);registry['different_revision']=True
   with self.assertRaises(Held):reserve_scene(self.reader,C,V,'scene-001',{'confirm':True,'context':info['context']},config=self.cfg,batch_claim=grant['claim'],batch_runner=runner,parallel=True,_prepared=prepared)
   self.assertFalse(self.q.ledger.read()[0]['cloudflare_image_usage']['attempts'])
+ def test_readonly_status_revision_race_explicitly_unverified_not_idle(self):
+  from services.private_archive import ArchiveError
+  from hosted_cloudflare_image import batch_status
+  self.grant()
+  with patch.object(self.q.ledger,'read',side_effect=ArchiveError('Private metadata changed during download; retry')):
+   st=batch_status(self.reader,C,V)
+   self.assertEqual(st['state'],'unverified');self.assertIsNone(st['active_count']);self.assertIsNone(st['active_request']);self.assertIsNone(st['provider_held'])
+  st=batch_status(self.reader,C,V);self.assertEqual(st['state'],'running');self.assertEqual(st['active_count'],0)
  def test_old_grant_without_parallel_field_remains_serial(self):
   grant=self.grant();grant.pop('parallelism')
   self.q.ledger.mutate(lambda d:(True,d['cloudflare_image_usage']['batch'].pop('parallelism')))

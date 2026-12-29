@@ -14,6 +14,7 @@ from hosted_story_art import ArtError
 from hosted_alt_candidate import context,upload,png_to_webp,MAX_PNG,AlternateContextCache
 from hosted_visual_worker import digest,canonical
 from hosted_gpu_hold import gpu_hold
+from services.private_archive import ArchiveError
 
 MODEL='@cf/black-forest-labs/flux-2-klein-4b'
 MAX_DAILY_NEURONS=10000
@@ -240,6 +241,7 @@ def reserve_scene(reader,ch,v,scene,body,*,config=None,clock=time.time,batch_cla
     # context once. Browser callers cannot supply it. Verify its exact
     # scope/references and reread the authenticated registry before CAS,
     # avoiding another full cue/ref download for the same scene.
+    if ch!=296 and (ch not in (297,298) or batch_claim is None or batch_runner is None):raise Held('cf_forward_batch_required')
     if _prepared is not None and (batch_claim is None or batch_runner is None):raise Held('cf_scene_unavailable')
     q,w,row,center,specs,timings,refs,info=context(reader,ch,v,scene,cache=context_cache) if _prepared is None else _prepared
     ident=info['identity'];pos=info['scene_index']
@@ -259,14 +261,17 @@ def reserve_scene(reader,ch,v,scene,body,*,config=None,clock=time.time,batch_cla
     record={'status':'reserved','run':run,'day':today,'neurons':charge,'identity':identity,'chapter':ch,'version':v,'art_revision':row['art_revision'],'scene':scene,'model':MODEL,'references':reference_receipt(parts),'prompt_revision':PROMPT_REVISION,'prompt_sha256':digest(data['prompt'].encode()),'exact_visual_prompt':data['prompt'],'seed':spec['seed'],'at':now}
     if batch_claim is not None:record.update(batch_claim=batch_claim,batch_runner=batch_runner,parallel=parallel)
     def reserve(doc):
+        from hosted_forward_owner_plan import forward_stage_busy,forward_approved_stage
+        if forward_stage_busy(doc):raise Held('cf_forward_metadata_stage_active')
         if dispatch_stopped(reader,stop):raise Held('cf_dispatch_stopped_before_request')
         if not config.valid(clock()) or reader.archive.center()!=center or not quota_hold(doc):raise Held('cf_scope_changed')
         old=doc.get('art_jobs',{}).get(f'{ch}:{v}')
-        if not old or any(old.get(k)!=row.get(k) for k in ('job','art_revision','cue_hash','state','done','candidate_upload','candidate_plan_hash','repair_pending','owner_plan_import','semantic_bound','total')) or not idle(doc):raise Held('cf_scope_changed')
+        if not old or any(old.get(k)!=row.get(k) for k in ('job','art_revision','cue_hash','state','done','candidate_upload','candidate_plan_hash','repair_pending','owner_plan_import','semantic_bound','total')) or not idle(doc) or q.forward_priority_blocked(doc,old):raise Held('cf_scope_changed')
         usage=doc.setdefault('cloudflare_image_usage',{'account':account,'attempts':{},'days':{}})
         runs=active_runs(usage)
         if usage.get('account')!=account or usage.get('hold') or usage.get('analytics_block',{}).get('day')==today or usage.get('active') or identity in usage['attempts'] or any(a.get('chapter')==ch and a.get('version')==v and a.get('art_revision')==row['art_revision'] and a.get('scene')==scene for a in usage['attempts'].values()):raise Held('cf_provider_held')
         batch=usage.get('batch',{})
+        if ch>296 and (not forward_approved_stage(q,doc,old,ch,v,center) or batch.get('forward_crop_scope')!=forward_crop_scope(w,old,specs,config)):raise Held('cf_forward_scope_not_verified')
         if batch_claim is None and batch.get('status')=='running':raise Held('cf_batch_active')
         if batch_claim is not None and (batch.get('status')!='running' or batch.get('claim')!=batch_claim or batch.get('runner')!=batch_runner or batch.get('chapter')!=ch or batch.get('version')!=v or batch.get('art_revision')!=row['art_revision'] or batch.get('plan_hash')!=info['identity']['plan_hash'] or batch.get('day')!=today or batch.get('budget')!=config.budget or batch.get('center')!=center):raise Held('cf_batch_fenced')
         if parallel:
@@ -282,6 +287,74 @@ def reserve_scene(reader,ch,v,scene,body,*,config=None,clock=time.time,batch_cla
         return True,True
     q.ledger.mutate(reserve)
     return {'q':q,'reader':reader,'ch':ch,'v':v,'scene':scene,'center':center,'row':row,'info':info,'spec':spec,'parts':parts,'data':data,'charge':charge,'identity':identity,'run':run,'parallel':parallel,'batch_claim':batch_claim,'batch_runner':batch_runner,'config':config,'context_cache':context_cache}
+
+REPAIR_DEFECTS=frozenset(('action_gaze','character_identity','period_style','composition','anatomy','costume','duplicate_character','source_grounding','other_reviewed_visual_defect'))
+
+def reserve_repair(reader,ch,v,scene,body,*,config=None,clock=time.time):
+    """One owner-approved corrective image for a verified QA-rejected revision.
+    Initial/rejected assets and all sibling approvals survive. No retry of an
+    attempted provider call; each new correction requires a new actual QA rejection.
+    """
+    keys={'confirm','correction_reviewed','candidate','image_sha256','review_sha256','defect','correction'}
+    if not isinstance(body,dict) or set(body)!=keys or body['confirm'] is not True or body['correction_reviewed'] is not True or ch!=296 or not isinstance(body['defect'],str) or body['defect'] not in REPAIR_DEFECTS or not isinstance(body['correction'],str) or not 3<=len(body['correction'].strip())<=400 or any(ord(c)<32 for c in body['correction']):raise Held('cf_repair_confirmation_required')
+    if any(not isinstance(body[k],str) or not re.fullmatch('[0-9a-f]{64}',body[k]) for k in ('candidate','image_sha256','review_sha256')):raise Held('cf_repair_identity_invalid')
+    now=clock();config=config or Config.from_env(now)
+    if not config.valid(now) or dispatch_stopped(reader,None):raise Held('cf_not_configured')
+    from hosted_visual_qa import partial_snapshot,scene_fingerprint,selected_candidate_receipt,signature
+    center,q,row,fp,detail,_,_=partial_snapshot(reader,ch,v,scene)
+    old_review=row.get('qa_scene_receipts',{}).get(scene)
+    if fp!=body['candidate'] or detail['image']['sha256']!=body['image_sha256'] or not old_review or old_review.get('decision')!='reject' or old_review.get('image_sha256')!=body['image_sha256'] or digest(canonical(old_review))!=body['review_sha256']:raise Held('cf_repair_identity_invalid')
+    if old_review.get('scope')=='exact_scene_qa_v1' and old_review.get('candidate')!=fp:raise Held('cf_repair_identity_invalid')
+    if old_review.get('scope')!='exact_scene_qa_v1' and old_review.get('candidate') not in [signature(row),*row.get('qa_prior_candidate_signatures',[])]:raise Held('cf_repair_identity_invalid')
+    cache=AlternateContextCache();q2,w,selected_row,focus,specs,timings,refs,info=context(reader,ch,v,scene,cache=cache)
+    if q2 is not q or focus!=center or selected_row!=row or not info['scene_saved'] or info['upload_pending'] or info['repair_pending']:raise Held('cf_repair_identity_invalid')
+    verify_crop_scope(config,row)
+    pos,previous_receipt,prior_attempt=selected_candidate_receipt(row,scene);attempt=prior_attempt+1
+    if not 1<=attempt<=5:raise Held('cf_repair_limit')
+    spec=specs[pos];parts=reference_inputs(spec,refs,select_crops(spec,config));data=fields(spec,parts,info['evidence'])
+    # Same exact grounded source, seed and selected reference mapping; the
+    # correction is a separately reviewed description of a visual defect only.
+    # Do not introduce new character, scene, action, location or story event.
+    note=old_review.get('note','')
+    if not isinstance(note,str) or not 3<=len(note.strip())<=500:raise Held('cf_repair_identity_invalid')
+    correction=body['correction'].strip()
+    data['prompt']+=f"\nISOLATED REVIEWED VISUAL CORRECTION ({body['defect']}): {correction}\nReview finding: {note}. Preserve every source-grounded event, cast, setting, time, costume, style, and all non-defective details. Correct only the reviewed visual defect; no new story event, duplicate character or changed source identity."
+    if len(data['prompt'])>8000:raise Held('cf_scene_invalid')
+    if digest(canonical(w.inputs.read('visual-inputs-v1',w.inputs.index)))!=info.get('registry_sha256'):raise Held('cf_scope_changed')
+    charge=reserve_neurons(parts);account=digest(config.account.encode());run=uuid.uuid4().hex;today=day(now);prior_hash=digest(canonical(previous_receipt))
+    identity=digest(canonical({'context':info['context'],'model':MODEL,'repair_attempt':attempt,'rejected_image_sha256':body['image_sha256'],'rejected_review_sha256':body['review_sha256'],'prior_receipt_sha256':prior_hash,'prompt_sha256':digest(data['prompt'].encode()),'parts':reference_receipt(parts)}))
+    record={'status':'reserved','run':run,'day':today,'neurons':charge,'identity':identity,'chapter':ch,'version':v,'art_revision':row['art_revision'],'scene':scene,'model':MODEL,'references':reference_receipt(parts),'prompt_revision':PROMPT_REVISION,'prompt_sha256':digest(data['prompt'].encode()),'exact_visual_prompt':data['prompt'],'seed':spec['seed'],'at':now,'repair_attempt':attempt,'rejected_image_sha256':body['image_sha256'],'rejected_review_sha256':body['review_sha256'],'prior_receipt_sha256':prior_hash,'defect':body['defect'],'correction_sha256':digest(correction.encode())}
+    def op(doc):
+        from hosted_forward_owner_plan import forward_stage_busy
+        if forward_stage_busy(doc):raise Held('cf_forward_metadata_stage_active')
+        if not config.valid(clock()) or dispatch_stopped(reader,None) or reader.archive.center()!=center or not quota_hold(doc) or not idle(doc):raise Held('cf_scope_changed')
+        current=doc.get('art_jobs',{}).get(f'{ch}:{v}')
+        if not current or current.get('state')!='review_required' or current.get('done')!=current.get('total') or len(current.get('candidate_batches',[]))!=current.get('total') or current.get('qa_publish_claim') or current.get('candidate_upload') or current.get('repair_pending') or any(current.get(k)!=row.get(k) for k in ('job','art_revision','cue_hash','candidate_plan_hash','qa_scene_receipts','candidate_repairs','qa_rejected_history')) or scene_fingerprint(current,scene)!=fp:raise Held('cf_repair_identity_invalid')
+        if digest(canonical(reader.broker.visual_worker.inputs.read('visual-inputs-v1',reader.broker.visual_worker.inputs.index)))!=info['registry_sha256']:raise Held('cf_scope_changed')
+        usage=doc.get('cloudflare_image_usage')
+        # All actual prior calls settled. Do not use a repair to evade another
+        # provider hold, an unresolved request or any failed reservation.
+        if not isinstance(usage,dict) or usage.get('account')!=account or usage.get('hold') or usage.get('analytics_block',{}).get('day')==today or provider_active(usage) or usage.get('batch',{}).get('status')=='running' or any(a.get('status')!='complete' for a in usage.get('attempts',{}).values()) or identity in usage.get('attempts',{}) or any(a.get('chapter')==ch and a.get('version')==v and a.get('art_revision')==row['art_revision'] and a.get('scene')==scene and a.get('repair_attempt')==attempt for a in usage['attempts'].values()):raise Held('cf_provider_held')
+        spent=usage['days'].get(today,0);effective=effective_spend(usage,today,config.budget)
+        if type(spent) is not int or spent<0 or effective+charge>config.budget:raise Held('cf_budget_exhausted')
+        # History and exact new charge/claim are one CAS; no window where a
+        # pinned worker could claim an unreserved rejected scene.
+        previous=current.get('candidate_repairs',{}).get(scene)
+        current.setdefault('qa_rejected_history',{}).setdefault(scene,[]).append({'review':current['qa_scene_receipts'][scene],'candidate':previous or previous_receipt})
+        sig=signature(current);history=current.setdefault('qa_prior_candidate_signatures',[])
+        if sig not in history:history.append(sig)
+        current['qa_scene_receipts'].pop(scene);current['repair_pending']={scene:attempt};current.update(state='queued',phase='waiting_approved_worker',updated=clock())
+        usage['days'][today]=spent+charge;usage['attempts'][identity]=record;usage['active']=run
+        return True,dict(current)
+    reserved_row=q.ledger.mutate(op)
+    return {'q':q,'reader':reader,'ch':ch,'v':v,'scene':scene,'center':center,'row':reserved_row,'info':info,'spec':spec,'parts':parts,'data':data,'charge':charge,'identity':identity,'run':run,'parallel':False,'batch_claim':None,'batch_runner':None,'config':config,'context_cache':cache,'repair_attempt':attempt,'rejected_review_sha256':body['review_sha256']}
+
+def execute_repair(reserved,*,clock=time.time,post=None):
+    try:
+        png,media=request_reserved(reserved,clock=clock,post=post)
+        return store_reserved(reserved,png,media,clock=clock)
+    except Held as exc:return {'state':'repair_held','reason':exc.code,'qa_required':True}
+    except Exception:return {'state':'repair_held','reason':'cf_receipt_uncertain','qa_required':True}
 
 def reservation_active(usage,reserved):
     identity=reserved['identity'];run=reserved['run'];old=usage.get('attempts',{}).get(identity,{})
@@ -318,6 +391,9 @@ def request_reserved(reserved,*,clock=time.time,post=None,stop=None):
         usage=doc.get('cloudflare_image_usage',{});old=doc.get('art_jobs',{}).get(f"{reserved['ch']}:{reserved['v']}",{})
         if (not reservation_active(usage,reserved) or not config.valid(clock()) or usage.get('hold') or not quota_hold(doc) or not idle(doc)
             or reader.archive.center()!=reserved['center'] or any(old.get(k)!=reserved['row'].get(k) for k in ('job','art_revision','cue_hash'))):raise Held('cf_scope_changed')
+        if reserved.get('repair_attempt'):
+            history=old.get('qa_rejected_history',{}).get(reserved['scene'],[])
+            if old.get('repair_pending',{}).get(reserved['scene'])!=reserved['repair_attempt'] or not history or digest(canonical(history[-1]['review']))!=reserved['rejected_review_sha256']:raise Held('cf_repair_identity_invalid')
         if reserved['batch_claim'] is not None:
             batch=usage.get('batch',{})
             if batch.get('claim')!=reserved['batch_claim'] or batch.get('runner')!=reserved['batch_runner'] or batch.get('status')!='running':raise Held('cf_batch_fenced')
@@ -359,10 +435,38 @@ def generate_scene(reader,ch,v,scene,body,*,config=None,clock=time.time,post=Non
     return store_reserved(reserved,png,media,clock=clock)
 
 
+def forward_crop_scope(w,row,specs,config):
+    """New forward batches need their own reviewed crop/scene selection, never 296's."""
+    from hosted_alt_candidate import reference_metadata
+    rec=row.get('owner_plan_import',{});crops=validate_crop_config(config.face_crops);selections=validate_crop_selection(config.scene_face_crops,crops)
+    if config.crop_art_revision!=row.get('art_revision') or config.crop_plan_hash!=rec.get('plan_sha256') or set(selections)!={s['id'] for s in specs}:raise Held('cf_forward_crop_scope_not_verified')
+    index=w.inputs.read('visual-inputs-v1',w.inputs.index);used={c['id'] for spec in specs for c in spec['characters']};hashes={name:reference_metadata(name,index['refs'].get(name,{})) for name in used}
+    if any(name not in hashes or record['sha256']!=hashes[name] for name,record in crops.items()):raise Held('cf_forward_crop_scope_not_verified')
+    for spec in specs:
+        chosen=select_crops(spec,config)
+        if len(spec['characters'])+len(chosen)>4:raise Held('cf_reference_crop_capacity')
+    return digest(canonical({'owner_plan':config.crop_plan_hash,'art_revision':config.crop_art_revision,'refs':hashes,'crops':crops,'scenes':selections}))
+
+def forward_settled_chain(q,doc,prior,ch,today,config):
+    """Preserve the prior exact chapter, existing reservations and reconciliation."""
+    from hosted_forward_owner_plan import FORWARD,PRIOR_VERSION,approved_chapter,quiescent_provider
+    usage=doc.get('cloudflare_image_usage',{});previous=ch-1;pv=PRIOR_VERSION if previous==296 else FORWARD[previous][0]
+    if not quiescent_provider(doc) or not prior or prior.get('chapter')!=previous or prior.get('version')!=pv or prior.get('status')!='complete' or prior.get('reason')!='visual_qa_required' or prior.get('day')!=today or prior.get('budget')!=config.budget or prior.get('center')!=295 or not approved_chapter(q,doc,previous,pv):return False
+    row=doc.get('art_jobs',{}).get(f'{previous}:{pv}',{})
+    if any(prior.get(k)!=row.get(f) for k,f in (('art_revision','art_revision'),('cue_hash','cue_hash'),('plan_hash','candidate_plan_hash'),('total','total'))) or row.get('done')!=row.get('total'):return False
+    attempts=usage.get('attempts',{});covered=covered_receipts(usage,today);base=usage.get('analytics_baselines',{}).get(today,{});proofs=usage.get('analytics_reconciliations',{}).get(today,[])
+    if not covered or any(a.get('status')!='complete' for a in attempts.values()) or not proofs or not isinstance(proofs,list) or not base or base.get('account')!=usage.get('account') or base.get('budget')!=config.budget or base.get('external_reserved_neurons',MAX_DAILY_NEURONS)+config.budget>MAX_DAILY_NEURONS:return False
+    proof=proofs[-1];reserved=usage.get('days',{}).get(today);upper=sum(a['neurons'] for a in covered)
+    if type(reserved) is not int or upper!=reserved or proof.get('covered')!=covered or proof.get('account')!=usage.get('account') or proof.get('day')!=today or proof.get('ledger_reserved_neurons')!=reserved or proof.get('count')!=base.get('count',-1)+len(covered) or proof.get('expected_count')!=proof['count'] or proof.get('baseline_count')!=base['count'] or proof.get('baseline_neurons_micro')!=base.get('neurons_micro'):return False
+    actual=proof.get('neurons_micro',-1)-base.get('neurons_micro',0)
+    if type(actual) is not int or not 0<actual<=reserved*1000000 or effective_spend(usage,today,config.budget)!=(actual+999999)//1000000:return False
+    return True
+
 def start_batch(reader,ch,v,scene,body,*,config=None,clock=time.time):
-    """Owner grant for one fixed 296 plan and current UTC budget. No provider call."""
-    if not isinstance(body,dict) or set(body) not in ({'confirm','context','resume'},{'confirm','context','resume','parallel_upgrade'}) or body['confirm'] is not True or type(body['resume']) is not bool or type(body.get('parallel_upgrade',False)) is not bool or ch!=296:raise Held('cf_confirmation_required')
-    upgrade=body.get('parallel_upgrade',False)
+    """One exact owner-confirmed sequential batch; shared budget and prior receipts survive."""
+    if not isinstance(body,dict) or not {'confirm','context','resume'}<=set(body) or not set(body)<={'confirm','context','resume','parallel_upgrade','forward_advance'} or body['confirm'] is not True or type(body['resume']) is not bool or type(body.get('parallel_upgrade',False)) is not bool or type(body.get('forward_advance',False)) is not bool or ch not in (296,297,298):raise Held('cf_confirmation_required')
+    upgrade=body.get('parallel_upgrade',False);advance=body.get('forward_advance',False)
+    if (ch==296 and advance) or (ch>296 and advance==body['resume']):raise Held('cf_confirmation_required')
     if upgrade and not body['resume']:raise Held('cf_confirmation_required')
     now=clock();config=config or Config.from_env(now)
     if not config.valid(now):raise Held('cf_not_configured')
@@ -371,14 +475,21 @@ def start_batch(reader,ch,v,scene,body,*,config=None,clock=time.time):
     if info['context']!=body['context'] or info['upload_pending'] or row.get('candidate_upload') or row.get('repair_pending') or info['done']>=info['total'] or not 1<=len(specs)<=120:raise Held('cf_scene_unavailable')
     account=digest(config.account.encode());claim=uuid.uuid4().hex;today=day(now);ph=info['identity']['plan_hash']
     scope={'chapter':ch,'version':v,'art_revision':row['art_revision'],'cue_hash':row['cue_hash'],'plan_hash':ph,'center':center,'total':len(specs)}
+    crop_scope=forward_crop_scope(w,row,specs,config) if ch>296 else None
+    if crop_scope is not None:scope['forward_crop_scope']=crop_scope
     def op(doc):
+        from hosted_forward_owner_plan import forward_stage_busy,forward_approved_stage
+        if forward_stage_busy(doc):raise Held('cf_forward_metadata_stage_active')
         old=doc.get('art_jobs',{}).get(f'{ch}:{v}')
         if not config.valid(clock()) or not quota_hold(doc) or not idle(doc) or reader.archive.center()!=center or not old or any(old.get(k)!=row.get(k) for k in ('job','art_revision','cue_hash','state','done','candidate_upload','candidate_plan_hash','repair_pending')):raise Held('cf_scope_changed')
         usage=doc.setdefault('cloudflare_image_usage',{'account':account,'attempts':{},'days':{}})
         if usage.get('account')!=account or usage.get('hold') or usage.get('analytics_block',{}).get('day')==today or provider_active(usage):raise Held('cf_provider_held')
         prior=usage.get('batch')
-        if prior and (not body['resume'] or any(prior.get(k)!=val for k,val in scope.items()) or prior.get('status') not in ('running','paused')):raise Held('cf_batch_already_granted')
-        if not prior and body['resume']:raise Held('cf_batch_already_granted')
+        if ch>296 and (not forward_approved_stage(q,doc,old,ch,v,center) or forward_crop_scope(w,old,specs,config)!=crop_scope):raise Held('cf_forward_scope_not_verified')
+        if advance:
+            if not forward_settled_chain(q,doc,prior,ch,today,config) or any(a.get('chapter')==ch and a.get('version')==v for a in usage['attempts'].values()) or old.get('candidate_batches') or old.get('done')!=0:raise Held('cf_forward_prior_not_settled')
+        elif prior and (not body['resume'] or any(prior.get(k)!=val for k,val in scope.items()) or prior.get('status') not in ('running','paused')):raise Held('cf_batch_already_granted')
+        elif not prior and body['resume']:raise Held('cf_batch_already_granted')
         # Upgrade only the explicitly owner-confirmed, paused legacy serial grant.
         # Never change a running grant, an active request, or its saved receipts.
         if upgrade and (not prior or prior.get('status')!='paused' or prior.get('parallelism',1)!=1):raise Held('cf_parallel_upgrade_not_eligible')
@@ -390,7 +501,7 @@ def start_batch(reader,ch,v,scene,body,*,config=None,clock=time.time):
         if prior:
             if len(history)>=120:raise Held('cf_batch_history_bound')
             history.append(dict(prior))
-        parallelism=MAX_PARALLEL if prior is None or upgrade else prior.get('parallelism',1)
+        parallelism=MAX_PARALLEL if prior is None or upgrade or advance else prior.get('parallelism',1)
         if type(parallelism) is not int or not 1<=parallelism<=MAX_PARALLEL:raise Held('cf_batch_scope_held')
         usage['batch']={**scope,'status':'running','claim':claim,'day':today,'budget':config.budget,'parallelism':parallelism,'started_at':now}
         return True,dict(usage['batch'])
@@ -515,11 +626,23 @@ def run_batch(reader,grant,*,config=None,clock=time.time,post=None):
         stop('paused','cf_batch_state_uncertain')
 
 def batch_status(reader,ch,v):
-    doc=reader.broker.art_queue.ledger.read()[0];usage=doc.get('cloudflare_image_usage',{});batch=usage.get('batch',{})
-    if batch.get('chapter')!=ch or batch.get('version')!=v:return {'state':'not_granted'}
-    row=doc.get('art_jobs',{}).get(f'{ch}:{v}',{})
-    if row.get('art_revision')!=batch.get('art_revision') or reader.archive.center()!=batch.get('center'):return {'state':'scope_changed'}
-    return {'state':batch['status'],'reason':batch.get('reason'),'done':row.get('done',0),'total':batch['total'],'reserved_neurons':usage.get('days',{}).get(batch['day'],0),'effective_reserved_neurons':effective_spend(usage,batch['day'],batch['budget']),'budget':batch['budget'],'utc_day':batch['day'],'active_request':provider_active(usage),'active_count':int(bool(usage.get('active')))+len(active_runs(usage)),'parallelism':batch.get('parallelism',1),'provider_held':bool(usage.get('hold')),'qa_required':True}
+    q=reader.broker.art_queue
+    def uncertain(reason):return {'state':'unverified','reason':reason,'active_request':None,'active_count':None,'provider_held':None,'qa_required':True}
+    # MetadataDrive verifies the ETag before and after download. Serialize
+    # local readback with the same ledger lock used for QA/candidate CAS;
+    # external/process races still fail closed, never imply an idle provider.
+    try:
+        with q.ledger.lock:doc=q.ledger.read()[0]
+    except (ArchiveError,OSError,ValueError,KeyError,TypeError):return uncertain('cf_status_ledger_unverified')
+    try:
+        usage=doc.get('cloudflare_image_usage',{});batch=usage.get('batch',{})
+        if batch.get('chapter')!=ch or batch.get('version')!=v:return {'state':'not_granted'}
+        row=doc.get('art_jobs',{}).get(f'{ch}:{v}',{})
+        if row.get('art_revision')!=batch.get('art_revision') or reader.archive.center()!=batch.get('center'):return {'state':'scope_changed'}
+        active=provider_active(usage);count=int(bool(usage.get('active')))+len(active_runs(usage))
+        return {'state':batch['status'],'reason':batch.get('reason'),'done':row.get('done',0),'total':batch['total'],'reserved_neurons':usage.get('days',{}).get(batch['day'],0),'effective_reserved_neurons':effective_spend(usage,batch['day'],batch['budget']),'budget':batch['budget'],'utc_day':batch['day'],'active_request':active,'active_count':count,'parallelism':batch.get('parallelism',1),'provider_held':bool(usage.get('hold')),'qa_required':True}
+    except (Held,ArchiveError,OSError,ValueError,KeyError,TypeError):return uncertain('cf_status_state_unverified')
+
 
 def account_usage_snapshot(config,*,clock=time.time,post=None):
     """Read-only official GraphQL daily account totals, no inference or token logs.
