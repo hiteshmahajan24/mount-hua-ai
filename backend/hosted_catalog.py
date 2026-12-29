@@ -48,6 +48,12 @@ def validate_progress(doc):
         if any(not isinstance(row[k],(int,float)) or isinstance(row[k],bool) or not math.isfinite(row[k]) or row[k]<0 for k in ('seconds','updated')):raise ArchiveError('Invalid saved progress value')
     return doc
 
+class MetadataReadChanged(ArchiveError):
+    """Read-only ETag changed before any write; safe to re-read scoped metadata."""
+
+class MetadataPreconditionConflict(ArchiveError):
+    """Formal HTTP 412: conditional write rejected, no mutation occurred."""
+
 class MetadataDrive:
     """Read and conditionally update only preconfigured private metadata objects."""
     def __init__(self,backend):self.backend=backend
@@ -68,12 +74,13 @@ class MetadataDrive:
             for chunk in r.iter_content(65536):
                 data.extend(chunk)
                 if len(data)>LIMIT+64:raise ArchiveError('Durable metadata too large')
-        if self._revision(object_id)!=tag:raise ArchiveError('Private metadata changed during download; retry')
+        if self._revision(object_id)!=tag:raise MetadataReadChanged('Private metadata changed during download; retry')
         return bytes(data),tag
     def replace(self,object_id,data,etag):
         if not isinstance(etag,str) or not etag.startswith('"') or not etag.endswith('"') or len(etag)>512:raise ArchiveError('Conditional metadata revision unavailable; no overwrite')
         object_id=_id(object_id);self.backend.verify_folder();self.backend.verify_object(object_id)
         with self.backend._request('PUT','https://www.googleapis.com/upload/drive/v2/files/'+object_id,params={'uploadType':'media'},data=data,headers={'Content-Type':'application/octet-stream','If-Match':etag}) as r:
+            if r.status_code==412:raise MetadataPreconditionConflict('Conditional metadata revision conflict; no write applied')
             if r.status_code not in {200,201}:raise ArchiveError('Durable metadata revision was not saved')
 
 class DurableCatalog:

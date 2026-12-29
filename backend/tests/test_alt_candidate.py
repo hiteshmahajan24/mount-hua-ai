@@ -78,6 +78,66 @@ class AlternateTests(TestVisualQA):
   self.assertEqual(self.client.get('/visual-review.css').status_code,200)
   self.assertEqual(self.client.get(f'/alternate-review/{C}/{V}/scene-999').status_code,409)
   self.archive.focus=310;self.assertEqual(self.client.get(page).status_code,409)
+ def prepare_partial_receipt_test(self):
+  from hosted_visual_qa import partial_snapshot
+  index=self.worker.inputs.read('visual-inputs-v1','fixture-index');ref=self.worker.inputs._reference('char_a',{})
+  index['refs']['char_a'].update(revision='b'*32,id='fixture-ref',sha256=digest(ref))
+  self.login_alt()
+  self.assertEqual(self.client.post(self.alt+'scene-001/candidate',json=self.payload(1,self.get_context(1)),headers=self.headers).status_code,200)
+  _,_,row,fp,d,refs,b=partial_snapshot(self.reader,C,V,'scene-001')
+  api=f'/api/art/{C}/{V}/review-scene/scene-001'
+  body={'candidate':fp,'scene':'scene-001','image_sha256':d['image']['sha256'],'decision':'reject','checks':list(CHECKS)[:3],'note':'Actual synthetic fixture has a specifically inspected costume defect.'}
+  return api,body
+ def test_three_and_four_checks_rejection_is_valid_and_diagnostic_categories_are_fixed(self):
+  from hosted_visual_qa import partial_snapshot
+  api,body=self.prepare_partial_receipt_test()
+  stale=self.client.post(api,json={**body,'image_sha256':'b'*64},headers=self.headers);self.assertEqual(stale.status_code,409);self.assertEqual(stale.json()['category'],'invalid_review_attestation')
+  short=self.client.post(api,json={**body,'note':'x'},headers=self.headers);self.assertEqual(short.status_code,409);self.assertEqual(short.json()['category'],'invalid_review_checks_or_note')
+  r=self.client.post(api,json=body,headers=self.headers);self.assertEqual(r.status_code,200,r.text);self.assertEqual(r.json()['decision'],'reject');self.assertEqual(r.json()['image_sha256'],body['image_sha256']);self.assertRegex(r.json()['receipt_sha256'],'^[0-9a-f]{64}$')
+  again=self.client.post(api,json=body,headers=self.headers);self.assertEqual(again.status_code,409);self.assertEqual(again.json()['state'],'check_receipt')
+  self.assertEqual(self.client.post(self.alt+'scene-002/candidate',json=self.payload(2,self.get_context(2)),headers=self.headers).status_code,200)
+  _,_,row,fp,d,refs,b=partial_snapshot(self.reader,C,V,'scene-002')
+  second=f'/api/art/{C}/{V}/review-scene/scene-002'
+  r=self.client.post(second,json={**body,'candidate':fp,'scene':'scene-002','image_sha256':d['image']['sha256'],'checks':list(CHECKS)[:4]},headers=self.headers)
+  self.assertEqual(r.status_code,200,r.text);self.assertEqual(self.client.get(second+'/receipt').json()['receipt']['checks'],sorted(CHECKS[:4]))
+ def test_known_prewrite_read_drift_and_http412_recheck_exact_receipt(self):
+  from hosted_catalog import MetadataReadChanged,MetadataPreconditionConflict,encode,decode
+  from unittest.mock import patch
+  api,body=self.prepare_partial_receipt_test();meta=self.q.ledger.transport
+  old_read=meta.read;old_replace=meta.replace;reads=[0];writes=[0]
+  def read(id):
+   reads[0]+=1
+   if reads[0]==1:raise MetadataReadChanged('synthetic read drift, no write')
+   return old_read(id)
+  def replace(id,data,tag):
+   writes[0]+=1
+   if writes[0]==1:
+    doc=decode('jobs',meta.doc,meta.key);doc['fixture_other_scene_progress']=True;meta.doc=encode('jobs',doc,meta.key);meta.rev+=1
+    raise MetadataPreconditionConflict('synthetic formal 412')
+   old_replace(id,data,tag)
+  with patch.object(meta,'read',side_effect=read),patch.object(meta,'replace',side_effect=replace):
+   r=self.client.post(api,json=body,headers=self.headers)
+  self.assertEqual(r.status_code,200,r.text);self.assertEqual(writes[0],2)
+  doc=self.q.ledger.read()[0];self.assertTrue(doc['fixture_other_scene_progress'])
+  self.assertEqual(doc['art_jobs'][f'{C}:{V}']['qa_scene_receipts']['scene-001']['decision'],'reject')
+ def test_ambiguous_write_never_replayed_and_authoritative_readback_resolves(self):
+  from unittest.mock import patch
+  api,body=self.prepare_partial_receipt_test();meta=self.q.ledger.transport;real=meta.replace;calls=[0]
+  def lost(id,data,tag):
+   calls[0]+=1;real(id,data,tag);raise OSError('sensitive transport detail fixture should not leak')
+  with patch.object(meta,'replace',side_effect=lost):
+   r=self.client.post(api,json=body,headers=self.headers)
+  self.assertEqual(r.status_code,409);self.assertEqual(r.json(),{'state':'unconfirmed','category':'metadata_write_unconfirmed','publication':False});self.assertEqual(calls[0],1)
+  self.assertEqual(self.client.get(api+'/receipt').json()['receipt']['decision'],'reject')
+ def test_successful_exact_receipt_readback_allows_unrelated_ledger_update(self):
+  from hosted_catalog import encode,decode
+  from unittest.mock import patch
+  api,body=self.prepare_partial_receipt_test();meta=self.q.ledger.transport;real=meta.replace
+  def unrelated(id,data,tag):
+   real(id,data,tag);doc=decode('jobs',meta.doc,meta.key);doc['fixture_parallel_sibling_done']=True;meta.doc=encode('jobs',doc,meta.key);meta.rev+=1
+  with patch.object(meta,'replace',side_effect=unrelated):r=self.client.post(api,json=body,headers=self.headers)
+  self.assertEqual(r.status_code,200,r.text);self.assertTrue(self.q.ledger.read()[0]['fixture_parallel_sibling_done'])
+  self.assertEqual(self.client.get(api+'/receipt').json()['receipt']['image_sha256'],body['image_sha256'])
  def test_partial_scene_review_during_generation_persists_into_complete_publish(self):
   from html.parser import HTMLParser
   from hosted_visual_qa import partial_snapshot

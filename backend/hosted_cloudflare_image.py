@@ -5,7 +5,7 @@ Model: https://developers.cloudflare.com/changelog/post/2026-01-15-flux-2-klein-
 Only a separately verified Workers Free account with dedicated usage and current
 UTC-day budget may be enabled. No AI Gateway credits, Workers Paid, or key rotation.
 """
-import base64, datetime, io, json, math, os, re, time, uuid, threading
+import base64, datetime, io, json, math, os, re, time, uuid, hmac, hashlib, threading
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import httpx
 from dataclasses import dataclass,field
@@ -183,7 +183,10 @@ def request(config,data,parts,*,post=None,clock=time.monotonic):
     try:
         with post(f'https://api.cloudflare.com/client/v4/accounts/{config.account}/ai/run/{MODEL}',headers={'Authorization':'Bearer '+config.token},files=files,follow_redirects=False,timeout=httpx.Timeout(45,connect=5),trust_env=False) as resp:
             status=resp.status_code
-            if status in (401,403):raise Held('cf_provider_denied')
+            if status==401:
+                if explicit_invalid_bearer_challenge(resp.headers.get('WWW-Authenticate','')):raise Held('cf_provider_invalid_token')
+                raise Held('cf_provider_unauthenticated_unverified')
+            if status==403:raise Held('cf_provider_denied')
             if status==429:raise Held('cf_provider_rate_limited')
             if status==503:raise Held('cf_provider_unavailable')
             if status!=200:raise Held('cf_provider_unverified')
@@ -231,6 +234,12 @@ def dispatch_stopped(reader,stop):
     shutdown=getattr(reader.broker,'stop_event',None)
     return stop is not None and stop.is_set() or shutdown is not None and shutdown.is_set()
 
+def credential_fingerprint(queue,config):
+    """Private keyed equality evidence only. Never expose in route/status/logs."""
+    key=queue.ledger.key
+    if not isinstance(key,bytes) or len(key)!=32:raise Held('cf_credential_evidence_unavailable')
+    return hmac.new(key,b'mount-hua-cloudflare-credential-v1\0'+config.token.encode(),hashlib.sha256).hexdigest()
+
 def reserve_scene(reader,ch,v,scene,body,*,config=None,clock=time.time,batch_claim=None,batch_runner=None,parallel=False,stop=None,_prepared=None,context_cache=None):
     """Prepare and CAS-charge one exact scene before any outbound inference."""
     if not isinstance(body,dict) or set(body)!={'confirm','context'} or body['confirm'] is not True:raise Held('cf_confirmation_required')
@@ -258,7 +267,7 @@ def reserve_scene(reader,ch,v,scene,body,*,config=None,clock=time.time,batch_cla
     # prompt identity or batch concurrency. No charge refund on uncertainty.
     identity=digest(canonical({'context':info['context'],'model':MODEL,'prompt_revision':PROMPT_REVISION,'prompt_sha256':digest(data['prompt'].encode()),'parts':reference_receipt(parts)}))
     account=digest(config.account.encode());run=uuid.uuid4().hex;today=day(now)
-    record={'status':'reserved','run':run,'day':today,'neurons':charge,'identity':identity,'chapter':ch,'version':v,'art_revision':row['art_revision'],'scene':scene,'model':MODEL,'references':reference_receipt(parts),'prompt_revision':PROMPT_REVISION,'prompt_sha256':digest(data['prompt'].encode()),'exact_visual_prompt':data['prompt'],'seed':spec['seed'],'at':now}
+    record={'status':'reserved','run':run,'day':today,'neurons':charge,'identity':identity,'chapter':ch,'version':v,'art_revision':row['art_revision'],'scene':scene,'model':MODEL,'references':reference_receipt(parts),'prompt_revision':PROMPT_REVISION,'prompt_sha256':digest(data['prompt'].encode()),'exact_visual_prompt':data['prompt'],'seed':spec['seed'],'at':now,'credential_fingerprint':credential_fingerprint(q,config)}
     if batch_claim is not None:record.update(batch_claim=batch_claim,batch_runner=batch_runner,parallel=parallel)
     def reserve(doc):
         from hosted_forward_owner_plan import forward_stage_busy,forward_approved_stage
@@ -323,7 +332,7 @@ def reserve_repair(reader,ch,v,scene,body,*,config=None,clock=time.time):
     if digest(canonical(w.inputs.read('visual-inputs-v1',w.inputs.index)))!=info.get('registry_sha256'):raise Held('cf_scope_changed')
     charge=reserve_neurons(parts);account=digest(config.account.encode());run=uuid.uuid4().hex;today=day(now);prior_hash=digest(canonical(previous_receipt))
     identity=digest(canonical({'context':info['context'],'model':MODEL,'repair_attempt':attempt,'rejected_image_sha256':body['image_sha256'],'rejected_review_sha256':body['review_sha256'],'prior_receipt_sha256':prior_hash,'prompt_sha256':digest(data['prompt'].encode()),'parts':reference_receipt(parts)}))
-    record={'status':'reserved','run':run,'day':today,'neurons':charge,'identity':identity,'chapter':ch,'version':v,'art_revision':row['art_revision'],'scene':scene,'model':MODEL,'references':reference_receipt(parts),'prompt_revision':PROMPT_REVISION,'prompt_sha256':digest(data['prompt'].encode()),'exact_visual_prompt':data['prompt'],'seed':spec['seed'],'at':now,'repair_attempt':attempt,'rejected_image_sha256':body['image_sha256'],'rejected_review_sha256':body['review_sha256'],'prior_receipt_sha256':prior_hash,'defect':body['defect'],'correction_sha256':digest(correction.encode())}
+    record={'status':'reserved','run':run,'day':today,'neurons':charge,'identity':identity,'chapter':ch,'version':v,'art_revision':row['art_revision'],'scene':scene,'model':MODEL,'references':reference_receipt(parts),'prompt_revision':PROMPT_REVISION,'prompt_sha256':digest(data['prompt'].encode()),'exact_visual_prompt':data['prompt'],'seed':spec['seed'],'at':now,'credential_fingerprint':credential_fingerprint(q,config),'repair_attempt':attempt,'rejected_image_sha256':body['image_sha256'],'rejected_review_sha256':body['review_sha256'],'prior_receipt_sha256':prior_hash,'defect':body['defect'],'correction_sha256':digest(correction.encode())}
     def op(doc):
         from hosted_forward_owner_plan import forward_stage_busy
         if forward_stage_busy(doc):raise Held('cf_forward_metadata_stage_active')
@@ -374,9 +383,10 @@ def finish_scene(reserved,status,code=None,media=None,*,clock=time.time):
         if media is not None:old['provider_media']=media
         if code:
             old['code']=code
+            if code=='cf_provider_invalid_token' and old.get('credential_fingerprint'):old.update(provider_http_status=401,provider_auth_error='invalid_token')
             # Preserve the first failure as the gate; later already-reserved
             # calls may finish independently but cannot replace/clear this hold.
-            usage.setdefault('hold',{'code':code,'at':clock()})
+            usage.setdefault('hold',{'code':code,'at':clock(),**({'failed_identity':reserved['identity'],'credential_fingerprint':old['credential_fingerprint'],'provider_http_status':401,'provider_auth_error':'invalid_token'} if code=='cf_provider_invalid_token' and old.get('credential_fingerprint') else {})})
         return True,None
     reserved['q'].ledger.mutate(op)
 
@@ -871,12 +881,12 @@ def diagnose_held_credential(reader,body,*,config=None,clock=time.time,get=None)
     if not isinstance(body,dict) or set(body)!={'confirm'} or body['confirm'] is not True:raise Held('cf_confirmation_required')
     config=config or Config.from_env(clock())
     if not config.valid(clock()) or not config.token.startswith('cfoat_'):raise Held('cf_credential_diagnostic_unavailable')
-    q=reader.broker.art_queue;account=digest(config.account.encode());receipt=uuid.uuid4().hex
+    q=reader.broker.art_queue;account=digest(config.account.encode());receipt=uuid.uuid4().hex;checked_fingerprint=credential_fingerprint(q,config)
     def op(doc):
         usage=doc.get('cloudflare_image_usage',{});hold=usage.get('hold',{});batch=usage.get('batch',{})
-        failures=[{'identity':a.get('identity'),'run':a.get('run'),'scene':a.get('scene'),'code':a.get('code')} for a in usage.get('attempts',{}).values() if a.get('status')=='failed' and a.get('code')=='cf_provider_denied']
-        if usage.get('account')!=account or hold.get('code')!='cf_provider_denied' or not failures or batch.get('status')!='paused' or provider_active(usage) or not idle(doc) or usage.get('credential_diagnostic'):raise Held('cf_credential_diagnostic_unavailable')
-        usage['credential_diagnostic']={'status':'reserved','receipt':receipt,'account':account,'model':MODEL,'hold':dict(hold),'failed_attempts_sha256':digest(canonical(failures)),'at':clock()}
+        failures=[{'identity':a.get('identity'),'run':a.get('run'),'scene':a.get('scene'),'code':a.get('code')} for a in usage.get('attempts',{}).values() if a.get('status')=='failed' and a.get('code') in ('cf_provider_denied','cf_provider_invalid_token','cf_provider_unauthenticated_unverified')]
+        if usage.get('account')!=account or hold.get('code') not in ('cf_provider_denied','cf_provider_invalid_token','cf_provider_unauthenticated_unverified') or not failures or batch.get('status')!='paused' or provider_active(usage) or not idle(doc) or usage.get('credential_diagnostic'):raise Held('cf_credential_diagnostic_unavailable')
+        usage['credential_diagnostic']={'status':'reserved','receipt':receipt,'account':account,'model':MODEL,'hold':dict(hold),'failed_attempts_sha256':digest(canonical(failures)),'checked_credential_fingerprint':checked_fingerprint,'at':clock()}
         return True,None
     q.ledger.mutate(op)
     result=model_catalog_credential_check(config,get=get)
@@ -892,5 +902,24 @@ def credential_diagnostic_status(reader):
     try:
         with q.ledger.lock:usage=q.ledger.read()[0].get('cloudflare_image_usage',{})
         d=usage.get('credential_diagnostic',{})
-        return {'state':d.get('status','not_attempted'),'http_status':d.get('http_status'),'category':d.get('category'),'generation_still_held':bool(usage.get('hold')),'resume_authorized':False,'eligible':usage.get('hold',{}).get('code')=='cf_provider_denied' and not d and not provider_active(usage) and usage.get('batch',{}).get('status')=='paused'}
+        return {'state':d.get('status','not_attempted'),'http_status':d.get('http_status'),'category':d.get('category'),'generation_still_held':bool(usage.get('hold')),'resume_authorized':False,'eligible':usage.get('hold',{}).get('code') in ('cf_provider_denied','cf_provider_invalid_token','cf_provider_unauthenticated_unverified') and not d and not provider_active(usage) and usage.get('batch',{}).get('status')=='paused'}
     except (ArchiveError,Held,ValueError,TypeError,KeyError,OSError):return {'state':'unverified','eligible':False,'resume_authorized':False}
+
+def credential_expiry_recovery_evidence(doc,*,account,new_fingerprint,replacement_readback,same_account_refresh_confirmed):
+    """Pure prospective eligibility only; no hold reset, no retry or credential use.
+    The historical merged denial receipt is deliberately ineligible.
+    """
+    usage=doc.get('cloudflare_image_usage',{});hold=usage.get('hold',{});diag=usage.get('credential_diagnostic',{});batch=usage.get('batch',{})
+    if same_account_refresh_confirmed is not True or usage.get('account')!=account or hold.get('code')!='cf_provider_invalid_token' or hold.get('provider_http_status')!=401 or hold.get('provider_auth_error')!='invalid_token' or not isinstance(new_fingerprint,str) or not re.fullmatch('[0-9a-f]{64}',new_fingerprint) or provider_active(usage) or batch.get('status')!='paused' or usage.get('credential_expiry_recovery') or replacement_readback!={'http_status':200,'category':'cf_credential_model_catalog_read_ok'}:raise Held('cf_expiry_recovery_unproven')
+    ident=hold.get('failed_identity');prior=usage.get('attempts',{}).get(ident,{})
+    failed=[a for a in usage.get('attempts',{}).values() if a.get('status')!='complete']
+    oldfp=prior.get('credential_fingerprint')
+    if len(failed)!=1 or failed[0]!=prior or not isinstance(oldfp,str) or not re.fullmatch('[0-9a-f]{64}',oldfp) or hmac.compare_digest(oldfp,new_fingerprint) or prior.get('status')!='failed' or prior.get('code')!='cf_provider_invalid_token' or prior.get('provider_http_status')!=401 or prior.get('provider_auth_error')!='invalid_token' or hold.get('credential_fingerprint')!=oldfp or prior.get('repair_attempt') or prior.get('model')!=MODEL:raise Held('cf_expiry_recovery_unproven')
+    expected_failures=[{'identity':prior.get('identity'),'run':prior.get('run'),'scene':prior.get('scene'),'code':prior.get('code')}]
+    if diag.get('status')!='complete' or diag.get('account')!=account or diag.get('hold')!=hold or diag.get('http_status')!=401 or diag.get('category')!='cf_credential_invalid_token' or diag.get('checked_credential_fingerprint')!=oldfp or diag.get('failed_attempts_sha256')!=digest(canonical(expected_failures)):raise Held('cf_expiry_recovery_unproven')
+    row=doc.get('art_jobs',{}).get(f"{prior.get('chapter')}:{prior.get('version')}",{})
+    untouched_failed=row.get('state')=='failed' and row.get('phase')=='candidate_retry_required' and row.get('done')==0 and not row.get('candidate_batches') and not row.get('claim') and row.get('owner_plan_import',{}).get('state')=='complete' and row.get('owner_plan_import',{}).get('scene_review_policy')=='all_grounded_scene_changes_v1'
+    if prior.get('chapter')!=296 or batch.get('chapter')!=prior.get('chapter') or batch.get('version')!=prior.get('version') or batch.get('art_revision')!=prior.get('art_revision') or row.get('art_revision')!=prior.get('art_revision') or row.get('candidate_upload') or row.get('repair_pending') or not idle(doc) or not quota_hold(doc) or (row.get('state')!='queued' and not untouched_failed):raise Held('cf_expiry_recovery_unproven')
+    match=re.fullmatch('scene-([0-9]{3})',prior.get('scene',''))
+    if not match or any(r.get('start')==int(match[1])-1 for r in row.get('candidate_batches',[])):raise Held('cf_expiry_recovery_unproven')
+    return {'state':'exact_expiry_evidence_verified_for_review','chapter':prior['chapter'],'scene':prior['scene'],'failed_identity':ident,'inference_retry_authorized':False,'generation_still_held':True}
