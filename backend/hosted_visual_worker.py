@@ -198,6 +198,17 @@ class ApprovedInputs:
             blob,_=self.metadata.read(_id(self.index));index=decode('visual-inputs-v1',blob,self.key)
             return isinstance(index,dict) and index.get('schema')==1 and isinstance(index.get('plans',{}),dict) and isinstance(index.get('refs'),dict) and any(isinstance(v,dict) and v.get('approved') is True and v.get('original') is True for v in index['refs'].values()) and not index.get('plans',{}).get(f'{ch}:{version}')
         except Exception:return False
+    def _owner_cue_blob(self,ch,version,row):
+        from hosted_story_art import parse_final_cues,MAX_CUE_BYTES
+        current=self.store.catalog()['chapters'].get(str(ch),{})
+        if current.get('version')!=version or current.get('archive',{}).get('state')!='verified':raise OwnerContextIssue('owner_context_archive_not_verified')
+        atomic(self.archive._record(ch,version),current['archive'])
+        with self.archive.lease(ch,version) as folder:
+            with (folder/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
+        if digest(blob)!=row['cue_hash']:raise OwnerContextIssue('owner_context_cue_hash_mismatch')
+        count=len(parse_final_cues(blob))
+        if 'cue_count' in row and (type(row['cue_count']) is not int or row['cue_count']!=count):raise OwnerContextIssue('owner_context_cue_count_mismatch')
+        return blob,count
     def owner_import_context(self,ch,version,center,*,write_required=True):
         if not self.model_valid:raise OwnerContextIssue('owner_context_model_pins_invalid')
         if not self.index or self.queue is None:raise OwnerContextIssue('owner_context_registry_unconfigured')
@@ -208,6 +219,9 @@ class ApprovedInputs:
         try:doc=self.queue.ledger.read()[0];row=doc.get('art_jobs',{}).get(f'{ch}:{version}')
         except Exception:raise OwnerContextIssue('owner_context_ledger_unavailable') from None
         if not row:raise OwnerContextIssue('owner_context_exact_job_missing')
+        if not isinstance(row.get('cue_hash'),str) or not re.fullmatch('[0-9a-f]{64}',row['cue_hash']):raise OwnerContextIssue('owner_context_cue_hash_missing_or_invalid')
+        if not isinstance(row.get('art_revision'),str) or not re.fullmatch('[0-9a-f]{32}',row['art_revision']):raise OwnerContextIssue('owner_context_art_revision_missing_or_invalid')
+        if 'cue_count' in row and (type(row['cue_count']) is not int or not 1<=row['cue_count']<=10000):raise OwnerContextIssue('owner_context_cue_count_invalid')
         try:eligible=self.queue.eligible(row)
         except Exception:raise OwnerContextIssue('owner_context_window_unavailable') from None
         if not eligible:raise OwnerContextIssue('owner_context_outside_work_window')
@@ -227,36 +241,35 @@ class ApprovedInputs:
         try:conditions=self.queue.owner_import_conditions(ch,version,center,doc)
         except Exception:conditions={'write_conditions_available':False}
         conditions.update(no_indexed_plan=f'{ch}:{version}' not in index.get('plans',{}),approved_references_present=bool(allowed))
+        legacy_count='cue_count' not in row
+        if legacy_count:
+            # Legacy 3532da3 art rows did not store cue_count. Derive only from its
+            # immutable cue hash and the verified exact audio archive, no ledger write here.
+            try:_,count=self._owner_cue_blob(ch,version,row)
+            except OwnerContextIssue:raise
+            except Exception:raise OwnerContextIssue('owner_context_verified_cues_unavailable') from None
+            row={**row,'cue_count':count}
+        try:registry_hash=digest(canonical(index['refs']))
+        except Exception:raise OwnerContextIssue('owner_context_registry_hash_invalid') from None
         eligible=all(conditions.values())
         if write_required and not eligible:raise ArtError('Owner import unavailable')
-        public={'chapter':ch,'version':version,'center':center,'cue_hash':row['cue_hash'],'art_revision':row['art_revision'],'registry_sha256':digest(canonical(index['refs'])),'cue_count':row['cue_count'],'approved_character_ids':allowed,'approved_references':[{'id':name,'title':name.replace('_',' ').replace('-',' ')} for name in allowed],'verified_cue_path':f'/api/art/{ch}/{version}/owner-plan-cues?center={center}','write_eligible':eligible,'write_conditions':conditions,'registry_plans_map_present':'plans' in index}
+        public={'chapter':ch,'version':version,'center':center,'cue_hash':row['cue_hash'],'art_revision':row['art_revision'],'registry_sha256':registry_hash,'cue_count':row['cue_count'],'legacy_cue_count_derived':legacy_count,'approved_character_ids':allowed,'approved_references':[{'id':name,'title':name.replace('_',' ').replace('-',' ')} for name in allowed],'verified_cue_path':f'/api/art/{ch}/{version}/owner-plan-cues?center={center}','write_eligible':eligible,'write_conditions':conditions,'registry_plans_map_present':'plans' in index}
         return row,index,tag,public
     def owner_verified_cues(self,ch,version,center):
-        from hosted_story_art import parse_final_cues,MAX_CUE_BYTES
         row,_,_,_=self.owner_import_context(ch,version,center,write_required=False)
-        current=self.store.catalog()['chapters'].get(str(ch),{})
-        if current.get('version')!=version or current.get('archive',{}).get('state')!='verified':raise InputsNotReady('visual_audio_revision_invalid')
-        atomic(self.archive._record(ch,version),current['archive'])
-        with self.archive.lease(ch,version) as folder:
-            with (folder/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
-        if digest(blob)!=row['cue_hash'] or len(parse_final_cues(blob))!=row['cue_count']:raise InputsNotReady('visual_audio_revision_invalid')
+        blob,_=self._owner_cue_blob(ch,version,row)
         return blob
     def import_owner_plan(self,ch,version,body):
         from hosted_visual_planner import validate_import_decisions,PLANNER_PROTOCOL_REVISION
         from hosted_story_art import parse_final_cues,MAX_CUE_BYTES
         row,index,tag,context=self.owner_import_context(ch,version,body['center'])
         if any(body[k]!=context[k] for k in ('cue_hash','art_revision','registry_sha256')) or body['planner_revision']!=PLANNER_PROTOCOL_REVISION:raise ArtError('Owner import identity mismatch')
-        current=self.store.catalog()['chapters'].get(str(ch),{})
-        if current.get('version')!=version or current.get('archive',{}).get('state')!='verified':raise InputsNotReady('visual_audio_revision_invalid')
-        atomic(self.archive._record(ch,version),current['archive'])
-        with self.archive.lease(ch,version) as folder:
-            with (folder/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
-        if digest(blob)!=row['cue_hash'] or len(parse_final_cues(blob))!=row['cue_count']:raise InputsNotReady('visual_audio_revision_invalid')
+        blob,verified_count=self._owner_cue_blob(ch,version,row)
         self._preflight_references(index)
         beats=validate_import_decisions(body['decisions'],json.loads(blob),index)
         plan={'approved':True,'chapter':ch,'version':version,'cue_hash':row['cue_hash'],'art_revision':row['art_revision'],'beats':beats,'origin':'owner_grounding_reviewed_visual_draft'}
         plan_hash=digest(canonical(plan))
-        if not self.queue.reserve_owner_plan_import(row,body['center'],plan_hash):raise ArtError('Owner import unavailable')
+        if not self.queue.reserve_owner_plan_import(row,body['center'],plan_hash,verified_cue_count=verified_count):raise ArtError('Owner import unavailable')
         try:
             oid=self.backend.reserve()
             with tempfile.TemporaryDirectory(prefix='mh-owner-visual-plan-') as temp:

@@ -282,10 +282,12 @@ class ArtQueue:
     def owner_import_row(self,ch,version,center,doc):
         if not all(self.owner_import_conditions(ch,version,center,doc).values()):return None
         return _jobs(doc).get(_key(ch,version,explicit=True))
-    def reserve_owner_plan_import(self,row,center,plan_hash):
+    def reserve_owner_plan_import(self,row,center,plan_hash,*,verified_cue_count):
         def op(doc):
             old=self.owner_import_row(row['chapter'],row['version'],center,doc)
-            if not old or any(old[k]!=row[k] for k in ('job','art_revision','cue_hash')):return False,False
+            if not old or any(old[k]!=row[k] for k in ('job','art_revision','cue_hash')) or type(verified_cue_count) is not int or not 1<=verified_cue_count<=301 or row.get('cue_count')!=verified_cue_count or ('cue_count' in old and (type(old['cue_count']) is not int or old['cue_count']!=verified_cue_count)):return False,False
+            # Only the verified import path may fill the missing legacy metadata field.
+            old.setdefault('cue_count',verified_cue_count)
             old['owner_plan_import']={'state':'reserved','center':center,'plan_sha256':plan_hash,'prior_error':'planner_provider_503','prior_groq_error':'groq_provider_denied','at':self.clock()}
             return True,True
         return self.ledger.mutate(op)

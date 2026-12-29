@@ -52,6 +52,12 @@ class OwnerPlanImportTests(unittest.TestCase):
   self.login();self.archive.center=lambda:294;r=self.client.get(self.path+'-context?center=295');self.assertEqual(r.status_code,409);self.assertEqual(r.json()['detail'],'owner_context_focus_mismatch')
   self.archive.center=lambda:295;body=self.body();self.q.approved_art=lambda:(_ for _ in ()).throw(ArchiveError('unavailable approved metadata'))
   r=self.client.get(self.path+'-context?center=295');self.assertEqual(r.status_code,200);self.assertFalse(r.json()['write_eligible']);self.assertFalse(r.json()['write_conditions']['no_approved_art']);self.assertEqual(self.client.post(self.path,json=body,headers=self.headers).status_code,409)
+ def test_legacy_enqueue_missing_cue_count_derives_from_exact_archive_and_only_cas_fills_on_import(self):
+  # Historical 3532da3 row shape: hash/revision present, no cue_count.
+  self.ledger.mutate(lambda d:(d['art_jobs'][self.key].pop('cue_count') is not None,None));self.login();r=self.client.get(self.path+'-context?center=295');self.assertEqual(r.status_code,200,r.text);ctx=r.json();self.assertEqual(ctx['cue_count'],len(self.rows));self.assertTrue(ctx['legacy_cue_count_derived']);self.assertNotIn('cue_count',self.ledger.read()[0]['art_jobs'][self.key]);self.assertEqual(self.client.get(ctx['verified_cue_path']).content,self.blob);body=self.body();self.assertEqual(self.client.post(self.path,json=body,headers=self.headers).status_code,202);row=self.ledger.read()[0]['art_jobs'][self.key];self.assertEqual(row['cue_count'],len(self.rows));self.assertEqual(row['planner_attempt_count'],4);self.assertEqual(row['groq_visual']['failure_code'],'groq_provider_denied')
+ def test_missing_hash_or_revision_never_invented(self):
+  self.login();self.ledger.mutate(lambda d:(d['art_jobs'][self.key].pop('cue_hash') is not None,None));r=self.client.get(self.path+'-context?center=295');self.assertEqual(r.status_code,409);self.assertEqual(r.json()['detail'],'owner_context_cue_hash_missing_or_invalid')
+  self.setUp();self.login();self.ledger.mutate(lambda d:(d['art_jobs'][self.key].pop('art_revision') is not None,None));r=self.client.get(self.path+'-context?center=295');self.assertEqual(r.status_code,409);self.assertEqual(r.json()['detail'],'owner_context_art_revision_missing_or_invalid')
  def test_failed_storage_is_one_shot_and_no_index_overwrite(self):
   body=self.body();self.login()
   with patch.object(self.objects,'replace',side_effect=RuntimeError('CAS conflict')):
