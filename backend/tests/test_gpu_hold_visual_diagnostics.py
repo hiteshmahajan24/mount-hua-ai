@@ -83,7 +83,7 @@ class DiagnosticsTests(unittest.TestCase):
   meta=ArtMeta();q=ArtQueue(JobLedger(meta,meta.key,'jobs-id'),ArtStore());q.enqueue(296,'a'*32,json.dumps([{'start':i,'end':i+.8} for i in range(2)]).encode())
   class Refused(Session):
    def start(self,refs):raise RuntimeError('Colab allocation FAILED_PRECONDITION QUOTA_EXCEEDED_USAGE_TIME')
-  with patch.object(q,'claim_free_colab',side_effect=lambda job:q.claim(free_confirmed=True,idle_confirmed=True,job=job)):
+  with patch.object(q,'claim_free_colab',side_effect=lambda job,expected_revision=None:q.claim(free_confirmed=True,idle_confirmed=True,job=job,expected_revision=expected_revision)):
    self.assertTrue(VisualWorker(q,Input(),Backend(),Refused,{}).run_one())
   hold=gpu_hold(q.ledger.read()[0]);self.assertEqual(hold['provider_reason'],'QUOTA_EXCEEDED_USAGE_TIME');self.assertEqual(q.status(296,'a'*32)['state'],'failed')
  def test_visual_cleanup_unknown_retains_running_claim(self):
@@ -91,6 +91,6 @@ class DiagnosticsTests(unittest.TestCase):
   class Uncertain(Session):
    def start(self,refs):raise RuntimeError('Colab allocation REQUEST_UNCERTAIN')
    def close(self):return False
-  with patch.object(q,'claim_free_colab',side_effect=lambda job:q.claim(free_confirmed=True,idle_confirmed=True,job=job)):
+  with patch.object(q,'claim_free_colab',side_effect=lambda job,expected_revision=None:q.claim(free_confirmed=True,idle_confirmed=True,job=job,expected_revision=expected_revision)):
    self.assertTrue(VisualWorker(q,Input(),Backend(),Uncertain,{}).run_one())
   hold=gpu_hold(q.ledger.read()[0]);self.assertEqual(hold['code'],'runtime_cleanup_unconfirmed');self.assertEqual(hold['provider_status'],'REQUEST_UNCERTAIN');self.assertEqual(q.status(296,'a'*32)['state'],'running')

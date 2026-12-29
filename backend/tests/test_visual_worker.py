@@ -32,7 +32,7 @@ class TestVisualWorker(unittest.TestCase):
  def setUp(self):
   m=Meta();l=JobLedger(m,m.key,'jobs-id');self.q=ArtQueue(l,Store());self.row=self.q.enqueue(296,'a'*32,json.dumps([{'start':i,'end':i+.8} for i in range(2)]).encode());self.backend=Backend();self.storage=CandidateStore(self.backend,m.key)
  def test_durable_candidate_review_state(self):
-  with patch.object(self.q,'claim_free_colab',side_effect=lambda job:self.q.claim(free_confirmed=True,idle_confirmed=True,job=job)):
+  with patch.object(self.q,'claim_free_colab',side_effect=lambda job,expected_revision=None:self.q.claim(free_confirmed=True,idle_confirmed=True,job=job,expected_revision=expected_revision)):
    w=VisualWorker(self.q,Input(),self.storage,Session,{})
    self.assertTrue(w.run_one())
   row=self.q.ledger.read()[0]['art_jobs']['296:'+'a'*32]

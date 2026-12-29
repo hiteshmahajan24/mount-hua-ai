@@ -1,5 +1,5 @@
 """Private approved visual inputs and durable candidate orchestration, never publication."""
-import hashlib, io, json, os, re, tempfile, time, zipfile, math, logging
+import hashlib, io, json, os, re, tempfile, time, zipfile, math, logging, uuid
 from pathlib import Path
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from hosted_catalog import decode,encode
@@ -253,7 +253,7 @@ class ApprovedInputs:
         except Exception:raise OwnerContextIssue('owner_context_registry_hash_invalid') from None
         eligible=all(conditions.values())
         if write_required and not eligible:raise ArtError('Owner import unavailable')
-        public={'chapter':ch,'version':version,'center':center,'cue_hash':row['cue_hash'],'art_revision':row['art_revision'],'registry_sha256':registry_hash,'cue_count':row['cue_count'],'legacy_cue_count_derived':legacy_count,'approved_character_ids':allowed,'approved_references':[{'id':name,'title':name.replace('_',' ').replace('-',' ')} for name in allowed],'verified_cue_path':f'/api/art/{ch}/{version}/owner-plan-cues?center={center}','write_eligible':eligible,'write_conditions':conditions,'registry_plans_map_present':'plans' in index}
+        public={'chapter':ch,'version':version,'center':center,'cue_hash':row['cue_hash'],'art_revision':row['art_revision'],'registry_sha256':registry_hash,'cue_count':row['cue_count'],'legacy_cue_count_derived':legacy_count,'approved_character_ids':allowed,'approved_references':[{'id':name,'title':name.replace('_',' ').replace('-',' ')} for name in allowed],'verified_cue_path':f'/api/art/{ch}/{version}/owner-plan-cues?center={center}','write_eligible':eligible,'write_conditions':conditions,'registry_plans_map_present':'plans' in index,'old_plan_sha256':row.get('owner_plan_import',{}).get('plan_sha256'),'supersession_state':row.get('owner_plan_supersession',{}).get('status'),'supersession_mode':self.queue._supersession_mode(doc,row)}
         return row,index,tag,public
     def owner_verified_cues(self,ch,version,center):
         row,_,_,_=self.owner_import_context(ch,version,center,write_required=False)
@@ -285,7 +285,40 @@ class ApprovedInputs:
             except Exception:pass
             raise InputsNotReady('visual_plan_storage_failure') from None
         return {'state':'validated_draft_imported','chapter':ch,'version':version,'artwork_approved':False,'provider_attempt_count':4}
+    def supersede_owner_plan(self,ch,version,body):
+        from hosted_visual_planner import validate_import_decisions,PLANNER_PROTOCOL_REVISION
+        from hosted_semantic_art import semantic_scenes
+        from hosted_story_art import parse_final_cues
+        row,index,tag,context=self.owner_import_context(ch,version,body['center'],write_required=False)
+        if any(body[k]!=context[k] for k in ('cue_hash','art_revision','registry_sha256')) or body['planner_revision']!=PLANNER_PROTOCOL_REVISION or body['old_plan_sha256']!=context['old_plan_sha256'] or row.get('owner_plan_supersession',{}).get('status')!='held':raise ArtError('Owner supersession identity not confirmed')
+        key=f'{ch}:{version}';old_oid=index.get('plans',{}).get(key)
+        old_plan=self.read('visual-plan-v1',old_oid)
+        if not isinstance(old_plan,dict) or old_plan.get('origin')!='owner_grounding_reviewed_visual_draft' or digest(canonical(old_plan))!=body['old_plan_sha256'] or old_plan.get('art_revision')!=row['art_revision'] or old_plan.get('cue_hash')!=row['cue_hash'] or old_plan.get('version')!=version or old_plan.get('chapter')!=ch:raise ArtError('Original owner draft not verified')
+        blob,_=self._owner_cue_blob(ch,version,row);cue_ids=[c['id'] for c in parse_final_cues(blob)];self._preflight_references(index)
+        beats=validate_import_decisions(body['decisions'],json.loads(blob),index)
+        old_count=len(semantic_scenes(cue_ids,old_plan['beats']));new_count=len(semantic_scenes(cue_ids,beats))
+        # This particular supersession is the owner's explicit correction of incomplete coverage.
+        # The number comes from actual semantic changes, never a desired image target.
+        if new_count<=old_count:raise ArtError('Expanded scene coverage not established')
+        revision=uuid.uuid4().hex;plan={'approved':True,'chapter':ch,'version':version,'cue_hash':row['cue_hash'],'art_revision':revision,'beats':beats,'origin':'owner_grounding_reviewed_visual_draft','scene_review_policy':'all_grounded_scene_changes_v1'};plan_hash=digest(canonical(plan))
+        if not self.queue.reserve_owner_supersession(row,body['center'],body['old_plan_sha256'],old_oid,plan_hash,revision,old_count,new_count):raise ArtError('Owner supersession unavailable')
+        try:
+            oid=self.backend.reserve()
+            with tempfile.TemporaryDirectory(prefix='mh-owner-superseding-plan-') as temp:
+                p=Path(temp)/'plan.enc';p.write_bytes(encode('visual-plan-v1',plan,self.key));self.backend.put(oid,p)
+            if self.read('visual-plan-v1',oid)!=plan:raise ArtError('New owner draft readback failure')
+            # Check original plan pointer with the exact registry revision acquired on read.
+            index['plans'][key]=oid;self.metadata.replace(self.index,encode('visual-inputs-v1',index,self.key),tag)
+            if self.read('visual-inputs-v1',self.index)!=index:raise ArtError('New owner draft index readback failure')
+            if not self.queue.finish_owner_supersession(row,body['center'],body['old_plan_sha256'],plan_hash,revision,complete=True):raise ArtError('Owner supersession ledger readback failure')
+        except Exception:
+            try:self.queue.finish_owner_supersession(row,body['center'],body['old_plan_sha256'],plan_hash,revision,complete=False)
+            except Exception:pass
+            raise InputsNotReady('visual_plan_storage_failure') from None
+        return {'state':'reviewed_draft_superseded','chapter':ch,'version':version,'old_scene_count':old_count,'new_scene_count':new_count,'artwork_approved':False,'generation_still_held':row.get('state')=='failed'}
     def prepare(self,row):
+        from hosted_art_queue import owner_review_hold
+        if owner_review_hold(row):raise GroqDeferred()
         if not self.model_valid:raise InputsNotReady('visual_model_revision_invalid')
         if not self.index:raise InputsNotReady('visual_index_missing')
         try:_id(self.index)
@@ -465,7 +498,7 @@ class VisualWorker:
             row=self.queue.bind_semantic(row,timings) if not row.get('semantic_bound') else row
             if not row:continue
             self.queue.wait_for_inputs(row,'waiting_free_gpu')
-            claim=self.queue.claim_free_colab(job=row['job'])
+            claim=self.queue.claim_free_colab(job=row['job'],expected_revision=row['art_revision'])
             if not claim:self.queue.wait_for_inputs(row,'waiting_free_gpu');return False
             row=claim;session=None;failed=False;startup=0.;allocation_pending=False
             try:

@@ -9,7 +9,7 @@ import json
 import math
 import re
 
-DEFAULT_SCENE_COUNT = 11  # The requested 10–12 artwork range; caller may choose another count.
+DEFAULT_SCENE_COUNT = 11  # Legacy timing-only draft helper, never the production semantic image count.
 MAX_CUE_BYTES = 2 * 1024 * 1024
 MAX_IMAGE_BYTES = 16 * 1024 * 1024  # Untrusted-response safety bound, not a storage quota.
 

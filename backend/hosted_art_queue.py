@@ -30,6 +30,15 @@ def _jobs(doc):
 def active_art(doc):
     return any(r.get('state')=='running' for r in _jobs(doc).values())
 
+def owner_review_hold(row):
+    """User's revised scene-coverage policy applies only to the untouched 296 owner draft.
+    Do not interrupt active or already generated candidates; those must be separately reviewed.
+    """
+    supersession=row.get('owner_plan_supersession',{})
+    if supersession.get('status') in ('held','reserved','storage_uncertain'):return True
+    receipt=row.get('owner_plan_import',{})
+    return row.get('chapter')==296 and row.get('state')=='queued' and row.get('done')==0 and not row.get('candidate_batches') and not row.get('candidate_plan_hash') and receipt.get('state')=='complete' and receipt.get('prior_error')=='planner_provider_503' and receipt.get('prior_groq_error')=='groq_provider_denied' and receipt.get('scene_review_policy')!='all_grounded_scene_changes_v1'
+
 def has_ready_earlier_art(doc, before_chapter, eligible=None):
     """True when an earlier chapter already has verified audio and a runnable queued art job.
     Prevents jumping ahead to chapter N+1 audio before chapter N's images finish.
@@ -39,9 +48,7 @@ def has_ready_earlier_art(doc, before_chapter, eligible=None):
     return any(
         r.get('state')=='queued'
         and (eligible is None or eligible(r))
-        and r.get('scene_mode')!='pending_semantic'
-        and r.get('phase') not in ('waiting_approved_visual_inputs','waiting_approved_references')
-        and int(r.get('total',0))>0
+        and (owner_review_hold(r) or (r.get('scene_mode')!='pending_semantic' and r.get('phase') not in ('waiting_approved_visual_inputs','waiting_approved_references') and int(r.get('total',0))>0))
         and int(r.get('chapter',999999))<int(before_chapter)
         for r in _jobs(doc).values()
     )
@@ -127,17 +134,19 @@ class ArtQueue:
     def pending(self):
         doc=self.ledger.read()[0]
         if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return []
-        if not any(r.get('state')=='queued' and self.eligible(r) for r in _jobs(doc).values()):return []
+        if not any(r.get('state')=='queued' and not owner_review_hold(r) and self.eligible(r) for r in _jobs(doc).values()):return []
         self.reconcile_approved()
         current=self.store.catalog()["chapters"];doc=self.ledger.read()[0]
         if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return []
         queued=[int(r.get('chapter',0)) for r in doc['jobs'].values() if r.get('state')=='queued' and self.eligible(r)]
         earliest=min(queued) if queued else None
-        return sorted((dict(r) for r in _jobs(doc).values() if r["state"]=="queued" and self.eligible(r) and (earliest is None or r["chapter"]<earliest) and current.get(str(r["chapter"]),{}).get("version")==r["version"]),key=lambda r:(r["chapter"],r["updated"]))
+        held=[int(r['chapter']) for r in _jobs(doc).values() if owner_review_hold(r) and self.eligible(r)]
+        if held:earliest=min([min(held)]+([earliest] if earliest is not None else []))
+        return sorted((dict(r) for r in _jobs(doc).values() if r["state"]=="queued" and not owner_review_hold(r) and self.eligible(r) and (earliest is None or r["chapter"]<earliest) and current.get(str(r["chapter"]),{}).get("version")==r["version"]),key=lambda r:(r["chapter"],r["updated"]))
     def bind_semantic(self,row,scenes):
         def op(doc):
             old=_jobs(doc).get(_key(row['chapter'],row['version'],explicit=True))
-            if not old or old['job']!=row['job'] or old['state']!='queued' or old['done']!=0:return False,None
+            if not old or old['job']!=row['job'] or old['state']!='queued' or old['done']!=0 or owner_review_hold(old) or any(old.get(k)!=row.get(k) for k in ('art_revision','cue_hash')):return False,None
             if not isinstance(scenes,list) or not 1<=len(scenes)<=min(120,old.get('cue_count',10000)):raise ArtError('Invalid semantic scenes')
             previous=0
             for i,scene in enumerate(scenes,1):
@@ -298,6 +307,66 @@ class ArtQueue:
             record['state']='complete' if complete else 'storage_uncertain';record['finished_at']=self.clock()
             return True,True
         return self.ledger.mutate(op)
+    def _supersession_mode(self,doc,row):
+        # Repair only metadata after the exact formal account quota refusal.
+        # This is not a retry grant; failed state and the durable GPU hold remain.
+        hold=gpu_hold(doc)
+        if row.get('state')=='queued' and not hold:return 'queued_unstarted'
+        saved=doc.get('gpu_hold')
+        if (row.get('state')=='failed' and row.get('phase')=='candidate_retry_required' and not row.get('claim')
+            and row.get('planner_attempt_count')==4 and row.get('planner_revision_attempt_count')==1
+            and row.get('planner_503_continuation_count')==1
+            and not any(row.get(k) for k in ('planner_retry_authorized','planner_revision_authorized','planner_503_continuation_authorized','planner_evidence_revision_authorized'))
+            and row.get('groq_visual',{}).get('status')=='failed'
+            and row.get('groq_visual',{}).get('failure_code')=='groq_provider_denied'
+            and row.get('visual_input_error') in (None,'planner_provider_503')
+            and row.get('planner_503_continuation_history',{}).get('previous_failure')=='planner_provider_503'
+            and isinstance(saved,dict) and hold==saved and hold.get('code')=='colab_allocate_failed_precondition'
+            and hold.get('provider_status')=='FAILED_PRECONDITION' and hold.get('provider_reason')=='QUOTA_EXCEEDED_USAGE_TIME'
+            and float(hold.get('at',0))<=float(row.get('updated',0))):
+            return 'failed_quota_metadata_only'
+        return None
+    def _supersede_row(self,doc,ch,version,center,old_hash,old_revision):
+        row=_jobs(doc).get(_key(ch,version,explicit=True));current=self.store.catalog()['chapters'].get(str(ch),{})
+        if ch!=296 or type(center) is not int or not center<ch<=center+7 or self.store.progress().get('current')!=str(center) or not row or not self.eligible(row) or current.get('version')!=version or current.get('archive',{}).get('state')!='verified':return None
+        receipt=row.get('owner_plan_import',{})
+        if receipt.get('state')!='complete' or receipt.get('prior_error')!='planner_provider_503' or receipt.get('prior_groq_error')!='groq_provider_denied' or receipt.get('plan_sha256')!=old_hash or receipt.get('scene_review_policy')=='all_grounded_scene_changes_v1' or row.get('art_revision')!=old_revision or row.get('done')!=0 or row.get('candidate_batches') or row.get('candidate_plan_hash') or self.already_approved(ch,version):return None
+        mode=self._supersession_mode(doc,row)
+        if not mode or active_art(doc) or any(r.get('state')=='running' for r in doc['jobs'].values()) or any(r.get('phase')=='planning_visual_evidence' for r in _jobs(doc).values()):return None
+        from hosted_batch_recovery import readiness_probe_active
+        if readiness_probe_active(doc,self.clock()):return None
+        record=row.get('owner_plan_supersession',{})
+        if record and (record.get('mode')!=mode or record.get('gpu_hold')!=gpu_hold(doc)):return None
+        return row
+    def hold_owner_plan(self,ch,version,center,old_hash,old_revision):
+        def op(doc):
+            row=self._supersede_row(doc,ch,version,center,old_hash,old_revision)
+            if not row or row.get('owner_plan_supersession'):return False,{'state':'held','reason':'not_eligible_or_already_held'}
+            row['owner_plan_supersession']={'status':'held','center':center,'old_hash':old_hash,'old_revision':old_revision,'mode':self._supersession_mode(doc,row),'gpu_hold':gpu_hold(doc),'at':self.clock()}
+            return True,{'state':'old_draft_held','chapter':ch}
+        return self.ledger.mutate(op)
+    def reserve_owner_supersession(self,row,center,old_hash,old_oid,new_hash,new_revision,old_scene_count,new_scene_count):
+        def op(doc):
+            old=self._supersede_row(doc,row['chapter'],row['version'],center,old_hash,row['art_revision'])
+            hold=old.get('owner_plan_supersession',{}) if old else {}
+            if not old or old['job']!=row['job'] or old['cue_hash']!=row['cue_hash'] or hold.get('status')!='held' or hold.get('old_hash')!=old_hash or hold.get('center')!=center or not 1<=old_scene_count<new_scene_count<=120:return False,False
+            hold.update(status='reserved',old_plan_id=old_oid,new_hash=new_hash,new_revision=new_revision,old_scene_count=old_scene_count,new_scene_count=new_scene_count,reserved_at=self.clock())
+            return True,True
+        return self.ledger.mutate(op)
+    def finish_owner_supersession(self,row,center,old_hash,new_hash,new_revision,*,complete):
+        def op(doc):
+            old=_jobs(doc).get(_key(row['chapter'],row['version'],explicit=True));hold=old.get('owner_plan_supersession',{}) if old else {}
+            if not old or old['job']!=row['job'] or hold.get('status')!='reserved' or hold.get('old_hash')!=old_hash or hold.get('new_hash')!=new_hash or hold.get('new_revision')!=new_revision:return False,False
+            if not complete:
+                hold.update(status='storage_uncertain',finished_at=self.clock());return True,True
+            if self._supersede_row(doc,row['chapter'],row['version'],center,old_hash,row['art_revision']) is None:return False,False
+            # Preserve the original encrypted plan object and exact prior receipt forever; only update the index pointer/revision.
+            old['owner_plan_import_history']=[{'receipt':dict(old['owner_plan_import']),'art_revision':old['art_revision'],'plan_id':hold['old_plan_id'],'scene_count':hold['old_scene_count'],'prior_state':old['state'],'prior_phase':old['phase'],'prior_scenes':old.get('scenes',[]),'prior_total':old.get('total',0),'prior_semantic_bound':old.get('semantic_bound',False)}]
+            receipt=dict(old['owner_plan_import']);receipt.update(plan_sha256=new_hash,scene_review_policy='all_grounded_scene_changes_v1',finished_at=self.clock())
+            old.update(owner_plan_import=receipt,art_revision=new_revision,scenes=[],total=0,done=0,scene_mode='pending_semantic',semantic_bound=False,phase=old['phase'] if hold['mode']=='failed_quota_metadata_only' else 'waiting_approved_visual_inputs',updated=self.clock())
+            hold.update(status='complete',finished_at=self.clock())
+            return True,True
+        return self.ledger.mutate(op)
     def planner_cooldown(self):
         from hosted_batch_recovery import readiness_probe_active
         doc=self.ledger.read()[0];return readiness_probe_active(doc,self.clock()) or self.clock()<float(doc.get("visual_planner_next_allowed",0))
@@ -339,7 +408,7 @@ class ArtQueue:
         if code is not None and code not in CODES:raise ArtError('Invalid visual diagnostic')
         def op(doc):
             old=_jobs(doc).get(_key(row["chapter"],row["version"],explicit=True))
-            if not old or old["job"]!=row["job"] or old["state"]!="queued":return False,None
+            if not old or old["job"]!=row["job"] or old["state"]!="queued" or owner_review_hold(old) or old.get("art_revision")!=row.get("art_revision"):return False,None
             prior=old.get('visual_input_error')
             # Preserve the last known provider failure on repeated polls, and never infer a retry.
             selected=prior if code in ('planner_attempt_reserved','planner_attempt_already_used') and prior in PROVIDER_CODES|{'visual_references_unapproved','visual_plan_storage_failure','visual_plan_invalid'} else code
@@ -356,7 +425,7 @@ class ArtQueue:
                 if code in ('planner_provider_429','planner_provider_503'):doc['visual_planner_next_allowed']=max(float(doc.get('visual_planner_next_allowed',0)),self.clock()+PLANNER_REARM_COOLDOWN)
             return True,dict(old)
         return self.ledger.mutate(op)
-    def claim(self,*,free_confirmed,idle_confirmed,job=None):
+    def claim(self,*,free_confirmed,idle_confirmed,job=None,expected_revision=None):
         """Worker checks actual official free eligibility and empty runtime list immediately before CAS; no stale automatic takeover."""
         if free_confirmed is not True or idle_confirmed is not True:return None
         current=self.store.catalog()['chapters']
@@ -364,14 +433,18 @@ class ArtQueue:
             if gpu_hold(doc) or any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
             queued_audio=[int(r['chapter']) for r in doc['jobs'].values() if r.get('state')=='queued' and self.eligible(r)]
             earliest_audio=min(queued_audio) if queued_audio else None
+            held=[int(r['chapter']) for r in _jobs(doc).values() if owner_review_hold(r) and self.eligible(r)]
+            if held:earliest_audio=min([min(held)]+([earliest_audio] if earliest_audio is not None else []))
             eligible=sorted(
                 (
                     r for r in _jobs(doc).values()
                     if r['state']=='queued'
+                    and not owner_review_hold(r)
                     and self.eligible(r)
                     and r.get('scene_mode')!='pending_semantic'
                     and r.get('phase') not in ('waiting_approved_visual_inputs','waiting_approved_references')
                     and (job is None or job==r['job'])
+                    and (expected_revision is None or expected_revision==r.get('art_revision'))
                     and int(r.get('total',0))>0
                     and current.get(str(r['chapter']),{}).get('version')==r['version']
                     and (earliest_audio is None or int(r['chapter'])<earliest_audio)
@@ -381,12 +454,12 @@ class ArtQueue:
             if not eligible:return False,None
             row=eligible[0];row.update(state='running',phase='planning_and_rendering_candidates',claim=uuid.uuid4().hex,updated=self.clock());return True,dict(row)
         return self.ledger.mutate(op)
-    def claim_free_colab(self,job=None):
+    def claim_free_colab(self,job=None,expected_revision=None):
         """Approved worker entry point; check current official account eligibility and runtime list."""
         from hosted_colab_client import eligible_t4,call
         if gpu_hold(self.ledger.read()[0]):return None
         if not eligible_t4() or call('list_runtimes',{}).get('runtimes')!=[]:return None
-        return self.claim(free_confirmed=True,idle_confirmed=True,job=job)
+        return self.claim(free_confirmed=True,idle_confirmed=True,job=job,expected_revision=expected_revision)
     def recover_after_verified_idle(self,row):
         """Explicit recovery for an interrupted worker. Must verify known runtime is gone first; never terminate one."""
         from hosted_colab_client import call
