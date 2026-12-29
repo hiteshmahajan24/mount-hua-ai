@@ -78,6 +78,76 @@ class AlternateTests(TestVisualQA):
   self.assertEqual(self.client.get('/visual-review.css').status_code,200)
   self.assertEqual(self.client.get(f'/alternate-review/{C}/{V}/scene-999').status_code,409)
   self.archive.focus=310;self.assertEqual(self.client.get(page).status_code,409)
+ def test_partial_scene_review_during_generation_persists_into_complete_publish(self):
+  from html.parser import HTMLParser
+  from hosted_visual_qa import partial_snapshot
+  # Supply metadata hashes expected by the optimized exact selected reference cache.
+  index=self.worker.inputs.read('visual-inputs-v1','fixture-index')
+  ref=self.worker.inputs._reference('char_a',{})
+  index['refs']['char_a'].update(revision='b'*32,id='fixture-ref',sha256=digest(ref))
+  page=f'/review-scene/{C}/{V}/scene-001';api=f'/api/art/{C}/{V}/review-scene/scene-001'
+  self.assertEqual(self.client.get(page).status_code,401)
+  self.login_alt()
+  self.assertEqual(self.client.get(page).status_code,409)
+  self.assertEqual(self.client.post(self.alt+'scene-001/candidate',json=self.payload(1,self.get_context(1)),headers=self.headers).status_code,200)
+  self.assertEqual(self.client.get(self.base).status_code,409)
+  r=self.client.get(page);self.assertEqual(r.status_code,200,r.text);self.assertEqual(r.headers['cache-control'],'private, no-store')
+  class Media(HTMLParser):
+   def __init__(self):super().__init__();self.images=[]
+   def handle_starttag(self,t,a):
+    if t=='img':self.images.append(dict(a))
+  parser=Media();parser.feed(r.text)
+  self.assertEqual(len(parser.images),2)
+  for img in parser.images:self.assertEqual(self.client.get(img['src']).status_code,200)
+  center,q,row,fp,detail,refs,b=partial_snapshot(self.reader,C,V,'scene-001')
+  body={'candidate':fp,'scene':'scene-001','image_sha256':detail['image']['sha256'],'decision':'approve','checks':list(CHECKS),'note':'Actual synthetic image inspected against selected reference.'}
+  self.assertEqual(self.client.get(api+'/candidate?candidate=bad').status_code,404)
+  self.assertEqual(self.client.get(api+'/reference/other?candidate='+fp).status_code,404)
+  self.assertEqual(self.client.post(api,json=body).status_code,403)
+  self.assertEqual(self.client.post(api,json={**body,'checks':[]},headers=self.headers).status_code,409)
+  hold=self.q.ledger.read()[0]['gpu_hold']
+  # Simulate the next distinct scene reserved while first is actually reviewed.
+  def reserve(doc):
+   doc['art_jobs'][f'{C}:{V}']['candidate_upload']={'scene':'scene-002'};return True,None
+  self.q.ledger.mutate(reserve)
+  self.assertEqual(self.client.post(api,json=body,headers=self.headers).status_code,200)
+  current=self.q.ledger.read()[0]['art_jobs'][f'{C}:{V}']
+  self.assertEqual(current['candidate_upload'],{'scene':'scene-002'});self.assertEqual(current['done'],1);self.assertEqual(current['state'],'queued')
+  self.assertEqual(self.client.post(api,json=body,headers=self.headers).status_code,409)
+  def clear(doc):
+   doc['art_jobs'][f'{C}:{V}'].pop('candidate_upload');return True,None
+  self.q.ledger.mutate(clear)
+  self.assertEqual(self.client.post(self.alt+'scene-002/candidate',json=self.payload(2,self.get_context(2)),headers=self.headers).status_code,200)
+  info=self.client.get(self.base).json()
+  self.assertEqual(info['receipts']['scene-001']['scope'],'exact_scene_qa_v1')
+  self.assertEqual(self.publish_now(info).status_code,409)
+  self.assertEqual(self.decide(1,info).status_code,200)
+  self.assertEqual(self.publish_now(info).status_code,200)
+  self.assertEqual(self.q.ledger.read()[0]['gpu_hold'],hold)
+ def test_partial_rejection_and_drift_never_publishes(self):
+  from hosted_visual_qa import partial_snapshot
+  index=self.worker.inputs.read('visual-inputs-v1','fixture-index');ref=self.worker.inputs._reference('char_a',{})
+  index['refs']['char_a'].update(revision='b'*32,id='fixture-ref',sha256=digest(ref))
+  self.login_alt()
+  self.assertEqual(self.client.post(self.alt+'scene-002/candidate',json=self.payload(2,self.get_context(2)),headers=self.headers).status_code,200)
+  page=f'/review-scene/{C}/{V}/scene-002';api=f'/api/art/{C}/{V}/review-scene/scene-002'
+  _,_,row,fp,d,refs,b=partial_snapshot(self.reader,C,V,'scene-002')
+  body={'candidate':fp,'scene':'scene-002','image_sha256':d['image']['sha256'],'decision':'reject','checks':[],'note':'Synthetic fixture rejection, actual missing accuracy.'}
+  # Exact original registry metadata changes, then actual read blocks.
+  index['refs']['char_a']['sha256']='d'*64
+  self.assertEqual(self.client.get(page).status_code,409)
+  self.assertEqual(self.client.post(api,json=body,headers=self.headers).status_code,409)
+  index['refs']['char_a']['sha256']=digest(ref)
+  self.assertEqual(self.client.post(api,json={**body,'image_sha256':'f'*64},headers=self.headers).status_code,409)
+  self.assertEqual(self.client.post(api,json=body,headers=self.headers).status_code,200)
+  self.assertEqual(self.client.post(self.base+'/repair',json={'candidate':fp,'scene':'scene-002','confirm':True},headers=self.headers).status_code,409)
+  self.assertEqual(self.client.post(self.alt+'scene-001/candidate',json=self.payload(1,self.get_context(1)),headers=self.headers).status_code,200)
+  info=self.client.get(self.base).json()
+  self.assertEqual(self.decide(0,info).status_code,200);self.assertEqual(self.publish_now(info).status_code,409)
+  self.assertIsNone(self.art.get_manifest(C,V))
+  repaired=self.client.post(self.base+'/repair',json={'candidate':info['candidate'],'scene':'scene-002','confirm':True},headers=self.headers);self.assertEqual(repaired.status_code,200,repaired.text)
+  self.assertEqual(self.client.get(page).status_code,409)
+  row=self.q.ledger.read()[0]['art_jobs'][f'{C}:{V}'];self.assertIn('scene-001',row['qa_scene_receipts']);self.assertEqual(row['repair_pending'],{'scene-002':1})
  def test_alternate_upload_uncertain_reuses_exact_object(self):
   from unittest.mock import patch
   self.login_alt();ctx=self.get_context(1);body=self.payload(1,ctx)

@@ -1,7 +1,7 @@
 """Owner-only actual visual review. Candidate, plan and final cues are independently
 read back; an explicit individual review receipt is required for EVERY scene.
 No provider, generation, synthetic approval or public artwork path."""
-import io,json,re,tempfile,time,zipfile,threading
+import io,json,re,tempfile,time,zipfile,threading,html
 from pathlib import Path
 from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
@@ -105,6 +105,51 @@ def snapshot(reader,ch,v,*,write_to=None,image_name=None):
             origin=repairs.get(detail['id'],{}).get('receipt',row['candidate_batches'][i]);detail['generation_provenance']=origin['origin']
     return center,q,row,signature(row),manifest,details,blob,refs,images
 
+def selected_candidate_receipt(row,scene):
+    if not row.get('alternate_intake') or not isinstance(scene,str):raise ArtError('Not an alternate candidate')
+    if row.get('repair_pending',{}).get(scene) or row.get('candidate_upload',{}).get('scene')==scene:raise ArtError('Selected scene revision is not committed')
+    pos=next((i for i,s in enumerate(row['scenes']) if s['id']==scene),None)
+    if pos is None:raise ArtError('Unknown selected scene')
+    found=[r for r in row.get('candidate_batches',[]) if r['start']==pos]
+    if len(found)!=1 or found[0]['end']!=pos+1:raise ArtError('Selected scene is not uniquely checkpointed')
+    repair=row.get('candidate_repairs',{}).get(scene)
+    return pos,repair['receipt'] if repair else found[0],repair['attempt'] if repair else 0
+
+def scene_fingerprint(row,scene):
+    pos,r,attempt=selected_candidate_receipt(row,scene)
+    return digest(canonical({'schema':'exact_scene_qa_v1','job':row['job'],'chapter':row['chapter'],'version':row['version'],'art_revision':row['art_revision'],'cue_hash':row['cue_hash'],'candidate_plan_hash':row['candidate_plan_hash'],'scene':row['scenes'][pos],'candidate_receipt':r,'repair_attempt':attempt}))
+
+def partial_snapshot(reader,ch,v,scene):
+    # Use fresh exact registry/plan/archive and selected PNG verification. Batch cache is scoped to this
+    # read only, never shared with provider writes or a different page/revision.
+    from hosted_alt_candidate import context,AlternateContextCache,request_for,verify_alternate,MODE
+    q,w,row,center,specs,timings,refs,info=context(reader,ch,v,scene,cache=AlternateContextCache())
+    if not row.get('alternate_intake') or not row.get('semantic_bound') or row.get('scenes')!=timings or row.get('qa_publish_claim'):raise ArtError('Selected candidate unavailable')
+    owner=row.get('owner_plan_import')
+    if (ch==296 or owner is not None) and (not owner or owner.get('state')!='complete' or owner.get('scene_review_policy')!='all_grounded_scene_changes_v1'):raise ArtError('Owner grounding receipt incomplete')
+    pos,r,attempt=selected_candidate_receipt(row,scene)
+    req=request_for(specs[pos],row['candidate_plan_hash'],pos,r['origin'],attempt)
+    if r['start']!=pos or r['end']!=pos+1 or r['plan_hash']!=row['candidate_plan_hash'] or r.get('source')!=MODE or r.get('repair_attempt')!=attempt or r['request_hash']!=digest(canonical(req)):raise ArtError('Exact scene candidate receipt mismatch')
+    b=verify_alternate(w.storage.read(row,r),req,r)
+    fp=scene_fingerprint(row,scene)
+    detail={'id':scene,'image':{'sha256':digest(b),'bytes':len(b),'width':1344,'height':768,'mime':'image/webp'},'scene':specs[pos],'evidence':info['evidence'],'reference_hashes':info['identity']['references'],'generation_provenance':r['origin'],'registry_sha256':info['registry_sha256']}
+    return center,q,row,fp,detail,refs,b
+
+def review_partial(reader,ch,v,scene,body):
+    center,q,row,fp,detail,refs,b=partial_snapshot(reader,ch,v,scene)
+    rec=receipt(row,fp,detail,body);rec['scope']='exact_scene_qa_v1'
+    def op(doc):
+        current=doc.get('art_jobs',{}).get(f'{ch}:{v}')
+        if reader.archive.center()!=center or reader.store.catalog()['chapters'].get(str(ch),{}).get('version')!=v or not current or current.get('state') not in ('queued','review_required') or current.get('qa_publish_claim') or scene_fingerprint(current,scene)!=fp:raise ArtError('Selected scene revision changed')
+        inputs=reader.broker.visual_worker.inputs
+        if digest(canonical(inputs.read('visual-inputs-v1',inputs.index)))!=detail['registry_sha256']:raise ArtError('Selected reference registry changed')
+        entries=current.setdefault('qa_scene_receipts',{})
+        if scene in entries:raise ArtError('Scene review decision is immutable')
+        entries[scene]=rec
+        # Does not reserve, pause, restart, or mutate other candidate scene uploads.
+        return True,{'state':'recorded','scene':scene,'decision':rec['decision'],'publication':False}
+    return q.ledger.mutate(op)
+
 def receipt(row,fingerprint,scene,body):
     if set(body)!={'candidate','scene','image_sha256','decision','checks','note'} or body['candidate']!=fingerprint or body['scene']!=scene['id'] or body['image_sha256']!=scene['image']['sha256']:raise ArtError('Stale or malformed review attestation')
     decision=body['decision']; checks=body['checks']; note=body['note']
@@ -161,7 +206,8 @@ def publish(reader,art,ch,v,body,verify):
             if set(receipts)!={s['id'] for s in detail}:raise ArtError('Incomplete visual review')
             for scene in detail:
                 r=receipts[scene['id']]
-                if r.get('decision')!='approve' or r.get('candidate') not in [fp]+current.get('qa_prior_candidate_signatures',[]) or r.get('scene')!=scene['id'] or r.get('image_sha256')!=scene['image']['sha256'] or set(r.get('checks',[]))!=set(CHECKS):raise ArtError('Rejected or stale scene receipt')
+                allowed=(r.get('candidate')==scene_fingerprint(current,scene['id']) if r.get('scope')=='exact_scene_qa_v1' else r.get('candidate') in [fp]+current.get('qa_prior_candidate_signatures',[]))
+                if r.get('decision')!='approve' or not allowed or r.get('scene')!=scene['id'] or r.get('image_sha256')!=scene['image']['sha256'] or set(r.get('checks',[]))!=set(CHECKS):raise ArtError('Rejected or stale scene receipt')
             current['qa_publish_claim']={'candidate':fp,'authorized_at':time.time()}
             return True,True
         q.ledger.mutate(claim)
@@ -177,6 +223,20 @@ HTML="""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" c
 CSS="body{font:16px/1.5 system-ui;background:#122025;color:#eaf3ee;margin:24px}article{border:1px solid #52706a;padding:16px;margin:12px 0}img{max-width:100%;height:auto;display:block}figure img{max-width:min(100%,360px)}label{display:block}textarea{width:min(98%,640px)}button{padding:10px;margin:8px}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere}"
 JS="""(()=>{'use strict';const parts=location.pathname.split('/'),base='/api/art/'+parts[2]+'/'+parts[3]+'/review';const $=id=>document.getElementById(id),add=(parent,tag,text)=>{let e=document.createElement(tag);if(text!==undefined)e.textContent=text;parent.append(e);return e},msg=s=>$('status').textContent=s;let info;async function req(path,body){const opt=body?{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':info.csrf},body:JSON.stringify(body)}:{};const r=await fetch(path,opt);if(!r.ok)throw Error('Request held or unconfirmed. Reload to check the durable review state.');return r.json()}async function start(){try{info=await req(base);$('scenes').replaceChildren();for(const s of info.scenes){if(info.receipts[s.id]?.decision==='approve')continue;const a=add($('scenes'),'article');add(a,'h2',s.id+' · '+s.start+'–'+s.end+'s');let im=add(a,'img');im.src=base+'/candidate/'+s.id+'?candidate='+info.candidate;im.alt=s.id;for(const c of s.characters){let f=add(a,'figure');add(f,'figcaption',c.id);let ref=add(f,'img');ref.alt=c.id;ref.src=base+'/reference/'+c.id+'?candidate='+info.candidate}add(a,'pre',JSON.stringify({prompt:s.prompt,evidence:s.evidence,generation_provenance:s.generation_provenance},null,2));const rec=info.receipts[s.id];if(rec){add(a,'p','Recorded: '+rec.decision+' — '+rec.note);let b=add(a,'button','Regenerate only this rejected scene');b.onclick=async()=>{try{b.disabled=true;await req(base+'/repair',{candidate:info.candidate,scene:s.id,confirm:true});msg('Exact rejected scene queued; all other checkpoints preserved.')}catch(e){msg(e.message);b.disabled=false}};break}const xs=[];for(const k of info.checks){let label=add(a,'label'),x=add(label,'input');x.type='checkbox';xs.push([k,x]);label.append(' Confirm '+k)}let n=add(a,'textarea');n.placeholder='Explain actual visible findings for this scene';for(const decision of ['approve','reject']){let b=add(a,'button','Record '+decision+' '+s.id);b.onclick=async()=>{try{b.disabled=true;await req(base+'/scene',{candidate:info.candidate,scene:s.id,image_sha256:s.image.sha256,decision,checks:xs.filter(([,x])=>x.checked).map(([k])=>k),note:n.value});await start()}catch(e){msg(e.message);b.disabled=false}}}break}$('publish').disabled=!info.scenes.every(s=>info.receipts[s.id]?.decision==='approve');msg('Verified candidates, '+Object.keys(info.receipts).length+'/'+info.scenes.length+' individually reviewed.')}catch(e){msg(e.message)}}$('publish').onclick=async()=>{try{$('publish').disabled=true;const result=await req(base+'/publish',{candidate:info.candidate,confirm:true});msg('Verified publication: '+result.scene_count+' images.')}catch(e){msg(e.message)}};void start()})();"""
 
+PARTIAL_JS="""(()=>{'use strict';const form=document.getElementById('partial-review'),status=document.getElementById('partial-status');if(!form)return;let busy=false;for(const decision of ['approve','reject'])document.getElementById(decision).onclick=async()=>{if(busy)return;const checks=[...form.querySelectorAll('input:checked')].map(x=>x.value),note=document.getElementById('note').value;if((decision==='approve'&&checks.length!==6)||note.trim().length<3)return;busy=true;form.querySelectorAll('button').forEach(b=>b.disabled=true);try{const r=await fetch(form.dataset.endpoint,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':form.dataset.csrf},body:JSON.stringify({candidate:form.dataset.candidate,scene:form.dataset.scene,image_sha256:form.dataset.image,decision,checks,note})});if(!r.ok)throw Error();const d=await r.json();if(d.state!=='recorded'||d.publication!==false)throw Error();status.textContent='Exact scene '+decision+' receipt recorded. Not published. Other scenes may continue.';form.replaceChildren()}catch{status.textContent='Review outcome unconfirmed. Reload exact scene before any action.'}}})();"""
+
+def partial_page(ch,v,scene,fp,detail,row,csrf):
+    esc=lambda x:html.escape(str(x),quote=True)
+    base=f'/api/art/{ch}/{v}/review-scene/{scene}';params='?candidate='+fp
+    refs=''.join('<figure><figcaption>'+esc(k)+' · '+esc(h)+'</figcaption><img alt="Reference '+esc(k)+'" src="'+esc(base+'/reference/'+k+params)+'"></figure>' for k,h in detail['reference_hashes'].items())
+    actual=row.get('qa_scene_receipts',{}).get(scene)
+    if actual:
+        controls='<p>Recorded: '+esc(actual['decision'])+' — '+esc(actual['note'])+'. Rejected revisions can be repaired after the complete set is available.</p>'
+    else:
+        checks=''.join('<label><input type="checkbox" value="'+k+'"> Confirm '+k+'</label>' for k in CHECKS)
+        controls=f'<form id="partial-review" data-endpoint="{esc(base)}" data-candidate="{fp}" data-scene="{esc(scene)}" data-image="{detail["image"]["sha256"]}" data-csrf="{esc(csrf)}">{checks}<label>Actual visual findings<textarea id="note" rows="4" maxlength="500"></textarea></label><button type="button" id="approve">Record exact scene approval</button><button type="button" id="reject">Record exact scene rejection</button></form>'
+    return f'<html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Private individual candidate QA</title><link rel="stylesheet" href="/visual-review.css"><body><h1>Chapter {ch} · {esc(scene)} independent QA</h1><p>Encrypted candidate readback verified. No publication or player/cache change from individual review.</p><img alt="Exact candidate {esc(scene)}" src="{esc(base+"/candidate"+params)}">{refs}<pre>{esc(json.dumps(detail,ensure_ascii=False,indent=2))}</pre>{controls}<p id="partial-status" role="status">Review actual image and selected reference against exact cue evidence.</p><p><a href="/alternate-review/{ch}/{v}/{esc(scene)}">Return to candidate status</a></p><script src="/visual-scene-review.js" defer></script></body></html>'
+
 def install(app,reader,art,verify):
     # Existing owner authentication, origin/CSRF verification & no-store middleware applies.
     from hosted_alt_candidate import install as install_alt
@@ -187,6 +247,32 @@ def install(app,reader,art,verify):
             with lock:return fn(*args)
         except (ArtError,ArchiveError,KeyError,TypeError,ValueError,OSError) as exc:
             raise HTTPException(409,'Visual review held; no review or publication assumed confirmed.') from None
+    @app.get('/visual-scene-review.js')
+    def partial_js():return Response(PARTIAL_JS,media_type='application/javascript')
+    @app.get('/review-scene/{chapter}/{version}/{scene}')
+    def partial(chapter:int,version:str,scene:str,request:Request):
+        center,q,row,fp,detail,refs,b=guarded(partial_snapshot,reader,chapter,version,scene)
+        return HTMLResponse(partial_page(chapter,version,scene,fp,detail,row,request.state.session['csrf']))
+    @app.get('/api/art/{chapter}/{version}/review-scene/{scene}/candidate')
+    def partial_image(chapter:int,version:str,scene:str,candidate:str):
+        center,q,row,fp,detail,refs,b=guarded(partial_snapshot,reader,chapter,version,scene)
+        if candidate!=fp:raise HTTPException(404,'Selected candidate revision unavailable')
+        return Response(b,media_type='image/webp')
+    @app.get('/api/art/{chapter}/{version}/review-scene/{scene}/reference/{name}')
+    def partial_reference(chapter:int,version:str,scene:str,name:str,candidate:str):
+        center,q,row,fp,detail,refs,b=guarded(partial_snapshot,reader,chapter,version,scene)
+        if candidate!=fp or name not in refs:raise HTTPException(404,'Selected reference unavailable')
+        return Response(refs[name],media_type='image/png')
+    @app.post('/api/art/{chapter}/{version}/review-scene/{scene}')
+    async def partial_decision(chapter:int,version:str,scene:str,request:Request):
+        raw=bytearray()
+        async for part in request.stream():
+            raw.extend(part)
+            if len(raw)>4096:raise HTTPException(413)
+        try:body=json.loads(raw)
+        except (ValueError,UnicodeError):raise HTTPException(400) from None
+        if not isinstance(body,dict):raise HTTPException(400)
+        return await run_in_threadpool(guarded,review_partial,reader,chapter,version,scene,body)
     @app.get('/review/{chapter}/{version}')
     def page(chapter:int,version:str):
         guarded(selected_row,reader,chapter,version);return HTMLResponse(HTML)

@@ -86,6 +86,30 @@ class ParallelTests(CloudflareAdapterTests):
   self.assertEqual(u['days'][day(time.time())],sum(r['neurons'] for r in u['attempts'].values()))
   self.assertFalse(u.get('active_runs'));self.assertIsNone(self.art.get_manifest(C,V))
   with self.assertRaises(Held):start_batch(self.reader,C,V,'scene-004',{'confirm':True,'context':self.get_context(4)['context'],'resume':True},config=self.cfg)
+ def test_first_number_failed_later_siblings_saved_for_denied_503_uncertain(self):
+  for status,code in [(403,'cf_provider_denied'),(503,'cf_provider_unavailable'),(500,'cf_provider_unverified')]:
+   with self.subTest(status=status):
+    self.setUp();grant=self.grant();barrier=threading.Barrier(3);held=threading.Event();started=[];lock=threading.Lock();raw=png()
+    real_finish=cf.finish_scene
+    def finish(res,state,error=None,media=None,**kwargs):
+     result=real_finish(res,state,error,media,**kwargs)
+     if error==code:held.set()
+     return result
+    def post(url,**kw):
+     seed=int(dict(kw['files'])['seed'][1])
+     with lock:started.append(seed)
+     barrier.wait(5)
+     if seed==1:return FakeResponse(status)
+     if not held.wait(5):raise AssertionError('provider hold not persisted')
+     return FakeResponse(200,raw,'image/png')
+    with patch.object(cf,'finish_scene',side_effect=finish):
+     run_batch(self.reader,grant,config=self.cfg,post=post)
+    doc=self.q.ledger.read()[0];u=doc['cloudflare_image_usage'];row=doc['art_jobs'][f'{C}:{V}']
+    self.assertEqual(sorted(started),[1,2,3]);self.assertEqual(u['hold']['code'],code)
+    self.assertEqual([r['start'] for r in row['candidate_batches']],[1,2]);self.assertEqual(row['done'],2);self.assertEqual(u['batch']['status'],'paused');self.assertFalse(u.get('active_runs'))
+    self.assertEqual(sorted((r['scene'],r['status']) for r in u['attempts'].values()),[('scene-001','failed'),('scene-002','complete'),('scene-003','complete')])
+    self.assertIsNone(self.art.get_manifest(C,V))
+    with self.assertRaises(Held):start_batch(self.reader,C,V,'scene-001',{'confirm':True,'context':self.get_context(1)['context'],'resume':True},config=self.cfg)
  def test_parallel_global_budget_never_double_allocates(self):
   cfg=Config('a'*32,'fixture_token_only_not_real',800,day(time.time()));grant=self.grant(cfg)
   with patch.object(cf.httpx,'stream',return_value=FakeResponse(200,png(),'image/png')) as post:
@@ -154,5 +178,8 @@ class ParallelTests(CloudflareAdapterTests):
  test_native_jpeg_conversion_and_exact_crop_scope=None
  test_original_reference_and_conservative_bound=None
  test_scoped_oauth_dot_token_config_and_private_ui=None
+ # Partial QA tests are exercised against their original two-scene unauthenticated fixture.
+ test_partial_scene_review_during_generation_persists_into_complete_publish=None
+ test_partial_rejection_and_drift_never_publishes=None
 
 if __name__=='__main__':unittest.main()
