@@ -25,12 +25,13 @@ class PlannerCheckpoint:
     """Encrypted validated batch checkpoints. No raw cue/evidence is retained.
     All reservations and receipts bind exact audio/art job and planner attempt.
     """
-    def __init__(self,queue,metadata,backend,key,row):
-        from hosted_visual_planner import PLANNER_PROTOCOL_REVISION
-        self.queue=queue;self.metadata=metadata;self.backend=backend;self.key=key;self.row=row;self.protocol=PLANNER_PROTOCOL_REVISION
+    def __init__(self,queue,metadata,backend,key,row,protocol=None):
+        from hosted_visual_planner import PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION
+        if protocol is not None and protocol not in (PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION):raise InputsNotReady('planner_checkpoint_invalid')
+        self.queue=queue;self.metadata=metadata;self.backend=backend;self.key=key;self.row=row;self.protocol=protocol or PLANNER_PROTOCOL_REVISION
     def _entry(self,doc):
         row=doc.get('art_jobs',{}).get(f"{self.row['chapter']}:{self.row['version']}")
-        if not row or row.get('job')!=self.row['job'] or row.get('art_revision')!=self.row['art_revision'] or row.get('cue_hash')!=self.row['cue_hash'] or row.get('state')!='queued' or row.get('phase')!='planning_visual_evidence':raise InputsNotReady('planner_checkpoint_invalid')
+        if not row or row.get('job')!=self.row['job'] or row.get('art_revision')!=self.row['art_revision'] or row.get('cue_hash')!=self.row['cue_hash'] or row.get('state')!='queued' or row.get('phase')!='planning_visual_evidence' or row.get('planner_protocol_revision')!=self.protocol:raise InputsNotReady('planner_checkpoint_invalid')
         return row
     def _slot(self,slot):
         if type(slot) is not int or not 0<=slot<16:raise InputsNotReady('planner_checkpoint_invalid')
@@ -141,8 +142,8 @@ class ApprovedInputs:
         if not isinstance(index,dict) or index.get('schema')!=1 or not isinstance(index.get('plans',{}),dict) or not isinstance(index.get('refs'),dict) or any(not isinstance(v,dict) for v in index['refs'].values()):raise InputsNotReady('visual_index_invalid')
         oid=index.get('plans',{}).get(f"{row['chapter']}:{row['version']}")
         if not oid:
-            from hosted_visual_planner import PLANNER_PROTOCOL_REVISION
-            if row.get('planner_attempted') and row.get('planner_retry_authorized') is not True and row.get('planner_revision_authorized')!=PLANNER_PROTOCOL_REVISION and row.get('planner_503_continuation_authorized')!=PLANNER_PROTOCOL_REVISION:
+            from hosted_visual_planner import PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION
+            if row.get('planner_attempted') and row.get('planner_retry_authorized') is not True and row.get('planner_revision_authorized')!=PLANNER_PROTOCOL_REVISION and row.get('planner_503_continuation_authorized')!=PLANNER_PROTOCOL_REVISION and row.get('planner_evidence_revision_authorized')!=EVIDENCE_PROTOCOL_REVISION:
                 raise InputsNotReady('planner_attempt_reserved' if row.get('phase')=='planning_visual_evidence' else 'planner_attempt_already_used')
             if self.planner is None:raise InputsNotReady('planner_unavailable')
             if not any(v.get('approved') is True and v.get('original') is True for v in index['refs'].values()):raise InputsNotReady('visual_references_unapproved')
@@ -165,10 +166,12 @@ class ApprovedInputs:
             try:raw_rows=json.loads(blob);self.planner.preflight(raw_rows,index)
             except VisualInputIssue:raise
             except Exception:raise InputsNotReady('visual_audio_revision_invalid') from None
-            if self.queue is None or not self.queue.reserve_planner(row):
+            from hosted_visual_planner import protocol_for
+            protocol=protocol_for(row)
+            if self.queue is None or not self.queue.reserve_planner(row,protocol=protocol):
                 if self.queue is not None and self.queue.planner_cooldown():raise InputsNotReady('planner_cooldown')
                 raise InputsNotReady('planner_attempt_already_used')
-            try:beats=self.planner.plan(raw_rows,index,checkpoint=PlannerCheckpoint(self.queue,self.metadata,self.backend,self.key,row))
+            try:beats=self.planner.plan(raw_rows,index,checkpoint=PlannerCheckpoint(self.queue,self.metadata,self.backend,self.key,row,protocol),protocol=protocol)
             except VisualInputIssue:raise
             except Exception:raise InputsNotReady('planner_attempt_failed') from None
             plan={'approved':True,'chapter':row['chapter'],'version':row['version'],'cue_hash':row['cue_hash'],'art_revision':row['art_revision'],'beats':beats,'origin':'automatic_validated_visual_draft'}

@@ -121,6 +121,8 @@ class ArtQueue:
         if row.get('planner_revision_attempt_count'):result['planner_revision_attempt_count']=int(row['planner_revision_attempt_count'])
         if row.get('planner_503_continuation_authorized'):result['planner_503_continuation_authorized']=True
         if row.get('planner_503_continuation_count'):result['planner_503_continuation_count']=int(row['planner_503_continuation_count'])
+        if row.get('planner_evidence_revision_authorized'):result['planner_evidence_revision_authorized']=True
+        if row.get('planner_evidence_revision_count'):result['planner_evidence_revision_count']=int(row['planner_evidence_revision_count'])
         return result
     def pending(self):
         doc=self.ledger.read()[0]
@@ -170,7 +172,7 @@ class ArtQueue:
                 scope=self.window() if self.window is not None else set()
                 if not scope or min(scope)!=batch_center:return False,{'state':'held','reason':'batch_focus_changed'}
                 from hosted_visual_planner import PLANNER_PROTOCOL_REVISION
-                if row.get('visual_input_error') not in ('planner_provider_503','planner_attempt_already_used') or (row.get('visual_input_error')=='planner_attempt_already_used' and row.get('planner_protocol_revision')==PLANNER_PROTOCOL_REVISION):return False,{'state':'held','reason':'batch_failure_not_eligible'}
+                if row.get('visual_input_error') not in ('planner_provider_503','planner_attempt_already_used') or (row.get('visual_input_error')=='planner_attempt_already_used' and row.get('planner_protocol_revision') in (PLANNER_PROTOCOL_REVISION,'evidence-span-checkpoint-v3')):return False,{'state':'held','reason':'batch_failure_not_eligible'}
                 grant=permit(doc,policy_id=batch_policy_id,center=batch_center,ch=ch,kind='art',identity=version,failed_at=stamp,now=self.clock())
                 if not grant:return False,{'state':'held','reason':'batch_readiness_unconfirmed'}
                 consume(grant,identity=version,now=self.clock())
@@ -185,7 +187,7 @@ class ArtQueue:
         if current.get('version')!=version:return {'state':'held','reason':'audio_version_changed'}
         def op(doc):
             row=_jobs(doc).get(_key(ch,version,explicit=True))
-            if not row or row.get('state')!='queued' or row.get('done')!=0 or not self.eligible(row) or row.get('phase')=='planning_visual_evidence' or row.get('planner_retry_authorized') or row.get('planner_revision_authorized') or row.get('planner_revision_attempt_count',0) or row.get('planner_revision_history') or row.get('planner_protocol_revision')==PLANNER_PROTOCOL_REVISION:return False,{'state':'held','reason':'not_rearmable'}
+            if not row or row.get('state')!='queued' or row.get('done')!=0 or not self.eligible(row) or row.get('phase')=='planning_visual_evidence' or row.get('planner_retry_authorized') or row.get('planner_revision_authorized') or row.get('planner_revision_attempt_count',0) or row.get('planner_revision_history') or row.get('planner_protocol_revision') in (PLANNER_PROTOCOL_REVISION,'evidence-span-checkpoint-v3'):return False,{'state':'held','reason':'not_rearmable'}
             code=row.get('visual_input_error');count=int(row.get('planner_attempt_count',1 if row.get('planner_attempted') else 0))
             if count!=2 or not isinstance(code,str) or (code!='planner_attempt_failed' and not code.startswith('planner_validation_')) or code not in CODES:return False,{'state':'held','reason':'not_rearmable'}
             if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,{'state':'held','reason':'shared_worker_active'}
@@ -213,26 +215,52 @@ class ArtQueue:
             row.update(planner_503_continuation_authorized=protocol,planner_503_continuation_count=0,updated=self.clock())
             return True,{'state':'continuation_rearmed','chapter':ch,'attempt_count':count}
         return self.ledger.mutate(op)
+    def rearm_evidence_revision(self,ch,version,center,*,provider_ready=False,plan_absent_verified=False,protocol=None):
+        from hosted_visual_planner import PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION
+        from hosted_batch_recovery import readiness_probe_active
+        if provider_ready is not True or plan_absent_verified is not True or protocol!=EVIDENCE_PROTOCOL_REVISION or type(center) is not int or not center<ch<=center+7:return {'state':'held','reason':'evidence_revision_not_confirmed'}
+        def op(doc):
+            row=_jobs(doc).get(_key(ch,version,explicit=True));now=self.clock()
+            if not row or self.store.progress().get('current')!=str(center) or not self.eligible(row) or self.already_approved(ch,version) or self.store.catalog()['chapters'].get(str(ch),{}).get('version')!=version:return False,{'state':'held','reason':'focus_or_version_changed'}
+            if row.get('state')!='queued' or row.get('done')!=0 or row.get('phase')=='planning_visual_evidence' or row.get('semantic_bound') or row.get('planner_attempt_count')!=2 or row.get('planner_protocol_revision')!=PLANNER_PROTOCOL_REVISION or row.get('visual_input_error')!='planner_validation_evidence' or row.get('planner_evidence_revision_history') or row.get('planner_evidence_revision_authorized') or row.get('planner_revision_attempt_count') or row.get('planner_revision_history') or row.get('planner_503_continuation_count') or row.get('planner_503_continuation_history'):return False,{'state':'held','reason':'not_eligible'}
+            if any(row.get(k) for k in ('planner_retry_authorized','planner_revision_authorized','planner_503_continuation_authorized')) or any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc) or any(r.get('phase')=='planning_visual_evidence' for r in _jobs(doc).values()) or readiness_probe_active(doc,now):return False,{'state':'held','reason':'shared_worker_active'}
+            stamp=row.get('planner_attempt_finished_at')
+            if type(stamp) not in (int,float) or stamp<=0:return False,{'state':'held','reason':'prior_failure_unconfirmed'}
+            earliest=max(stamp+PLANNER_REARM_COOLDOWN,float(doc.get('visual_planner_next_allowed',0)),float(doc.get('speaker_review_next_allowed',0)))
+            if now<earliest:return False,{'state':'held','reason':'cooldown','cooldown_until':earliest}
+            row['planner_evidence_revision_history']={'previous_attempt_count':2,'previous_protocol':PLANNER_PROTOCOL_REVISION,'previous_failure':'planner_validation_evidence','previous_finished_at':stamp,'new_protocol':protocol,'center':center,'authorized_at':now}
+            row.update(planner_evidence_revision_authorized=protocol,planner_evidence_revision_count=0,updated=now)
+            return True,{'state':'evidence_revision_rearmed','chapter':ch,'attempt_count':2}
+        return self.ledger.mutate(op)
     def planner_cooldown(self):
         from hosted_batch_recovery import readiness_probe_active
         doc=self.ledger.read()[0];return readiness_probe_active(doc,self.clock()) or self.clock()<float(doc.get("visual_planner_next_allowed",0))
-    def reserve_planner(self,row):
+    def reserve_planner(self,row,*,protocol=None):
         # CAS one initial attempt plus at most one owner-approved rearm. No elapsed-only retries.
         def op(doc):
             old=_jobs(doc).get(_key(row['chapter'],row['version'],explicit=True))
             if not old or old['job']!=row['job'] or old['state']!='queued' or not self.eligible(old):return False,False
             count=int(old.get('planner_attempt_count',1 if old.get('planner_attempted') else 0))
-            from hosted_visual_planner import PLANNER_PROTOCOL_REVISION
+            from hosted_visual_planner import PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION
+            selected=protocol or PLANNER_PROTOCOL_REVISION
+            if selected not in (PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION):return False,False
+            evidence=old.get('planner_evidence_revision_history',{})
+            evidence_grant=count==2 and old.get('planner_evidence_revision_authorized')==EVIDENCE_PROTOCOL_REVISION and selected==EVIDENCE_PROTOCOL_REVISION and old.get('planner_evidence_revision_count',0)==0 and evidence.get('previous_attempt_count')==2 and evidence.get('previous_protocol')==PLANNER_PROTOCOL_REVISION and evidence.get('previous_failure')=='planner_validation_evidence' and evidence.get('new_protocol')==EVIDENCE_PROTOCOL_REVISION and self.store.progress().get('current')==str(evidence.get('center'))
             revision_grant=count==2 and old.get('planner_revision_authorized')==PLANNER_PROTOCOL_REVISION and old.get('planner_revision_attempt_count',0)==0
             continuation=old.get('planner_503_continuation_history',{})
             continuation_grant=count==3 and old.get('planner_503_continuation_authorized')==PLANNER_PROTOCOL_REVISION and old.get('planner_503_continuation_count',0)==0 and old.get('planner_revision_attempt_count')==1 and old.get('planner_protocol_revision')==PLANNER_PROTOCOL_REVISION and continuation.get('previous_attempt_count')==3 and continuation.get('previous_failure')=='planner_provider_503' and continuation.get('protocol')==PLANNER_PROTOCOL_REVISION
-            if not revision_grant and not continuation_grant and (count>=2 or (count and not (old.get('planner_retry_authorized') is True and old.get('planner_rearm_reason') in PLANNER_REARM_CODES))):return False,False
+            if not revision_grant and not continuation_grant and not evidence_grant and (count>=2 or (count and not (old.get('planner_retry_authorized') is True and old.get('planner_rearm_reason') in PLANNER_REARM_CODES))):return False,False
             from hosted_batch_recovery import readiness_probe_active
             if readiness_probe_active(doc,self.clock()) or self.clock()<float(doc.get('visual_planner_next_allowed',0)):return False,False
             if continuation_grant and self.clock()<float(continuation.get('previous_finished_at',self.clock()))+PLANNER_REARM_COOLDOWN:return False,False
-            old.update(planner_attempted=True,planner_attempt_count=count+1,planner_protocol_revision=PLANNER_PROTOCOL_REVISION,planner_attempt_started_at=self.clock(),phase='planning_visual_evidence',visual_input_error='planner_attempt_reserved',updated=self.clock())
+            if (revision_grant or continuation_grant) and selected!=PLANNER_PROTOCOL_REVISION:return False,False
+            if evidence_grant and self.clock()<max(float(evidence.get('previous_finished_at',self.clock()))+PLANNER_REARM_COOLDOWN,float(doc.get('speaker_review_next_allowed',0))):return False,False
+            if count==1 and old.get('planner_protocol_revision') in (PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION) and selected!=old['planner_protocol_revision']:return False,False
+            old.update(planner_attempted=True,planner_attempt_count=count+1,planner_protocol_revision=selected,planner_attempt_started_at=self.clock(),phase='planning_visual_evidence',visual_input_error='planner_attempt_reserved',updated=self.clock())
             if revision_grant:
                 old['planner_revision_attempt_count']=1;old['planner_protocol_revision']=PLANNER_PROTOCOL_REVISION;old.pop('planner_revision_authorized',None)
+            if evidence_grant:
+                old['planner_evidence_revision_count']=1;old.pop('planner_evidence_revision_authorized',None)
             if continuation_grant:
                 old['planner_503_continuation_count']=1;old.pop('planner_503_continuation_authorized',None)
             old.pop('planner_retry_authorized',None);old.pop('planner_rearm_reason',None);old.pop('planner_attempt_finished_at',None)

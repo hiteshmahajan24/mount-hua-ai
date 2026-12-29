@@ -253,7 +253,7 @@ class RenderBroker:
         if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False
         # Never overlap an explicitly armed/in-flight planner, including the user's 296 continuation.
         targets=set(policy['targets']);art_rows=[r for r in doc.get('art_jobs',{}).values() if r.get('chapter') in targets and r.get('state')=='queued']
-        if any(r.get('phase')=='planning_visual_evidence' or r.get('planner_retry_authorized') or r.get('planner_revision_authorized') or r.get('planner_503_continuation_authorized') for r in art_rows):return False
+        if any(r.get('phase')=='planning_visual_evidence' or r.get('planner_retry_authorized') or r.get('planner_revision_authorized') or r.get('planner_503_continuation_authorized') or r.get('planner_evidence_revision_authorized') for r in art_rows):return False
         marker=doc.get('gemini_verified_success',{});stamp=marker.get('at')
         if self.visual_worker and (type(stamp) not in (int,float) or not 0<=now-stamp<=SUCCESS_SECONDS):
             candidates=sorted((r for r in doc.get('art_jobs',{}).values() if r.get('chapter') in targets and type(r.get('planner_attempt_started_at')) in (int,float)),key=lambda r:r['planner_attempt_started_at'],reverse=True)
@@ -272,7 +272,7 @@ class RenderBroker:
             catalog=self.store.catalog()['chapters']
             for row in sorted(art_rows,key=lambda r:r['chapter']):
                 ch=row['chapter'];stamp=float(row.get('planner_attempt_finished_at',row.get('updated',0)));count=int(row.get('planner_attempt_count',1 if row.get('planner_attempted') else 0))
-                if count!=1 or row.get('visual_input_error') not in ('planner_attempt_already_used','planner_provider_503') or (row.get('visual_input_error')=='planner_attempt_already_used' and row.get('planner_protocol_revision')=='structured-checkpoint-v2') or ready_after(doc,stamp,now) or f'art:{ch}' in policy.get('actions',{}) or now<stamp+1800:continue
+                if count!=1 or row.get('visual_input_error') not in ('planner_attempt_already_used','planner_provider_503') or (row.get('visual_input_error')=='planner_attempt_already_used' and row.get('planner_protocol_revision') in ('structured-checkpoint-v2','evidence-span-checkpoint-v3')) or ready_after(doc,stamp,now) or f'art:{ch}' in policy.get('actions',{}) or now<stamp+1800:continue
                 if self.art_queue and catalog.get(str(ch),{}).get('version')==row['version'] and not self.art_queue.already_approved(ch,row['version']) and self.visual_worker.inputs.revision_plan_absent(ch,row['version']):candidate=('art',ch,row['version']);break
             if candidate is None and self.reviewer:
                 for row in sorted(doc['jobs'].values(),key=lambda r:r['chapter']):
