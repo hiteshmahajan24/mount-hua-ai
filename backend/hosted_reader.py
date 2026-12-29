@@ -1,6 +1,7 @@
 """Separate, model-free, owner-only reader for an ephemeral Render Free instance."""
 import base64,hashlib,hmac,json,math,os,re,secrets,time,threading,tempfile
 from collections import deque
+from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import parse_qs,urlparse
@@ -170,7 +171,13 @@ $("planner-form").addEventListener("submit",e=>{e.preventDefault();const row=sel
 def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
     frontend=Path(frontend).resolve() if frontend is not None else None
     if frontend is not None and not (frontend/"index.html").is_file():return create_app()
-    app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None,debug=False)
+    @asynccontextmanager
+    async def lifespan(app):
+        try:yield
+        finally:
+            broker=getattr(reader,"broker",None)
+            if broker is not None and hasattr(broker,"stop_worker"):broker.stop_worker()
+    app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None,debug=False,lifespan=lifespan)
     attempts=deque();attempt_lock=threading.Lock()
     @app.middleware('http')
     async def authorize(request,call_next):
@@ -286,6 +293,8 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
             for scene in verified['scenes']:asset_bytes(art,verified,scene['id'])
             return verified
         except (ArtError,ArchiveError,OSError):return None
+    from hosted_visual_qa import install as install_visual_qa
+    install_visual_qa(app,reader,art,verified_story_art)
     @app.get('/api/art/{chapter}/{version}')
     def story_art_index(chapter:int,version:str):
         from hosted_story_art import public_manifest

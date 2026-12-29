@@ -71,6 +71,10 @@ class RenderBroker:
         self.archive=archive;self.store=store;self.source=source;self.ledger=ledger;self.reviewer=reviewer;self.art_queue=configured_queue(ledger,store,window=getattr(archive,"work_window",None));self.visual_worker=configured_visual_worker(self.art_queue,archive,ledger)
         self.lookahead=work_lookahead()
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='colab-render');self.lock=threading.RLock();self.task=None;self.last_window=None;self.window_preparing=None
+        self.stop_event=threading.Event()
+        if self.visual_worker and hasattr(self.visual_worker,'inputs'):
+            self.visual_worker.inputs.stop_event=self.stop_event;self.visual_worker.inputs.event_allowed=lambda:self.window_preparing is None and not self.stop_event.is_set()
+    def stop_worker(self):self.stop_event.set()
     def eligible(self,row):
         scope=getattr(self.archive,"work_window",None)
         return scope is None or int(row["chapter"]) in scope()
@@ -169,7 +173,7 @@ class RenderBroker:
         return result
     def wake(self):
         with self.lock:
-            if self.task is None or self.task.done():self.task=self.pool.submit(self._drain)
+            if not self.stop_event.is_set() and (self.task is None or self.task.done()):self.task=self.pool.submit(self._drain)
     def auto_retry_eligible_failures(self,*,now=None):
         """Re-queue transient failed jobs after cooldown backoff, bounded by MAX_AUTO_RETRIES.
         Never retries permanent review gates or invalid inputs.
@@ -311,7 +315,7 @@ class RenderBroker:
         return False
     def _drain(self):
         while True:
-            if self.window_preparing is not None:return
+            if self.stop_event.is_set() or self.window_preparing is not None:return
             # Never claim/allocate while another user-authorized GPU runtime is active.
             try:
                 self.auto_retry_eligible_failures()

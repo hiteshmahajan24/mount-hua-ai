@@ -6,7 +6,7 @@ from hosted_catalog import decode,encode
 from hosted_story_art import ArtError
 from services.private_archive import _id,atomic,ArchiveMissing
 from hosted_visual_diagnostics import VisualInputIssue,PROVIDER_CODES
-from hosted_gpu_hold import allocation_details,record_hold
+from hosted_gpu_hold import allocation_details,record_hold,gpu_hold
 LOG=logging.getLogger("uvicorn.error")
 MAX_BATCH=4
 MAX_BYTES=64*1024*1024
@@ -79,7 +79,7 @@ class GroqCheckpoint(PlannerCheckpoint):
     def __init__(self,*args):
         super().__init__(*args)
         from hosted_groq_review import VISUAL_PROTOCOL,MODEL
-        self.protocol=VISUAL_PROTOCOL;self.model=MODEL
+        self.protocol=VISUAL_PROTOCOL;self.model=MODEL;self.stop_event=None;self.event_allowed=lambda:True
     def _entry(self,doc):
         row=doc.get('art_jobs',{}).get(f"{self.row['chapter']}:{self.row['version']}")
         grant=row.get('groq_visual',{}) if row else {}
@@ -88,25 +88,61 @@ class GroqCheckpoint(PlannerCheckpoint):
     def _slot(self,slot):
         if type(slot) is not int or not 0<=slot<90:raise InputsNotReady('planner_checkpoint_invalid')
         return f'{self.protocol}:{slot}'
+    def _shared_ready(self,doc,row,now):
+        from hosted_batch_recovery import readiness_probe_active,latest_failure
+        latest,latest_code=latest_failure(doc)
+        if latest>=float(row['groq_visual'].get('gemini_failed_at',0)) and latest_code!='planner_provider_503':return False
+        return not gpu_hold(doc) and not readiness_probe_active(doc,now) and not any(r.get('phase')=='planning_visual_evidence' or r.get('state')=='running' for r in doc.get('art_jobs',{}).values()) and not any(r.get('state')=='running' or (r.get('state')=='queued' and self.queue.eligible(r) and int(r.get('chapter',999999))<=row['chapter']) for r in doc.get('jobs',{}).values())
+    def wait_for_pacing(self,stop,event_allowed,provider_call):
+        from hosted_groq_review import request_admission,PACE_SECONDS
+        if stop.is_set() or not event_allowed():return False
+        doc=self.queue.ledger.read()[0]
+        try:row=self._entry(doc)
+        except InputsNotReady:return False
+        now=self.queue.clock()
+        if not self._shared_ready(doc,row,now):return False
+        if not provider_call:return True
+        status,at=request_admission(doc,now)
+        if status=='ready':return True
+        if status!='pacing' or not 0<at-now<=PACE_SECONDS:return False
+        if stop.wait(at-now) or not event_allowed():return False
+        doc=self.queue.ledger.read()[0]
+        try:row=self._entry(doc)
+        except InputsNotReady:return False
+        now=self.queue.clock()
+        return self._shared_ready(doc,row,now) and request_admission(doc,now)[0]=='ready'
     def reserve(self,slot,context,*,provider_call):
         from hosted_groq_review import reserve_request,GroqIssue
         key=self._slot(slot)
         def op(doc):
-            row=self._entry(doc);batches=row.setdefault('planner_batches',{});old=batches.get(key)
+            if self.stop_event is not None and (self.stop_event.is_set() or not self.event_allowed()):return False,False
+            try:row=self._entry(doc)
+            except InputsNotReady:return False,False
+            batches=row.setdefault('planner_batches',{});old=batches.get(key)
             if old:raise GroqIssue('groq_checkpoint_uncertain')
-            from hosted_batch_recovery import readiness_probe_active,latest_failure
-            latest,latest_code=latest_failure(doc)
-            if latest>=float(row['groq_visual'].get('gemini_failed_at',0)) and latest_code!='planner_provider_503':return False,False
-            if readiness_probe_active(doc,self.queue.clock()) or any(r.get('phase')=='planning_visual_evidence' or r.get('state')=='running' for r in doc.get('art_jobs',{}).values()) or any(r.get('state')=='running' for r in doc.get('jobs',{}).values()):return False,False
-            if provider_call and not reserve_request(doc,self.queue.clock()):return False,False
-            batches[key]={'context':context,'status':'reserved','attempt':4};row['groq_visual']['status']='running';return True,True
+            now=self.queue.clock()
+            if not self._shared_ready(doc,row,now):return False,False
+            if provider_call and not reserve_request(doc,now):return False,False
+            batches[key]={'context':context,'status':'reserved','attempt':4,'request_at':now if provider_call else None};row['groq_visual']['status']='running';return True,True
         if not self.queue.ledger.mutate(op):raise GroqDeferred()
     def save(self,slot,context,payload,*,provider_verified=False):
         # The same verified encrypted checkpoint path, never record Groq as Gemini success.
         return super().save(slot,context,payload,provider_verified=False)
+    def reconcile_usage(self,slot,context,total):
+        from hosted_groq_review import reconcile_actual_tokens,PER_REQUEST_RESERVED_TOKENS
+        key=self._slot(slot)
+        def op(doc):
+            row=self._entry(doc);batch=row.get('planner_batches',{}).get(key,{})
+            if batch.get('status')!='complete' or batch.get('context')!=context or batch.get('request_at') is None or 'actual_tokens' in batch:return False,None
+            if type(total) is int and total>PER_REQUEST_RESERVED_TOKENS:
+                doc.setdefault('groq_usage',{})['hold']={'code':'groq_usage_exceeds_reservation','at':self.queue.clock()};batch['actual_usage_exceeded']=True;return True,None
+            if not reconcile_actual_tokens(doc,batch['request_at'],total):return False,None
+            batch['actual_tokens']=total;return True,None
+        try:self.queue.ledger.mutate(op)
+        except Exception:pass # keep full reservation when reconciliation cannot be verified
 
 class ApprovedInputs:
-    def __init__(self,metadata,backend,key,index,archive,store,planner=None,queue=None,model_valid=True,groq=None):self.groq=groq;self.metadata=metadata;self.backend=backend;self.key=key;self.index=index;self.archive=archive;self.store=store;self.planner=planner;self.queue=queue;self.model_valid=model_valid
+    def __init__(self,metadata,backend,key,index,archive,store,planner=None,queue=None,model_valid=True,groq=None):self.stop_event=None;self.event_allowed=lambda:True;self.groq=groq;self.metadata=metadata;self.backend=backend;self.key=key;self.index=index;self.archive=archive;self.store=store;self.planner=planner;self.queue=queue;self.model_valid=model_valid
     def read(self,kind,oid):
         b,_=self.metadata.read(_id(oid));return decode(kind,b,self.key)
     def _reference(self,name,record):
@@ -205,8 +241,18 @@ class ApprovedInputs:
             if use_groq:
                 from hosted_groq_review import GroqIssue
                 try:
-                    beats=planner.plan_next(raw_rows,index,GroqCheckpoint(self.queue,self.metadata,self.backend,self.key,row))
-                    if beats is None:raise GroqDeferred()
+                    checkpoint=GroqCheckpoint(self.queue,self.metadata,self.backend,self.key,row)
+                    if self.stop_event is None:beats=planner.plan_next(raw_rows,index,checkpoint)
+                    else:
+                        checkpoint.stop_event=self.stop_event;checkpoint.event_allowed=self.event_allowed
+                        def still_approved():
+                            if not self.event_allowed():return False
+                            try:
+                                _,tag=self.metadata.read(self.index)
+                                return tag==index_tag and self.store.catalog()['chapters'].get(str(row['chapter']),{}).get('version')==row['version'] and not self.queue.already_approved(row['chapter'],row['version'])
+                            except Exception:return False
+                        beats=planner.plan_next(raw_rows,index,checkpoint,continue_wait=lambda call:checkpoint.wait_for_pacing(self.stop_event,still_approved,call))
+                    if beats is None or self.queue.ledger.read()[0].get('groq_usage',{}).get('hold'):raise GroqDeferred()
                 except GroqDeferred:raise
                 except GroqIssue as exc:
                     self.queue.finish_groq_visual(row,'failed',exc.code);raise GroqDeferred() from None

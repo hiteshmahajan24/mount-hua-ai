@@ -279,7 +279,7 @@ class GroqVisualPlanner(AutomaticVisualPlanner):
         output=self.client.request(*self.request_parts(cues,allowed,previous))
         if not isinstance(output,dict) or set(output)!={'decisions'}:raise GroqIssue('groq_response_invalid')
         return output['decisions']
-    def plan_next(self,rows,index,checkpoint):
+    def plan_next(self,rows,index,checkpoint,*,continue_wait=None):
         from hosted_groq_review import MODEL as GROQ_MODEL,VISUAL_PROTOCOL,request_payload,GroqIssue
         cues,allowed=self.preflight(rows,index);result=[];position=0;slot=0;used=False
         words=lambda text:re.findall(r'[\w]+',text.casefold())
@@ -303,7 +303,8 @@ class GroqVisualPlanner(AutomaticVisualPlanner):
             cached=checkpoint.load(slot,context)
             if cached is not None:result.extend(restore_checkpoint(cached,batch,allowed,previous,protocol=EVIDENCE_PROTOCOL_REVISION))
             else:
-                if used:return None
+                if used and continue_wait is None:return None
+                if continue_wait is not None and not continue_wait(bool(normal)):return None
                 checkpoint.reserve(slot,context,provider_call=bool(normal))
                 raw_response=self.request(normal,allowed,prior) if normal else []
                 grounded=resolve_span_decisions(raw_response,normal);span_ids={item['cue']:item['evidence_id'] for item in raw_response}
@@ -313,6 +314,8 @@ class GroqVisualPlanner(AutomaticVisualPlanner):
                     for field in ('prompt','negative','location','action','memory','emotion'):
                         tokens=words(item[field]);evidence=raw['evidence']
                         if (len(evidence)>=24 and evidence.casefold() in item[field].casefold()) or any(tuple(tokens[j:j+8]) in grams for j in range(len(tokens)-7)):raise VisualInputIssue('planner_validation_source_echo')
-                checkpoint.save(slot,context,checkpoint_payload(candidate,checked,batch,span_ids=span_ids),provider_verified=bool(normal));result.extend(checked);used=bool(normal)
+                checkpoint.save(slot,context,checkpoint_payload(candidate,checked,batch,span_ids=span_ids),provider_verified=bool(normal))
+                if normal and type(getattr(self.client,'last_usage_tokens',None)) is int and hasattr(checkpoint,'reconcile_usage'):checkpoint.reconcile_usage(slot,context,self.client.last_usage_tokens)
+                result.extend(checked);used=bool(normal)
             position+=count;slot+=1
         validated_semantics([c['id'] for c in cues],result);return result
