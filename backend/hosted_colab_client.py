@@ -152,12 +152,50 @@ def initial_uploads(driver_bytes,manifest,entries):
         uploads.append(("audiostudio_request.json",json.dumps(manifest,ensure_ascii=False).encode()))
     return uploads
 
-def render_manifest(job, manifest, progress=lambda phase: None):
+def merge_audio_parts(job,manifest,verified):
+    import pathlib,zipfile,hashlib
+    from bundle_verify import verify_bundle
+    entries=manifest["artifacts"]
+    out=pathlib.Path(job)/("auto-colab-merged-"+uuid.uuid4().hex+".zip")
+    allmeta=[]
+    with zipfile.ZipFile(out,"x",compression=zipfile.ZIP_STORED) as dest:
+        for path,subdoc in verified:
+            bm,items,_=verify_bundle(path,subdoc)
+            with zipfile.ZipFile(path) as src:
+                for item in items:
+                    dest.writestr(item["file"],src.read(item["file"]));allmeta.append(item)
+        expected={a["slot"] for a in entries}
+        if len(allmeta)!=len(expected) or {a["slot"] for a in allmeta}!=expected:raise RuntimeError("Batch merge incomplete")
+        dest.writestr("manifest.json",json.dumps({"schema":"audiostudio-colab-artifacts-v1","job":manifest["job"],"noncommercial":True,"request_sha256":hashlib.sha256(json.dumps(manifest,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest(),"artifacts":allmeta,"note":"Verified independent GPU batches"},ensure_ascii=False))
+    verify_bundle(out,manifest)
+    return out
+
+def render_manifest(job, manifest, progress=lambda phase: None, *, checkpoints=None):
     """Only upload validated artifact manifest and reviewed driver; import through local API."""
     import base64, pathlib, re
     from urllib.parse import urlparse
     from colab_batch_driver import validate
     entries=validate(manifest,confirm_noncommercial=True)
+    # For hosted speech, hydrate exact durable batches before any GPU request.
+    # Keep original 4-cue grouping and seed order; local/non-speech paths unchanged.
+    parts=[];restored={};partial=None
+    if checkpoints is not None:
+        import hashlib,zipfile
+        from bundle_verify import verify_bundle
+        if not all(x["engine"].startswith("Qwen/") for x in entries):raise RuntimeError("Hosted audio checkpoint requires Qwen speech")
+        parts=[{**manifest,"artifacts":entries[i:i+4]} for i in range(0,len(entries),4)]
+        checkpoints.guard()
+        checkpoints.init(manifest,parts)
+        partial=pathlib.Path(job)/"partial-colab";partial.mkdir(exist_ok=True)
+        for index,subdoc in enumerate(parts):
+            digest=hashlib.sha256(json.dumps(subdoc,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
+            out=partial/(f"part-{index:03d}-{digest[:16]}.zip")
+            if checkpoints.restore(index,subdoc,out):
+                restored[index]=out
+        progress(f"Restored {sum(len(parts[i]['artifacts']) for i in restored)} verified Drive speech cues")
+        if len(restored)==len(parts):
+            return merge_audio_parts(job,manifest,[(restored[i],p) for i,p in enumerate(parts)])
+    if checkpoints is not None:checkpoints.guard()
     progress("Checking free T4 eligibility")
     if not eligible_t4(): raise RuntimeError("Free T4 is not eligible")
     if call("list_runtimes",{}).get("runtimes"): raise RuntimeError("Colab already has a runtime; finish it first")
@@ -180,6 +218,7 @@ def render_manifest(job, manifest, progress=lambda phase: None):
         except (httpx.TimeoutException,httpx.RemoteProtocolError):
             return call("execute_code",args,timeout)
     try:
+        if checkpoints is not None:checkpoints.guard()
         progress("Allocating free T4 GPU")
         r=create_runtime_rest(uid)
         if r.get("name")!=runtime:raise RuntimeError("Unexpected runtime identity")
@@ -205,7 +244,7 @@ def render_manifest(job, manifest, progress=lambda phase: None):
         # cache and virtualenv are reused on the same temporary runtime.
         qw=[x for x in entries if x["engine"].startswith("Qwen/")]
         rest=[x for x in entries if not x["engine"].startswith("Qwen/")]
-        if len(qw)>4:
+        if len(qw)>4 or checkpoints is not None:
             from bundle_verify import verify_bundle
             import hashlib,zipfile
             parts=[qw[i:i+4] for i in range(0,len(qw),4)]
@@ -213,12 +252,17 @@ def render_manifest(job, manifest, progress=lambda phase: None):
             partial=pathlib.Path(job)/"partial-colab";partial.mkdir(exist_ok=True)
             verified=[]
             for index,part in enumerate(parts):
+                if checkpoints is not None:checkpoints.guard()
                 subdoc={**manifest,"artifacts":part}
                 digest=hashlib.sha256(json.dumps(subdoc,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
                 out=partial/(f"part-{index:03d}-{digest[:16]}.zip")
+                if checkpoints is not None and index in restored:
+                    verified.append((restored[index],subdoc));progress(f"Verified and saved GPU batch {index+1}/{len(parts)}");continue
                 if out.is_file():
                     try:
-                        verify_bundle(out,subdoc);verified.append((out,subdoc));continue
+                        verify_bundle(out,subdoc)
+                        if checkpoints is not None:checkpoints.save(index,subdoc,out)
+                        verified.append((out,subdoc));continue
                     except (ValueError,AssertionError,OSError,zipfile.BadZipFile):
                         out=partial/(f"part-{index:03d}-{digest[:16]}-retry-{uuid.uuid4().hex[:8]}.zip")
                 progress(f"Rendering verified GPU batch {index+1}/{len(parts)} ({len(part)} assets)")
@@ -243,22 +287,12 @@ def render_manifest(job, manifest, progress=lambda phase: None):
                                 total+=len(chunk)
                                 if total>256*1024*1024:raise RuntimeError("Bundle exceeds local safety limit")
                                 f.write(chunk)
-                verify_bundle(out,subdoc);verified.append((out,subdoc))
+                verify_bundle(out,subdoc)
+                if checkpoints is not None:checkpoints.save(index,subdoc,out)
+                verified.append((out,subdoc))
                 progress(f"Verified and saved GPU batch {index+1}/{len(parts)}")
             progress("Merging verified GPU batches")
-            out=pathlib.Path(job)/("auto-colab-merged-"+uuid.uuid4().hex+".zip")
-            allmeta=[]
-            with zipfile.ZipFile(out,"x",compression=zipfile.ZIP_STORED) as dest:
-                for path,subdoc in verified:
-                    bm,items,_=verify_bundle(path,subdoc)
-                    with zipfile.ZipFile(path) as src:
-                        for item in items:
-                            dest.writestr(item["file"],src.read(item["file"]));allmeta.append(item)
-                expected={a["slot"] for a in entries}
-                if len(allmeta)!=len(expected) or {a["slot"] for a in allmeta}!=expected:raise RuntimeError("Batch merge incomplete")
-                dest.writestr("manifest.json",json.dumps({"schema":"audiostudio-colab-artifacts-v1","job":manifest["job"],"noncommercial":True,"request_sha256":hashlib.sha256(json.dumps(manifest,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest(),"artifacts":allmeta,"note":"Verified independent GPU batches"},ensure_ascii=False))
-            verify_bundle(out,manifest)
-            return out
+            return merge_audio_parts(job,manifest,verified)
         # Small jobs retain original single-pass workflow.
         r=execute("import sys, json, shutil\nfrom pathlib import Path\nsys.path.insert(0,'/content')\nfrom audiostudio_driver import render_batch\ndoc=json.loads(Path('/content/audiostudio_request.json').read_text())\nbundle=render_batch(doc,confirm_noncommercial=True)\nshutil.copyfile(bundle, '/content/audiostudio_result.zip')\nprint('AUDIOSTUDIO_BUNDLE_READY')",605)
         if r.get("executionError") or "AUDIOSTUDIO_BUNDLE_READY" not in json.dumps(r):

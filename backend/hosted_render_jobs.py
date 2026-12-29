@@ -3,10 +3,11 @@ import threading,time,tempfile,uuid,os,re,logging
 import httpx
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-from services.private_archive import ArchiveError,PrivateArchive,atomic,validate,generation_window,work_lookahead,WORK_FORWARD
+from services.private_archive import archive_catalog_record,ArchiveError,PrivateArchive,atomic,validate,generation_window,work_lookahead,WORK_FORWARD
 from hosted_catalog import MetadataDrive,encode,decode,validate_catalog
 from hosted_sources import SourceArchive
 from hosted_qwen_render import render
+from hosted_audio_checkpoint import AudioCheckpointPaused
 from hosted_speaker_auto import configured_reviewer,future_cast
 from hosted_art_queue import MIN_AUTO_CHAPTER,active_art,configured_queue,has_ready_earlier_art
 from hosted_story_art import ArtError,MAX_CUE_BYTES
@@ -21,6 +22,7 @@ LOG=logging.getLogger("uvicorn.error")
 def failure_code(exc):
     if isinstance(exc,ArchiveError):
         v=str(exc)
+        if v.startswith('Private audio checkpoint'):return 'audio_checkpoint_invalid'
         if v.startswith(('Private Drive','Durable metadata','Durable private','Render ledger','Private revision','Strong private')):return 'private_storage_metadata'
         if v in ('Invalid source cue','Chapter exceeds validated remote cue limit'):return 'invalid_render_input'
         return 'private_archive_validation'
@@ -64,14 +66,14 @@ LOOKAHEAD_CHAPTERS=WORK_FORWARD
 AUTO_RETRY_COOLDOWN_SECONDS=max(60,int(os.environ.get('MOUNT_HUA_AUTO_RETRY_COOLDOWN_SECONDS',str(15*60))))
 MAX_AUTO_RETRIES=max(0,min(10,int(os.environ.get('MOUNT_HUA_MAX_AUTO_RETRIES','5'))))
 NON_RETRYABLE_PHASES={'speaker_attribution_review_required','cast_review_required'}
-NON_RETRYABLE_ERRORS={'invalid_render_input'}
+NON_RETRYABLE_ERRORS={'invalid_render_input','audio_checkpoint_invalid'}
 
 class RenderBroker:
     def __init__(self,archive,store,source,ledger,reviewer=None,lookahead=None):
         self.archive=archive;self.store=store;self.source=source;self.ledger=ledger;self.reviewer=reviewer;self.art_queue=configured_queue(ledger,store,window=getattr(archive,"work_window",None));self.visual_worker=configured_visual_worker(self.art_queue,archive,ledger)
         self.lookahead=work_lookahead()
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='colab-render');self.lock=threading.RLock();self.task=None;self.last_window=None;self.window_preparing=None
-        self.stop_event=threading.Event()
+        self.stop_event=threading.Event();self.worker_epoch=uuid.uuid4().hex
         if self.visual_worker and hasattr(self.visual_worker,'inputs'):
             self.visual_worker.inputs.stop_event=self.stop_event;self.visual_worker.inputs.event_allowed=lambda:self.window_preparing is None and not self.stop_event.is_set()
     def stop_worker(self):self.stop_event.set()
@@ -99,6 +101,10 @@ class RenderBroker:
             if old and (old['state'] in ('queued','running','complete') or not retry):return False,dict(old)
             if old and old.get('state')=='failed' and allocation_retry_hold(old.get('failure_code')) and (not existing or existing!=old):return False,dict(old)
             stamp=time.time() if priority_ts is None else priority_ts
+            if old and old.get('audio_checkpoints'):
+                # Preserve stable chapter/source identity; checkpoint validation rejects changed source.
+                old.update(state='queued',phase='checkpoint_retry_queued',updated=stamp)
+                return True,dict(old)
             row={'chapter':ch,'job':uuid.uuid4().hex,'state':'queued','phase':'queued','done':0,'total':0,'updated':stamp}
             doc['jobs'][str(ch)]=row;return True,dict(row)
         row=self.ledger.mutate(op)
@@ -106,16 +112,35 @@ class RenderBroker:
         return row
     def recover_stale(self,ch):
         """Safely release a stuck `running` audio lock only after verifying no Colab runtime is active."""
-        if call("list_runtimes",{}).get("runtimes"):
+        if call("list_runtimes",{}).get("runtimes")!=[]:
             raise RuntimeError("Colab already has a runtime; finish it first")
         def op(doc):
             row=doc['jobs'].get(str(ch))
             if not row or row.get('state')!='running':return False,dict(row) if row else None
-            row.update(state='queued',phase='recovered_after_idle_runtime',updated=time.time())
+            row.update(state='queued',phase='recovered_after_idle_runtime',updated=time.time());row.pop('claim_id',None);row.pop('claim_epoch',None)
             return True,dict(row)
         row=self.ledger.mutate(op)
         if row and row.get('state')=='queued':self.wake()
         return row or {'chapter':ch,'state':'not_found'}
+    def recover_checkpointed_stale_claim(self,doc,*,now=None):
+        # No claim stealing on ordinary transient latency: only an older fenced process,
+        # current scope, no ledger hold or active visual work, and provider-confirmed idle.
+        # This is a crash lease safety threshold, not a delay on successful audio.
+        stamp=time.time() if now is None else now
+        rows=[r for r in doc['jobs'].values() if r.get('state')=='running']
+        if gpu_hold(doc) or active_art(doc) or len(rows)!=1:return False
+        row=rows[0]
+        if not row.get('claim_id') or not row.get('claim_epoch') or row['claim_epoch']==self.worker_epoch or not row.get('audio_checkpoints') or not self.eligible(row) or stamp-float(row.get('updated',0))<900:return False
+        if call('list_runtimes',{}).get('runtimes')!=[]:return False
+        def op(current):
+            old=current['jobs'].get(str(row['chapter']))
+            if old!=row or gpu_hold(current) or active_art(current) or any(r.get('state')=='running' and r.get('job')!=row['job'] for r in current['jobs'].values()):return False,False
+            old.update(state='queued',phase='checkpoint_crash_recovered',updated=stamp);old.pop('claim_id',None);old.pop('claim_epoch',None)
+            return True,True
+        return self.ledger.mutate(op)
+    def _claim_guard(self,ch,jid,claim):
+        row=self.ledger.read()[0]['jobs'].get(str(ch),{})
+        if row.get('job')!=jid or row.get('state')!='running' or row.get('claim_id')!=claim:raise ArchiveError('Private audio checkpoint claim changed')
     def window(self,ch):
         # Sliding lookahead: while listening to ch, queue ch+1..ch+lookahead (default 7)
         # sequentially one by one. Moving to ch+1 automatically queues the next 8th chapter.
@@ -225,12 +250,12 @@ class RenderBroker:
             # Chapter-first binge priority: finish runnable images for an earlier chapter
             # before starting audio for a later chapter.
             if has_ready_earlier_art(doc,row['chapter'],getattr(self.art_queue,"eligible",None)):return False,None
-            row.update(state='running',phase='checking_source',updated=time.time());return True,dict(row)
+            row.update(state='running',phase='checking_source',updated=time.time(),claim_id=uuid.uuid4().hex,claim_epoch=self.worker_epoch);return True,dict(row)
         return self.ledger.mutate(op)
-    def _mark(self,ch,jid,phase,done,total,state='running',audit=None,error=None,provider=None):
+    def _mark(self,ch,jid,phase,done,total,state='running',audit=None,error=None,provider=None,*,claim=None):
         def op(doc):
             row=doc['jobs'].get(str(ch))
-            if not row or row['job']!=jid:raise ArchiveError("Render job identity changed")
+            if not row or row['job']!=jid or claim is not None and (row.get('claim_id')!=claim or row.get('state')!='running'):raise ArchiveError("Render job identity changed")
             row.update(state=state,phase=phase,done=done,total=total,updated=time.time())
             if audit is not None:row['attribution_audit']=audit
             if error is not None:row['failure_code']=error
@@ -320,7 +345,9 @@ class RenderBroker:
             try:
                 self.auto_retry_eligible_failures()
                 doc=self.ledger.read()[0];jobs=doc['jobs'].values()
-                if any(r.get('state')=='running' for r in jobs):return
+                if any(r.get('state')=='running' for r in jobs):
+                    if not self.recover_checkpointed_stale_claim(doc):return
+                    doc=self.ledger.read()[0];jobs=doc['jobs'].values()
                 if self.apply_batch_recovery(doc):
                     doc=self.ledger.read()[0];jobs=doc['jobs'].values()
                 # Prepare eligible earlier art before claiming later audio. Art-only work must also drain.
@@ -328,28 +355,35 @@ class RenderBroker:
                 if gpu_hold(self.ledger.read()[0]):return
                 ready=[r for r in jobs if r.get('state')=='queued' and self.eligible(r)]
                 if not ready or self.earlier_review_hold(doc,min(r['chapter'] for r in ready)):return
-                if not eligible_t4() or call("list_runtimes",{}).get("runtimes")!=[]:return
+                earliest=min(ready,key=lambda r:(r['chapter'],r['updated']))
+                cp=earliest.get('audio_checkpoints',{})
+                parts=cp.get('context',{}).get('parts',[])
+                receipts=cp.get('receipts',{})
+                # A complete checkpoint set can be assembled without GPU capacity.
+                # Unverified sets never bypass the normal idle/free gate.
+                all_saved=bool(parts) and len(receipts)==len(parts) and all(x.get('state')=='verified' for x in receipts.values())
+                if not all_saved and (not eligible_t4() or call("list_runtimes",{}).get("runtimes")!=[]):return
                 row=self._claim()
             except Exception:return
             if not row:return
-            ch=row['chapter'];jid=row['job'];last=['checking_source',0,0]
+            ch=row['chapter'];jid=row['job'];claim=row['claim_id'];last=['checking_source',0,0]
             def mark(phase,done,total):
                 last[:]=[phase,done,total]
-                self._mark(ch,jid,phase,done,total)
+                self._mark(ch,jid,phase,done,total,claim=claim)
             try:
                 # Recheck durable catalog to skip any intervening import.
                 if str(ch) in self.store.catalog()['chapters']:
-                    self._mark(ch,jid,'already_archived',0,0,'complete');continue
+                    self._mark(ch,jid,'already_archived',0,0,'complete',claim=claim);continue
                 try:
                     if self.reviewer and ch>=getattr(self.source,'min_chapter',1):
-                        self._mark(ch,jid,'speaker_review',0,0)
+                        self._mark(ch,jid,'speaker_review',0,0,claim=claim)
                         outcome=self.reviewer.resolve(self.source,ch);audit=outcome['audit']
                         if outcome['deferred']:
-                            self._mark(ch,jid,'speaker_review_cooldown',0,0,'queued',audit);return
+                            self._mark(ch,jid,'speaker_review_cooldown',0,0,'queued',audit,claim=claim);return
                         plan=outcome['plan']
                         if plan is None:
-                            self._mark(ch,jid,'speaker_attribution_review_required',0,0,'failed',audit);continue
-                        self._mark(ch,jid,'speaker_review_shadow_fallback' if audit.get('legacy_fallback') else 'speaker_review_verified',0,len(plan),'running',audit)
+                            self._mark(ch,jid,'speaker_attribution_review_required',0,0,'failed',audit,claim=claim);continue
+                        self._mark(ch,jid,'speaker_review_shadow_fallback' if audit.get('legacy_fallback') else 'speaker_review_verified',0,len(plan),'running',audit,claim=claim)
                     else:plan=self.source.render_plan(ch)
                     # Only future, verified plans go through new automatic casting.
                     # Reviewed explicit scene receipts already validate their own cast.
@@ -360,40 +394,48 @@ class RenderBroker:
                             if self.source.mode=='shadow' and not self.source.has_review(ch):
                                 audit['legacy_fallback']=True
                                 plan=self.source.get()['plans'][str(ch)]
-                                self._mark(ch,jid,'cast_review_shadow_fallback',0,len(plan),'running',audit)
+                                self._mark(ch,jid,'cast_review_shadow_fallback',0,len(plan),'running',audit,claim=claim)
                             else:
-                                self._mark(ch,jid,'cast_review_required',0,0,'failed',audit);continue
+                                self._mark(ch,jid,'cast_review_required',0,0,'failed',audit,claim=claim);continue
                 except ArchiveError:
-                    self._mark(ch,jid,'speaker_attribution_review_required',0,0,'failed');continue
+                    self._mark(ch,jid,'speaker_attribution_review_required',0,0,'failed',claim=claim);continue
                 mark('source_plan_verified',0,len(plan))
                 with tempfile.TemporaryDirectory(prefix='.mh-colab-',dir=self.archive.root) as temp:
-                    folder,duration=render(ch,plan,jid,Path(temp),mark)
+                    if hasattr(self.archive,'backend'):
+                        from hosted_audio_checkpoint import AudioCheckpoints
+                        checkpoints=AudioCheckpoints(self.ledger,self.archive.backend,ch,jid,plan,claim=claim,stop_event=self.stop_event)
+                        folder,duration=render(ch,plan,jid,Path(temp),mark,checkpoints=checkpoints)
+                    else:folder,duration=render(ch,plan,jid,Path(temp),mark)
                     mark('validating_final_audio',len(plan),len(plan))
                     version=jid;dest=self.archive._folder(ch,version);dest.parent.mkdir(parents=True,exist_ok=True)
                     if not dest.exists():os.replace(folder,dest)
                     validate(dest,ch);atomic(self.archive.root/str(ch)/'current.json',{'version':version,'duration':duration,'private':True,'noncommercial':True,'source_text_authorized':False})
                     mark('archiving',len(plan),len(plan));rec=self.archive.archive(ch,version)
+                    # A recovered stale process may not publish after another claim fences it.
+                    self._claim_guard(ch,jid,claim)
                     # Catalog updates use verified conditional Drive writes. No replacement of existing media.
                     mark('publishing_catalog',len(plan),len(plan))
                     doc,tag=self.store._read('catalog',self.store.catalog_id)
                     if str(ch) not in doc['chapters']:
-                        doc['chapters'][str(ch)]={'title':f'Chapter {ch}','version':version,'duration':duration,'archive':{k:rec[k] for k in ('id','manifest_hash','cipher_hash','state')},'source_text_authorized':False}
+                        doc['chapters'][str(ch)]={'title':f'Chapter {ch}','version':version,'duration':duration,'archive':archive_catalog_record(rec),'source_text_authorized':False}
                         self.store.transport.replace(self.store.catalog_id,encode('catalog',validate_catalog(doc),self.store.key),tag)
                         actual=self.store.catalog()
                         if actual!=doc:raise ArchiveError("Published edition was not verified")
-                    self._mark(ch,jid,'verified_in_drive',len(plan),len(plan),'complete')
+                    self._mark(ch,jid,'verified_in_drive',len(plan),len(plan),'complete',claim=claim)
                     if self.art_queue and ch>=MIN_AUTO_CHAPTER:
                         try:
                             with (dest/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
                             self.art_queue.enqueue(ch,version,blob)
                         except (ArchiveError,ArtError,OSError):pass
                     self.archive.prune()
+            except AudioCheckpointPaused:
+                self._mark(ch,jid,'checkpoint_paused_cleanly',last[1],last[2],'queued',claim=claim);return
             except Exception as exc:
                 code=failure_code(exc);provider=allocation_details(exc)
                 if provider:code='colab_allocate_'+provider['provider_status'].lower()
                 elif last[0]=='Allocating free T4 GPU' and not allocation_retry_hold(code):code='colab_allocation_uncertain'
                 LOG.warning('Mount Hua chapter %d failed at %s (%s; %d/%d)',ch,last[0],code,last[1],last[2])
-                try:self._mark(ch,jid,last[0],last[1],last[2],'failed',error=code,provider=provider)
+                try:self._mark(ch,jid,last[0],last[1],last[2],'failed',error=code,provider=provider,claim=claim)
                 except Exception:LOG.warning('Mount Hua chapter %d failure state not saved',ch)
                 # No blind allocation retries; later explicit retry can request again.
                 return

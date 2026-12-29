@@ -113,6 +113,39 @@ class TestJobs(unittest.TestCase):
   self.assertEqual(rec['state'],'queued')
   self.assertEqual(rec['phase'],'recovered_after_idle_runtime')
   self.assertEqual(rec['job'],row['job'])
+ def test_checkpoint_crash_auto_recovery_fences_old_claim_and_requires_idle(self):
+  from unittest.mock import patch
+  import time
+  row=self.broker.queue(295);r=self.broker._claim();now=time.time()
+  cp={'context':{'parts':['digest']},'receipts':{'0':{'state':'verified'}}}
+  self.ledger.mutate(lambda d:(True,d['jobs']['295'].update(audio_checkpoints=cp,updated=now-901)))
+  snapshot=self.ledger.read()[0]
+  # A still-live owner process cannot claim its own stale row.
+  with patch('hosted_render_jobs.call') as provider:
+   self.assertFalse(self.broker.recover_checkpointed_stale_claim(snapshot,now=now));provider.assert_not_called()
+  self.broker.worker_epoch='new-process'
+  with patch('hosted_render_jobs.call',return_value={'runtimes':[{'name':'active'}]}):
+   self.assertFalse(self.broker.recover_checkpointed_stale_claim(snapshot,now=now))
+  with patch('hosted_render_jobs.call',return_value={'runtimes':[]}):
+   self.assertTrue(self.broker.recover_checkpointed_stale_claim(snapshot,now=now))
+  again=self.broker._claim();self.assertEqual(again['job'],row['job']);self.assertNotEqual(again['claim_id'],r['claim_id']);self.assertEqual(again['audio_checkpoints'],cp)
+  with self.assertRaises(ArchiveError):self.broker._mark(295,row['job'],'old worker',4,8,claim=r['claim_id'])
+  self.broker._mark(295,row['job'],'resumed worker',4,8,claim=again['claim_id'])
+ def test_crash_recovery_never_clears_gpu_hold_or_retries_fresh_claim(self):
+  from unittest.mock import patch
+  from hosted_gpu_hold import safe_hold
+  import time
+  r=self.broker.queue(295);self.broker._claim();now=time.time()
+  self.ledger.mutate(lambda d:(True,d['jobs']['295'].update(audio_checkpoints={'context':{},'receipts':{}},updated=now-60)))
+  self.broker.worker_epoch='new-process'
+  with patch('hosted_render_jobs.call') as provider:
+   self.assertFalse(self.broker.recover_checkpointed_stale_claim(self.ledger.read()[0],now=now));provider.assert_not_called()
+  def hold(d):
+   d['jobs']['295']['updated']=now-901;d['gpu_hold']=safe_hold('runtime_cleanup_unconfirmed',now)
+   return True,None
+  self.ledger.mutate(hold)
+  with patch('hosted_render_jobs.call') as provider:
+   self.assertFalse(self.broker.recover_checkpointed_stale_claim(self.ledger.read()[0],now=now));provider.assert_not_called()
  def test_auto_retry_backoff_and_skips_review_gates(self):
   import time
   now=time.time()

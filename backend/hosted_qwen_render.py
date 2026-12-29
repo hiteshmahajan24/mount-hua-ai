@@ -25,16 +25,18 @@ def build_manifest(plan,jobid):
         a["expression_sha256"]=qwen_hash(a);entries.append(a)
     return {"job":jobid,"noncommercial":True,"artifacts":entries}
 
-def render(chapter,plan,jobid,work,progress,*,bundle_override=None):
+def render(chapter,plan,jobid,work,progress,*,bundle_override=None,checkpoints=None):
     manifest=build_manifest(plan,jobid)
     progress("Validating remote request",0,len(plan))
     last_done=0
     def report(phase):
         nonlocal last_done
         match=re.search(r'Verified and saved GPU batch (\d+)/(\d+)',phase)
+        restore=re.search(r'Restored (\d+) verified Drive speech cues',phase)
+        if restore:last_done=max(last_done,min(len(plan),int(restore[1])))
         if match:last_done=max(last_done,min(len(plan),int(match[1])*4))
         progress(phase,last_done,len(plan))
-    zip_path=bundle_override if bundle_override is not None else render_manifest(work,manifest,progress=report)
+    zip_path=bundle_override if bundle_override is not None else render_manifest(work,manifest,progress=report,**({"checkpoints":checkpoints} if checkpoints is not None else {}))
     _,items,skipped=verify_bundle(zip_path,manifest)
     if skipped:raise ArchiveError("Unexpected extra GPU artifacts")
     folder=work/"verified-qwen";folder.mkdir(exist_ok=False);audio=folder/"audio.mp3";frames=0;cues=[];ff=imageio_ffmpeg.get_ffmpeg_exe()

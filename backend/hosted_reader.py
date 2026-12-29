@@ -1,15 +1,15 @@
 """Separate, model-free, owner-only reader for an ephemeral Render Free instance."""
 import base64,hashlib,hmac,json,math,os,re,secrets,time,threading,tempfile
-from collections import deque
+from collections import deque,OrderedDict
 from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import parse_qs,urlparse
 from dataclasses import dataclass
 from fastapi import FastAPI,Request,HTTPException
-from fastapi.responses import HTMLResponse,JSONResponse,PlainTextResponse,RedirectResponse,FileResponse,Response
+from fastapi.responses import HTMLResponse,JSONResponse,PlainTextResponse,RedirectResponse,FileResponse,Response,StreamingResponse
 from starlette.concurrency import run_in_threadpool
-from services.private_archive import chapter_window,status_window, PrivateArchive,ArchiveError,atomic,load,MEDIA,SOURCE,_version,validate
+from services.private_archive import chapter_window,status_window, PrivateArchive,ArchiveError,ArchiveRangeUnsupported,atomic,load,MEDIA,SOURCE,_version,validate,validate_stream_index
 from hosted_catalog import DurableCatalog,MetadataDrive
 
 COOKIE='__Host-mh_session'; LOGIN_COOKIE='__Host-mh_login'; SESSION_SECONDS=8*3600
@@ -125,9 +125,72 @@ class Reader:
         from hosted_gpu_hold import gpu_hold
         hold=gpu_hold(ledger_doc) if ledger_doc is not None else None
         return {'gpu_hold':hold,'center':ch,'worker_connected':self.broker is not None,'prefetch_running':self.task is not None and not self.task.done(),'chapters':rows}
-    def lease(self,ch,v,name):
+
+    def playback_entry(self,ch,v,name):
         row=self.entry(ch,v)
         if name not in MEDIA|{SOURCE} or name==SOURCE and not row['source_text_authorized']:raise HTTPException(404,'Artifact not available')
+        return row
+
+    def progressive(self,ch,v,name,request):
+        row=self.playback_entry(ch,v,name);record=row['archive']
+        if 'stream' not in record or self.archive._folder(ch,v).is_dir():return None
+        index=validate_stream_index(record['stream']);member=index['files'].get(name)
+        if member is None:raise HTTPException(404,'Artifact not available')
+        self.prepare(ch,row)
+        size=member['bytes'];etag='"'+member['sha256']+'"';headers={'Accept-Ranges':'bytes','ETag':etag}
+        extent=request.headers.get('range')
+        if request.headers.get('if-range') not in (None,etag):extent=None
+        # The browser requests a single range. RFC allows ignoring multipart
+        # requests; do not invent a multipart response or mislabel partial bytes.
+        if extent and ',' in extent:extent=None
+        if extent:
+            match=re.fullmatch(r'bytes=(\d{0,20})-(\d{0,20})',extent)
+            if not match or not size or not any(match.groups()):
+                return Response(status_code=416,headers={**headers,'Content-Range':f'bytes */{size}'})
+            lo,hi=match.groups()
+            if lo:
+                start=int(lo);end=min(size-1,int(hi)) if hi else size-1
+            else:
+                suffix=int(hi)
+                start=max(0,size-suffix);end=size-1
+            if start>end or start>=size:
+                return Response(status_code=416,headers={**headers,'Content-Range':f'bytes */{size}'})
+            status=206;headers['Content-Range']=f'bytes {start}-{end}/{size}'
+        else:start=0;end=size-1;status=200
+        headers['Content-Length']=str(end-start+1)
+        media=MEDIA_TYPES[name]
+        if request.method=='HEAD' or not size:return Response(status_code=status,headers=headers,media_type=media)
+        stream=self.archive.stream_range(ch,v,record,name,start,end)
+        try:
+            # Verify one block before committing HTTP headers. If later blocks
+            # fail authentication the response aborts; no invalid bytes are sent.
+            first=next(stream)
+            if name=='audio.mp3':self.select(ch)
+            return ProgressiveResponse(first,stream,status_code=status,headers=headers,media_type=media)
+        except ArchiveRangeUnsupported:
+            # Compatibility fallback still verifies the complete immutable
+            # archive; never treat a full ciphertext response as a range.
+            stream.close();return None
+        except BaseException:
+            stream.close();raise
+
+    def playback_cues(self,ch,v,max_bytes):
+        row=self.playback_entry(ch,v,'timestamps.json');record=row['archive']
+        if 'stream' in record and not self.archive._folder(ch,v).is_dir():
+            member=validate_stream_index(record['stream'])['files']['timestamps.json']
+            if not 0<member['bytes']<=max_bytes:raise ArchiveError('Invalid streaming cue size')
+            try:
+                blob=b''.join(self.archive.stream_range(ch,v,record,'timestamps.json',0,member['bytes']-1))
+                if hashlib.sha256(blob).hexdigest()!=member['sha256']:raise ArchiveError('Streaming cue hash mismatch')
+                return blob
+            except ArchiveRangeUnsupported:pass
+        path,lease=self.lease(ch,v,'timestamps.json')
+        try:
+            with path.open('rb') as file:return file.read(max_bytes+1)
+        finally:lease.__exit__(None,None,None)
+
+    def lease(self,ch,v,name):
+        row=self.playback_entry(ch,v,name)
         self.prepare(ch,row)
         context=self.archive.lease(ch,v);folder=context.__enter__()
         try:
@@ -137,6 +200,20 @@ class Reader:
             return path,context
         except BaseException:
             context.__exit__(None,None,None);raise
+
+
+MEDIA_TYPES={'audio.mp3':'audio/mpeg','captions.srt':'application/x-subrip','timestamps.json':'application/json','manifest.json':'application/json','source.txt':'text/plain; charset=utf-8'}
+
+class ProgressiveResponse(StreamingResponse):
+    def __init__(self,first,stream,**kwargs):
+        self.stream=stream
+        def blocks():
+            yield first
+            yield from stream
+        super().__init__(blocks(),**kwargs)
+    async def __call__(self,scope,receive,send):
+        try:await super().__call__(scope,receive,send)
+        finally:await run_in_threadpool(self.stream.close)
 
 class LeasedResponse(FileResponse):
     def __init__(self,*args,lease,**kwargs):super().__init__(*args,**kwargs);self.lease=lease
@@ -283,20 +360,43 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
         return FileResponse(theme.resolve(name),media_type=NAMES[name])
     # Optional story art remains independent of audio and theme. No art provider
     # is configured by default and there is no public art/static directory.
-    def verified_story_art(chapter,version):
+    art_manifest_cache=OrderedDict();art_manifest_lock=threading.RLock()
+    def verified_story_art(chapter,version,*,playback=False):
         from hosted_story_art import validate_manifest,asset_bytes,MAX_CUE_BYTES,ArtError
-        reader.entry(chapter,version)
+        entry=reader.entry(chapter,version)
         if art is None:return None
         try:
-            manifest=art.get_manifest(chapter,version)
+            # Only ArtVault's authenticated published index is eligible for
+            # lazy playback. Untrusted/legacy providers and owner QA still
+            # verify EVERY current image before returning a complete result.
+            lazy=playback and callable(getattr(art,'get_published_manifest_for_playback',None))
+            manifest=art.get_published_manifest_for_playback(chapter,version) if lazy else art.get_manifest(chapter,version)
             if manifest is None:return None
-            path,lease=reader.lease(chapter,version,'timestamps.json')
-            try:
-                with path.open('rb') as stream:blob=stream.read(MAX_CUE_BYTES+1)
-            finally:lease.__exit__(None,None,None)
+            cache_key=None
+            if lazy:
+                # Identity includes the immutable audio manifest AND exact
+                # current published art manifest. Still read the index first
+                # on every request so a new revision cannot use a stale cache.
+                cache_key=(chapter,version,entry.get('archive',{}).get('manifest_hash'),hashlib.sha256(json.dumps(manifest,sort_keys=True,separators=(',',':')).encode()).hexdigest())
+                with art_manifest_lock:
+                    if cache_key in art_manifest_cache:
+                        art_manifest_cache.move_to_end(cache_key)
+                        return art_manifest_cache[cache_key]
+            if lazy and callable(getattr(reader,'playback_cues',None)):
+                blob=reader.playback_cues(chapter,version,MAX_CUE_BYTES)
+            else:
+                path,lease=reader.lease(chapter,version,'timestamps.json')
+                try:
+                    with path.open('rb') as stream:blob=stream.read(MAX_CUE_BYTES+1)
+                finally:lease.__exit__(None,None,None)
             verified=validate_manifest(manifest,chapter,version,blob)
-            # No partially published art: every scene must have verified bytes.
-            for scene in verified['scenes']:asset_bytes(art,verified,scene['id'])
+            if not lazy:
+                for scene in verified['scenes']:asset_bytes(art,verified,scene['id'])
+            elif cache_key is not None:
+                with art_manifest_lock:
+                    art_manifest_cache[cache_key]=verified
+                    art_manifest_cache.move_to_end(cache_key)
+                    while len(art_manifest_cache)>8:art_manifest_cache.popitem(last=False)
             return verified
         except (ArtError,ArchiveError,OSError):return None
     from hosted_visual_qa import install as install_visual_qa
@@ -304,7 +404,7 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
     @app.get('/api/art/{chapter}/{version}')
     def story_art_index(chapter:int,version:str):
         from hosted_story_art import public_manifest
-        verified=verified_story_art(chapter,version)
+        verified=verified_story_art(chapter,version,playback=True)
         if verified:return public_manifest(verified)
         status=None
         broker=getattr(reader,'broker',None)
@@ -320,7 +420,7 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
     @app.api_route('/art/{chapter}/{version}/{revision}/{scene_id}.webp',methods=['GET','HEAD'])
     def story_art_asset(chapter:int,version:str,revision:str,scene_id:str):
         from hosted_story_art import asset_bytes,ArtError
-        verified=verified_story_art(chapter,version)
+        verified=verified_story_art(chapter,version,playback=True)
         if not verified or verified['art_revision']!=revision:raise HTTPException(404,'Approved story art unavailable')
         try:return Response(asset_bytes(art,verified,scene_id),media_type='image/webp')
         except (ArtError,ArchiveError,OSError):raise HTTPException(404,'Approved story art unavailable') from None
@@ -529,9 +629,12 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
             return await run_in_threadpool(reader.store.save,data['chapter'],data['version'],data['seconds'])
         except (ValueError,TypeError,KeyError):raise HTTPException(400,'Invalid progress request') from None
     @app.api_route('/media/{chapter}/{version}/{name}',methods=['GET','HEAD'])
-    def media(chapter:int,version:str,name:str):
+    def media(chapter:int,version:str,name:str,request:Request):
+        if callable(getattr(reader,'progressive',None)):
+            response=reader.progressive(chapter,version,name,request)
+            if response is not None:return response
         path,lease=reader.lease(chapter,version,name)
-        return LeasedResponse(path,lease=lease,media_type={'audio.mp3':'audio/mpeg','captions.srt':'application/x-subrip','timestamps.json':'application/json','manifest.json':'application/json','source.txt':'text/plain; charset=utf-8'}[name])
+        return LeasedResponse(path,lease=lease,media_type=MEDIA_TYPES[name])
     return app
 
 def _secret_files():

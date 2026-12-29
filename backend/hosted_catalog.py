@@ -3,7 +3,7 @@ import hashlib,json,math,os,re,threading,time
 from pathlib import Path
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
-from services.private_archive import ArchiveError,DriveBackend,DRIVE,UPLOAD,_id,_version,atomic,load
+from services.private_archive import ArchiveError,DriveBackend,DRIVE,UPLOAD,_id,_version,atomic,load,validate_stream_index,archive_catalog_record
 
 LIMIT=2*1024*1024
 MAGIC=b'MHCAT1'
@@ -32,7 +32,8 @@ def validate_catalog(doc):
         _version(row['version'])
         if not isinstance(row['title'],str) or not 1<=len(row['title'])<=200 or not isinstance(row['duration'],(int,float)) or isinstance(row['duration'],bool) or not math.isfinite(row['duration']) or not 0<row['duration']<=3600 or not isinstance(row['source_text_authorized'],bool):raise ArchiveError('Invalid chapter metadata')
         rec=row['archive']
-        if not isinstance(rec,dict) or set(rec)!={'id','manifest_hash','cipher_hash','state'} or rec['state']!='verified' or not all(_hash(rec[k]) for k in ('manifest_hash','cipher_hash')):raise ArchiveError('Unverified chapter archive record')
+        if not isinstance(rec,dict) or set(rec) not in ({'id','manifest_hash','cipher_hash','state'},{'id','manifest_hash','cipher_hash','state','stream'}) or rec['state']!='verified' or not all(_hash(rec[k]) for k in ('manifest_hash','cipher_hash')):raise ArchiveError('Unverified chapter archive record')
+        if 'stream' in rec:validate_stream_index(rec['stream'])
         object_id=_id(rec['id'])
         if object_id in used:raise ArchiveError('Duplicate chapter archive ID')
         used.add(object_id)
@@ -112,7 +113,7 @@ def export_catalog(archive_root):
         if not index.is_file():continue
         rec=load(index)
         if data.get('private') is not True or data.get('noncommercial') is not True or rec.get('state')!='verified':continue
-        chapters[ch]={'title':'Chapter '+ch,'version':version,'duration':data['duration'],'archive':{k:rec[k] for k in ('id','manifest_hash','cipher_hash','state')},'source_text_authorized':data.get('source_text_authorized') is True}
+        chapters[ch]={'title':'Chapter '+ch,'version':version,'duration':data['duration'],'archive':archive_catalog_record(rec),'source_text_authorized':data.get('source_text_authorized') is True}
     return validate_catalog({'schema':1,'chapters':chapters})
 
 if __name__=='__main__':

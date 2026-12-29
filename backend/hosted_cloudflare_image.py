@@ -827,3 +827,70 @@ def import_observed_baseline(reader,body,*,config=None,clock=time.time,post=None
         live['analytics_verified']={k:snapshot[k] for k in ('day','count','neurons_micro','checked_at')}
         return True,{'state':'baseline_imported_and_usage_reconciled','day':today,'count':snapshot['count'],'neurons_micro':snapshot['neurons_micro'],'conservative_reserved_neurons':reserved,'effective_reserved_neurons':effective_spend(live,today,config.budget),'budget':config.budget,'resume_authorized':False}
     return q.ledger.mutate(op)
+
+def explicit_invalid_bearer_challenge(challenge):
+    """Parse one bounded RFC6750 Bearer challenge, never scan free-form text."""
+    if not isinstance(challenge,str) or len(challenge)>1024 or not re.match(r'^Bearer\s+',challenge,re.I):return False
+    rest=re.sub(r'^Bearer\s+','',challenge,count=1,flags=re.I);params={}
+    while rest:
+        match=re.match(r'([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"([^"\\]*)"|([A-Za-z0-9_.-]+))\s*(,|$)',rest)
+        if not match:return False
+        key=match[1].lower();value=match[2] if match[2] is not None else match[3]
+        if key in params:return False
+        params[key]=value;rest=rest[match.end():].lstrip()
+    return params.get('error')=='invalid_token'
+
+def model_catalog_credential_check(config,*,get=None):
+    """One read-only official account model search. Never return raw provider data."""
+    if get is None:get=lambda url,**kw:httpx.stream('GET',url,**kw)
+    status=None
+    try:
+        with get(f'https://api.cloudflare.com/client/v4/accounts/{config.account}/ai/models/search',params={'search':MODEL,'per_page':5},headers={'Authorization':'Bearer '+config.token},follow_redirects=False,trust_env=False,timeout=httpx.Timeout(20,connect=5)) as r:
+            status=r.status_code
+            if status==401:
+                # RFC 6750 explicitly labels invalid/expired/revoked bearer
+                # tokens. A bare 401 has no such proof; never infer it.
+                challenge=r.headers.get('WWW-Authenticate','')
+                valid=explicit_invalid_bearer_challenge(challenge)
+                return {'http_status':401,'category':'cf_credential_invalid_token' if valid else 'cf_credential_unauthenticated_unverified'}
+            if status==403:return {'http_status':403,'category':'cf_credential_permission_denied'}
+            if status!=200:return {'http_status':status if type(status) is int and 100<=status<=599 else None,'category':'cf_credential_unverified'}
+            raw=bytearray()
+            for part in r.iter_bytes(16384):
+                if len(raw)+len(part)>512*1024:return {'http_status':200,'category':'cf_credential_catalog_unverified'}
+                raw.extend(part)
+            d=json.loads(raw)
+            exact=isinstance(d,dict) and d.get('success') is True and not d.get('errors') and isinstance(d.get('result'),list) and any(isinstance(x,dict) and (x.get('name')==MODEL or x.get('id')==MODEL) for x in d['result'])
+            return {'http_status':200,'category':'cf_credential_model_catalog_read_ok' if exact else 'cf_credential_catalog_unverified'}
+    except Exception:return {'http_status':status if type(status) is int and 100<=status<=599 else None,'category':'cf_credential_unverified'}
+
+def diagnose_held_credential(reader,body,*,config=None,clock=time.time,get=None):
+    """One durable owner-confirmed diagnostic for the same currently configured token.
+    No credential replacement, retry, inference, hold mutation or budget release.
+    """
+    if not isinstance(body,dict) or set(body)!={'confirm'} or body['confirm'] is not True:raise Held('cf_confirmation_required')
+    config=config or Config.from_env(clock())
+    if not config.valid(clock()) or not config.token.startswith('cfoat_'):raise Held('cf_credential_diagnostic_unavailable')
+    q=reader.broker.art_queue;account=digest(config.account.encode());receipt=uuid.uuid4().hex
+    def op(doc):
+        usage=doc.get('cloudflare_image_usage',{});hold=usage.get('hold',{});batch=usage.get('batch',{})
+        failures=[{'identity':a.get('identity'),'run':a.get('run'),'scene':a.get('scene'),'code':a.get('code')} for a in usage.get('attempts',{}).values() if a.get('status')=='failed' and a.get('code')=='cf_provider_denied']
+        if usage.get('account')!=account or hold.get('code')!='cf_provider_denied' or not failures or batch.get('status')!='paused' or provider_active(usage) or not idle(doc) or usage.get('credential_diagnostic'):raise Held('cf_credential_diagnostic_unavailable')
+        usage['credential_diagnostic']={'status':'reserved','receipt':receipt,'account':account,'model':MODEL,'hold':dict(hold),'failed_attempts_sha256':digest(canonical(failures)),'at':clock()}
+        return True,None
+    q.ledger.mutate(op)
+    result=model_catalog_credential_check(config,get=get)
+    def finish(doc):
+        usage=doc.get('cloudflare_image_usage',{});prior=usage.get('credential_diagnostic',{})
+        if prior.get('status')!='reserved' or prior.get('receipt')!=receipt or usage.get('hold')!=prior.get('hold') or usage.get('account')!=account:raise Held('cf_credential_diagnostic_uncertain')
+        prior.update(status='complete',finished_at=clock(),**result)
+        return True,{'state':'credential_diagnostic_complete',**result,'generation_still_held':True,'resume_authorized':False}
+    return q.ledger.mutate(finish)
+
+def credential_diagnostic_status(reader):
+    q=reader.broker.art_queue
+    try:
+        with q.ledger.lock:usage=q.ledger.read()[0].get('cloudflare_image_usage',{})
+        d=usage.get('credential_diagnostic',{})
+        return {'state':d.get('status','not_attempted'),'http_status':d.get('http_status'),'category':d.get('category'),'generation_still_held':bool(usage.get('hold')),'resume_authorized':False,'eligible':usage.get('hold',{}).get('code')=='cf_provider_denied' and not d and not provider_active(usage) and usage.get('batch',{}).get('status')=='paused'}
+    except (ArchiveError,Held,ValueError,TypeError,KeyError,OSError):return {'state':'unverified','eligible':False,'resume_authorized':False}

@@ -31,7 +31,7 @@ from "../components/AudioContext";
 
 
 import { prepareChapter,loadWindow } from "../utils/hostedApi";
-import { NarrationLifecycle } from "../utils/narrationLifecycle";
+import { NarrationLifecycle, openProgressiveNarration } from "../utils/narrationLifecycle";
 import { loadChapters }
 from "../utils/chapters";
 
@@ -551,17 +551,17 @@ async function togglePlayback() {
   try {
     const data = await prepareChapter(chapter,{signal:token.signal});
     if (!current()) return;
-    const subtitleRes = await fetch(API + data.timestamps_url,{signal:token.signal});
-    if (!current()) return;
-    if (!subtitleRes.ok) throw new Error('Subtitles could not be loaded.');
-    const subtitleData = await subtitleRes.json();
-    if (!current()) return;
-    if (!Array.isArray(subtitleData)) throw new Error('Subtitle data is invalid.');
-    setTimestamps(subtitleData);
-    // Register before assigning src; a warm cache can emit metadata immediately.
-    audio.onloadedmetadata = async () => {
-      if (!current()) return;
-      audio.onloadedmetadata = null;
+    // Request the small verified cue file while the browser opens its native
+    // audio range stream. Do not gate the first audio request on a JSON round trip.
+    // Playback still waits for both metadata and valid cues for exact sync.
+    openProgressiveNarration(audio, API + data.audio_url, API + data.timestamps_url, token.signal, async result => {
+      if (!current() || audio.error) return;
+      if (result.error) {
+        setPlayerError(result.error.message || 'Subtitles could not be loaded.');
+        finish();lifecycle.stop();
+        return;
+      }
+      setTimestamps(result.value);
       let savedTime = 0;
       if (firstLoadRef.current) {
         savedTime = Number(searchParams.get('time')) || 0;
@@ -574,8 +574,7 @@ async function togglePlayback() {
       try { await audio.play(); }
       catch { if (current()) setPlayerError('Playback was blocked. Press play again to retry.'); }
       finally {finish();}
-    };
-    audio.src = API + data.audio_url;
+    });
   } catch (error) {
     if (!current()) return;
     setPlayerError(error instanceof TypeError ? 'Could not retrieve the private chapter. Please retry.' : error.message);

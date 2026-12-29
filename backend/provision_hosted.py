@@ -1,7 +1,7 @@
 """Explicit local provisioning/publishing utility. Never runs on import or in the hosted image."""
 import argparse,base64,getpass,hashlib,json,os,re,secrets,stat,subprocess,tempfile,sys,warnings
 from pathlib import Path
-from services.private_archive import ArchiveError,ArchiveMissing,DriveBackend,PrivateArchive,DRIVE,SCOPE,_id,_version,atomic,load,validate,sha
+from services.private_archive import archive_catalog_record,ArchiveError,ArchiveMissing,DriveBackend,PrivateArchive,DRIVE,SCOPE,_id,_version,atomic,load,validate,sha
 from hosted_catalog import MetadataDrive,encode,decode,validate_catalog,validate_progress
 
 FOLDER_MIME='application/vnd.google-apps.folder'
@@ -284,7 +284,7 @@ def publish_selected(root,api,archive_root,chapter_ids,confirm_rights=False,nonc
             mirror=PrivateArchive(Path(temp),backend,key);atomic(mirror._record(ch,v),rec)
             restored=mirror.ensure(ch,v)
             if validate(restored,ch)!=rec['manifest_hash']:raise ProvisionError('Verified archive readback differs')
-        row={'title':'Chapter '+str(ch),'version':v,'duration':duration,'archive':{k:rec[k] for k in ('id','manifest_hash','cipher_hash','state')},'source_text_authorized':manifest.get('source_text_authorized') is True}
+        row={'title':'Chapter '+str(ch),'version':v,'duration':duration,'archive':archive_catalog_record(rec),'source_text_authorized':manifest.get('source_text_authorized') is True}
         old=revised['chapters'].get(str(ch))
         if old is not None and old!=row:raise ProvisionError('Published record changed for immutable rendition')
         revised['chapters'][str(ch)]=row

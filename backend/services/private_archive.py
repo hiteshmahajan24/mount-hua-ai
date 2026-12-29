@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 MEDIA = {"audio.mp3", "timestamps.json", "captions.srt", "manifest.json"}
 SOURCE = "source.txt"
@@ -22,6 +23,9 @@ SCOPE = "https://www.googleapis.com/auth/drive.file"
 DRIVE = "https://www.googleapis.com/drive/v3/files"
 UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
 MAGIC = b"MHARC1"
+STREAM_MAGIC = b"MHARC2"
+STREAM_CHUNK = 256 * 1024
+STREAM_OVERHEAD = 28  # independent random nonce + GCM authentication tag
 CACHE_BEHIND=1
 CACHE_FORWARD=3
 WORK_FORWARD=7
@@ -29,6 +33,7 @@ MAX_CHAPTER=999999
 
 class ArchiveError(RuntimeError): pass
 class ArchiveMissing(ArchiveError): pass
+class ArchiveRangeUnsupported(ArchiveError): pass
 
 
 def _id(value):
@@ -106,6 +111,50 @@ def validate(folder,chapter):
     return sha(folder/"manifest.json")
 
 
+def _sealed_size(n):
+    return n + STREAM_OVERHEAD * ((n+STREAM_CHUNK-1)//STREAM_CHUNK)
+
+def validate_stream_index(index):
+    if not isinstance(index,dict) or set(index)!={'schema','files','cipher_bytes'} or index['schema']!=2 or type(index['cipher_bytes']) is not int:
+        raise ArchiveError("Invalid private streaming index")
+    files=index['files']
+    if not isinstance(files,dict) or set(files) not in (MEDIA,MEDIA|{SOURCE}):
+        raise ArchiveError("Invalid private streaming members")
+    offset=len(STREAM_MAGIC);total=0
+    for name in sorted(files):
+        entry=files[name]
+        if not isinstance(entry,dict) or set(entry)!={'offset','bytes','sha256'} or type(entry['offset']) is not int or entry['offset']!=offset or type(entry['bytes']) is not int or not 0<=entry['bytes']<=MAX_BUNDLE or not isinstance(entry['sha256'],str) or not re.fullmatch('[0-9a-f]{64}',entry['sha256']):
+            raise ArchiveError("Invalid private streaming member")
+        if entry['bytes']==0 and entry['sha256']!=hashlib.sha256(b'').hexdigest():
+            raise ArchiveError("Invalid empty streaming member")
+        total+=entry['bytes'];offset+=_sealed_size(entry['bytes'])
+    if total>MAX_BUNDLE or files['audio.mp3']['bytes']<=0 or offset!=index['cipher_bytes'] or offset>MAX_BUNDLE+1024*1024:
+        raise ArchiveError("Invalid private streaming size")
+    return index
+
+def stream_index(folder):
+    files={};offset=len(STREAM_MAGIC)
+    for name in sorted(p.name for p in folder.iterdir()):
+        file=folder/name;size=file.stat().st_size
+        files[name]={'offset':offset,'bytes':size,'sha256':sha(file)}
+        offset+=_sealed_size(size)
+    return validate_stream_index({'schema':2,'files':files,'cipher_bytes':offset})
+
+def archive_catalog_record(rec):
+    value={k:rec[k] for k in ('id','manifest_hash','cipher_hash','state')}
+    if 'stream' in rec:value['stream']=validate_stream_index(rec['stream'])
+    return value
+
+def _stream_aad(ch,v,name,entry,i):
+    return f"mount-hua-private-v2:{ch}:{v}:{name}:{entry['bytes']}:{entry['sha256']}:{i}".encode("ascii")
+
+def _open_chunk(key,ch,v,name,entry,i,encrypted):
+    length=min(STREAM_CHUNK,entry['bytes']-i*STREAM_CHUNK)
+    if length<=0 or len(encrypted)!=length+STREAM_OVERHEAD:raise ArchiveError("Invalid streaming chunk length")
+    try:return AESGCM(key).decrypt(encrypted[:12],encrypted[12:],_stream_aad(ch,v,name,entry,i))
+    except (InvalidTag,ValueError):raise ArchiveError("Private streaming authentication failed") from None
+
+
 class DriveBackend:
     """Authorized user session; drive.file only. Generated object IDs avoid duplicate uploads."""
     def __init__(self,session,folder_id):self.session=session;self.folder_id=_id(folder_id)
@@ -127,7 +176,7 @@ class DriveBackend:
         except Exception:raise ArchiveError("Private Drive connection unavailable") from None
 
     def _metadata(self,object_id):
-        fields="id,mimeType,trashed,ownedByMe,parents,permissions(type,role,deleted)"
+        fields="id,mimeType,trashed,ownedByMe,parents,permissions(type,role,deleted),capabilities(canDownload)"
         with self._request("GET",DRIVE+"/"+_id(object_id),params={"fields":fields}) as r:
             if r.status_code==404:raise ArchiveMissing("Authorized archive object not found")
             if r.status_code!=200:raise ArchiveError("Drive object permissions unavailable")
@@ -151,6 +200,7 @@ class DriveBackend:
         if (not self._private(meta) or meta.get("id")!=object_id or meta.get("parents")!=[self.folder_id]
             or meta.get("mimeType")!="application/octet-stream"):
             raise ArchiveError("Drive archive does not belong to the selected owner-only folder")
+        return meta
 
     def reserve(self):
         self.verify_folder()
@@ -188,6 +238,25 @@ class DriveBackend:
                     size+=len(chunk)
                     if size>MAX_BUNDLE+1024*1024:raise ArchiveError("Encrypted archive exceeds download bound")
                     f.write(chunk)
+
+
+    def iter_range(self,object_id,start,end,total):
+        """Single authenticated Drive bytes range; never accept a full-body fallback."""
+        if any(type(x) is not int for x in (start,end,total)) or not 0<=start<=end<total<=MAX_BUNDLE+1024*1024:
+            raise ArchiveError("Invalid encrypted streaming range")
+        self.verify_folder();meta=self.verify_object(object_id)
+        if meta.get("capabilities",{}).get("canDownload") is not True:
+            raise ArchiveError("Private Drive download capability not verified")
+        with self._request("GET",DRIVE+"/"+_id(object_id),params={"alt":"media"},headers={"Range":f"bytes={start}-{end}","Accept-Encoding":"identity"},stream=True) as r:
+            if r.status_code==200:raise ArchiveRangeUnsupported("Private Drive did not support the requested byte range")
+            if r.status_code!=206 or r.headers.get("Content-Range")!=f"bytes {start}-{end}/{total}" or r.headers.get("Content-Encoding","identity").lower()!="identity":
+                raise ArchiveError("Private Drive range unavailable or invalid")
+            received=0;expected=end-start+1
+            for chunk in r.iter_content(64*1024):
+                received+=len(chunk)
+                if received>expected:raise ArchiveError("Private Drive range exceeded bound")
+                if chunk:yield chunk
+            if received!=expected:raise ArchiveError("Private Drive range incomplete")
 
 
 class PrivateArchive:
@@ -245,7 +314,65 @@ class PrivateArchive:
 
     def _aad(self,ch,v):return f"mount-hua-private-v1:{ch}:{v}".encode("ascii")
 
-    def _encrypt(self,folder,out,ch,v,tmp):
+
+    def _encrypt_stream(self,folder,out,ch,v,index):
+        validate_stream_index(index)
+        if index!=stream_index(folder):raise ArchiveError("Private streaming source changed")
+        with out.open("xb") as target:
+            target.write(STREAM_MAGIC)
+            for name,entry in sorted(index['files'].items()):
+                with (folder/name).open('rb') as file:
+                    for i,plain in enumerate(iter(lambda:file.read(STREAM_CHUNK),b'')):
+                        nonce=os.urandom(12)
+                        target.write(nonce+AESGCM(self.key).encrypt(nonce,plain,_stream_aad(ch,v,name,entry,i)))
+        if out.stat().st_size!=index['cipher_bytes']:raise ArchiveError("Private streaming archive length changed")
+
+    def _unpack_stream(self,encrypted,out,ch,v,index):
+        index=validate_stream_index(index)
+        if encrypted.stat().st_size!=index['cipher_bytes']:raise ArchiveError("Invalid streaming archive length")
+        try:
+            with encrypted.open('rb') as file:
+                if file.read(len(STREAM_MAGIC))!=STREAM_MAGIC:raise ArchiveError("Invalid streaming archive format")
+                out.mkdir()
+                for name,entry in sorted(index['files'].items()):
+                    with (out/name).open('xb') as target:
+                        for i in range((entry['bytes']+STREAM_CHUNK-1)//STREAM_CHUNK):
+                            length=min(STREAM_CHUNK,entry['bytes']-i*STREAM_CHUNK)
+                            target.write(_open_chunk(self.key,ch,v,name,entry,i,file.read(length+STREAM_OVERHEAD)))
+                if file.read(1):raise ArchiveError("Unexpected streaming archive bytes")
+            if index!=stream_index(out):raise ArchiveError("Private streaming archive differs")
+            return validate(out,ch)
+        except OSError:raise ArchiveError("Private streaming archive unavailable") from None
+
+    def stream_range(self,ch,v,record,name,start,end):
+        """Only yield already AEAD-verified MP3/metadata bytes; never unverified plaintext."""
+        _chapter(ch);_version(v)
+        if not isinstance(record,dict) or record.get('state')!='verified':raise ArchiveError("Unverified stream record")
+        index=validate_stream_index(record.get('stream'))
+        entry=index['files'].get(name)
+        if entry is None or any(type(x) is not int for x in (start,end)) or not 0<=start<=end<entry['bytes']:
+            raise ArchiveError("Invalid private streaming byte interval")
+        first,last=start//STREAM_CHUNK,end//STREAM_CHUNK
+        remote_start=entry['offset']+first*(STREAM_CHUNK+STREAM_OVERHEAD)
+        remote_end=entry['offset']+last*(STREAM_CHUNK+STREAM_OVERHEAD)+min(STREAM_CHUNK,entry['bytes']-last*STREAM_CHUNK)+STREAM_OVERHEAD-1
+        parts=self.backend.iter_range(_id(record['id']),remote_start,remote_end,index['cipher_bytes'])
+        pending=bytearray()
+        try:
+            for i in range(first,last+1):
+                length=min(STREAM_CHUNK,entry['bytes']-i*STREAM_CHUNK);needed=length+STREAM_OVERHEAD
+                while len(pending)<needed:
+                    try:pending.extend(next(parts))
+                    except StopIteration:raise ArchiveError("Truncated private stream chunk") from None
+                encrypted=bytes(pending[:needed]);del pending[:needed]
+                block=_open_chunk(self.key,ch,v,name,entry,i,encrypted)
+                start_in=max(0,start-i*STREAM_CHUNK);stop_in=min(length,end-i*STREAM_CHUNK+1)
+                yield block[start_in:stop_in]
+            if pending or next(parts,None) is not None:raise ArchiveError("Unexpected private stream bytes")
+        finally:
+            parts.close()
+
+    def _encrypt(self,folder,out,ch,v,tmp,stream=None):
+        if stream is not None:return self._encrypt_stream(folder,out,ch,v,stream)
         plain=tmp/"archive.zip"
         with zipfile.ZipFile(plain,"w",compression=zipfile.ZIP_STORED) as z:
             for n in sorted(p.name for p in folder.iterdir()):z.write(folder/n,n)
@@ -257,7 +384,8 @@ class PrivateArchive:
             g.write(enc.finalize());g.write(enc.tag)
         plain.unlink()
 
-    def _unpack(self,encrypted,out,ch,v,tmp):
+    def _unpack(self,encrypted,out,ch,v,tmp,stream=None):
+        if stream is not None:return self._unpack_stream(encrypted,out,ch,v,stream)
         size=encrypted.stat().st_size
         if not len(MAGIC)+12+16<size<=MAX_BUNDLE+1024*1024:raise ArchiveError("Invalid encrypted archive length")
         plain=tmp/"decoded.zip"
@@ -293,15 +421,20 @@ class PrivateArchive:
             if rec and rec.get("manifest_hash")!=fingerprint:raise ArchiveError("Version changed; will not overwrite immutable archive")
             if rec and rec.get("state")=="verified":return rec
             if rec is None:
-                rec={"id":_id(self.backend.reserve()),"manifest_hash":fingerprint,"state":"reserved"};atomic(self._record(ch,v),rec)
+                rec={"id":_id(self.backend.reserve()),"manifest_hash":fingerprint,"state":"reserved"}
+                # Deploy the dual-format reader first; enable the new single-object
+                # format only after a real owner round-trip is verified. Old records
+                # stay immutable and a reserved v2 ID always resumes in v2.
+                if os.environ.get("MOUNT_HUA_STREAM_ARCHIVE_V2")=="1":rec["stream"]=stream_index(folder)
+                atomic(self._record(ch,v),rec)
             with tempfile.TemporaryDirectory(prefix=".archive-",dir=self.meta) as d:
                 tmp=Path(d);remote=tmp/"remote.enc"
                 try:self.backend.get(rec["id"],remote)
                 except ArchiveMissing:
-                    encrypted=tmp/"upload.enc";self._encrypt(folder,encrypted,ch,v,tmp)
+                    encrypted=tmp/"upload.enc";self._encrypt(folder,encrypted,ch,v,tmp,rec.get("stream"))
                     self.backend.put(rec["id"],encrypted);self.backend.get(rec["id"],remote)
                 restored=tmp/"verified"
-                if self._unpack(remote,restored,ch,v,tmp)!=fingerprint:raise ArchiveError("Drive archive differs from local validated rendition")
+                if self._unpack(remote,restored,ch,v,tmp,rec.get("stream"))!=fingerprint:raise ArchiveError("Drive archive differs from local validated rendition")
                 rec={**rec,"state":"verified","cipher_hash":sha(remote)};atomic(self._record(ch,v),rec)
                 return rec
 
@@ -321,7 +454,7 @@ class PrivateArchive:
                 tmp=Path(d);encrypted=tmp/"remote.enc";self.backend.get(rec["id"],encrypted)
                 if sha(encrypted)!=rec.get("cipher_hash"):raise ArchiveError("Encrypted Drive archive hash mismatch")
                 restore=tmp/"restored"
-                if self._unpack(encrypted,restore,ch,v,tmp)!=rec.get("manifest_hash"):raise ArchiveError("Restored manifest hash mismatch")
+                if self._unpack(encrypted,restore,ch,v,tmp,rec.get("stream"))!=rec.get("manifest_hash"):raise ArchiveError("Restored manifest hash mismatch")
                 if folder.exists():
                     # Preserve a corrupt original cache for diagnosis; never overwrite it silently.
                     os.replace(folder,folder.parent/(".corrupt-"+v+"-"+uuid.uuid4().hex))

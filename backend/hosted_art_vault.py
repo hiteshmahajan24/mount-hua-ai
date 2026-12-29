@@ -76,6 +76,11 @@ class ArtVault:
                     if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(self.root):path.unlink()
     def get_manifest(self,ch,version):
         row=self._entry(ch,version);return row['manifest'] if row else None
+    def get_published_manifest_for_playback(self,ch,version):
+        """The authenticated index is written only after complete visual QA and
+        encrypted readback of every image. Recheck each requested scene on
+        delivery; do not restore the entire artwork set for every seek."""
+        return self.get_manifest(ch,version)
     def read_asset(self,ch,version,revision,scene):
         identity(ch,version,revision,scene)
         with self.lock:
