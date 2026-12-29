@@ -64,12 +64,18 @@ def reference_inputs(spec,refs):
     return out
 
 def reserve_neurons(parts):
-    # Current rates per MP, earlier tile rates conservatively retained as upper
-    # bound. Round upward per image, never estimate down from a returned success.
+    # Current rates per MP and earlier tile rates, plus the authenticated model
+    # catalog observed 2026-12-29: USD .00115/image, .00115/output tile,
+    # .000236/input tile. Treat ambiguous fixed+tile output charges as additive.
+    # USD .011/1000 neurons => integer microdollar conversion (11000/1000).
+    # Round upward per image. Never infer a lower charge from response success.
     def cost(w,h,out):
         mb=math.ceil(w*h/(1024*1024))*(104.20 if out else 21.48)
         tiles=math.ceil(w/512)*math.ceil(h/512)*(26.05 if out else 5.37)
-        return math.ceil(max(mb,tiles))
+        tile_count=math.ceil(w/512)*math.ceil(h/512)
+        catalog_microdollars=(tile_count+1)*1150 if out else tile_count*236
+        catalog_neurons=(catalog_microdollars*1000+10999)//11000
+        return math.ceil(max(mb,tiles,catalog_neurons))
     return cost(W,H,True)+sum(cost(*p['size'],False) for p in parts)
 
 def fields(spec,parts):

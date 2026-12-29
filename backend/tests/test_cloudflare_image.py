@@ -14,7 +14,7 @@ def png(w=1344,h=768):
 
 class CloudflareAdapterTests(AlternateTests):
  def setUp(self):
-  super().setUp();self.env={'MOUNT_HUA_CF_FREE_CONFIRMED':'1','MOUNT_HUA_CF_SOURCE_CONSENT':'1','MOUNT_HUA_CF_DEDICATED_USAGE_CONFIRMED':'1','MOUNT_HUA_CF_ACCOUNT_ID':'a'*32,'MOUNT_HUA_CF_TOKEN':'fixture_token_only_not_real','MOUNT_HUA_CF_NEURON_BUDGET':'1000','MOUNT_HUA_CF_BUDGET_UTC_DAY':day(time.time())}
+  super().setUp();self.env={'MOUNT_HUA_CF_FREE_CONFIRMED':'1','MOUNT_HUA_CF_SOURCE_CONSENT':'1','MOUNT_HUA_CF_DEDICATED_USAGE_CONFIRMED':'1','MOUNT_HUA_CF_ACCOUNT_ID':'a'*32,'MOUNT_HUA_CF_TOKEN':'fixture_token_only_not_real','MOUNT_HUA_CF_NEURON_BUDGET':'4000','MOUNT_HUA_CF_BUDGET_UTC_DAY':day(time.time())}
   self.path=self.alt+'scene-001/generate-cloudflare'
  def test_exact_route_private_generation_and_durable_storage(self):
   self.login_alt();ctx=self.get_context(1);body={'context':ctx['context'],'confirm':True};b=png();before=self.q.ledger.read()[0]['gpu_hold']
@@ -56,7 +56,7 @@ class CloudflareAdapterTests(AlternateTests):
    self.assertEqual(self.client.post(self.alt+'scene-002/generate-cloudflare-batch',json={'context':self.get_context(2)['context'],'confirm':True,'resume':True},headers=self.headers).status_code,409);self.assertEqual(post.call_count,2)
  def test_batch_budget_pause_then_explicit_genuinely_unstarted_resume(self):
   self.login_alt();body={'context':self.get_context(1)['context'],'confirm':True,'resume':False}
-  with patch.dict(os.environ,{**self.env,'MOUNT_HUA_CF_NEURON_BUDGET':'200'}),patch('hosted_cloudflare_image.httpx.stream',return_value=FakeResponse(200,png(),'image/png')) as post:
+  with patch.dict(os.environ,{**self.env,'MOUNT_HUA_CF_NEURON_BUDGET':'800'}),patch('hosted_cloudflare_image.httpx.stream',return_value=FakeResponse(200,png(),'image/png')) as post:
    self.assertEqual(self.client.post(self.path+'-batch',json=body,headers=self.headers).status_code,202);post.assert_called_once()
    st=self.client.get(self.alt+'cloudflare-batch-status').json();self.assertEqual(st['state'],'paused');self.assertEqual(st['reason'],'cf_budget_exhausted');self.assertEqual(st['done'],1)
   # Synthetic owner independently verifies larger remaining free grant, prior
@@ -66,7 +66,7 @@ class CloudflareAdapterTests(AlternateTests):
    self.assertEqual(self.client.get(self.alt+'cloudflare-batch-status').json()['state'],'complete')
  def test_batch_resume_fences_old_claim_without_replaying(self):
   from hosted_cloudflare_image import start_batch,run_batch
-  self.login_alt();ctx=self.get_context(1);body={'context':ctx['context'],'confirm':True,'resume':False};cfg=Config('a'*32,'fixture_token_only_not_real',1000,day(time.time()))
+  self.login_alt();ctx=self.get_context(1);body={'context':ctx['context'],'confirm':True,'resume':False};cfg=Config('a'*32,'fixture_token_only_not_real',4000,day(time.time()))
   old=start_batch(self.reader,C,V,'scene-001',body,config=cfg)
   new=start_batch(self.reader,C,V,'scene-001',{**body,'resume':True},config=cfg)
   self.assertNotEqual(old['claim'],new['claim'])
@@ -74,7 +74,7 @@ class CloudflareAdapterTests(AlternateTests):
    run_batch(self.reader,old,config=cfg);post.assert_not_called()
    run_batch(self.reader,new,config=cfg);self.assertEqual(post.call_count,2)
  def test_original_reference_and_conservative_bound(self):
-  source=png(1024,512);parts=reference_inputs({'characters':[{'id':'char_a','region':'left'}]},{'char_a':source});self.assertEqual(parts[0]['size'],(511,256));self.assertTrue(parts[0]['transformed']);self.assertEqual(parts[0]['original'],__import__('hashlib').sha256(source).hexdigest());self.assertEqual(reserve_neurons(parts),179)
+  source=png(1024,512);parts=reference_inputs({'characters':[{'id':'char_a','region':'left'}]},{'char_a':source});self.assertEqual(parts[0]['size'],(511,256));self.assertTrue(parts[0]['transformed']);self.assertEqual(parts[0]['original'],__import__('hashlib').sha256(source).hexdigest());self.assertEqual(reserve_neurons(parts),754);self.assertEqual(reserve_neurons([]),732);self.assertEqual(reserve_neurons(parts*3),798);self.assertGreater(24*reserve_neurons(parts),10000)
   with self.assertRaises(Held):reference_inputs({'characters':[{'id':'char_a','region':'left'}]}, {})
  # inherited manual tests covered in original suite
  test_alternate_auth_reference_binding_and_verified_qa=None
