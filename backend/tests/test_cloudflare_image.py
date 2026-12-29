@@ -2,7 +2,7 @@ import base64,io,json,time,unittest,os
 from unittest.mock import patch
 from PIL import Image
 from test_alt_candidate import AlternateTests,C,V
-from hosted_cloudflare_image import Config,MODEL,Held,day,request,reference_inputs,reserve_neurons
+from hosted_cloudflare_image import Config,MODEL,Held,day,request,reference_inputs,reserve_neurons,fields,select_crops,normalize_provider_image,verify_crop_scope
 class FakeResponse:
  def __init__(self,code=200,body=b'',typ='application/json'):self.status_code=code;self.body=body;self.headers={'Content-Type':typ}
  def __enter__(self):return self
@@ -73,8 +73,34 @@ class CloudflareAdapterTests(AlternateTests):
   with patch('hosted_cloudflare_image.httpx.stream',return_value=FakeResponse(200,png(),'image/png')) as post:
    run_batch(self.reader,old,config=cfg);post.assert_not_called()
    run_batch(self.reader,new,config=cfg);self.assertEqual(post.call_count,2)
+ def test_grounded_style_and_exact_face_crop_inputs(self):
+  from hosted_visual_worker import digest
+  source=png(1024,512);second=png(640,960);spec={'id':'scene-001','characters':[{'id':'char_a','region':[0,.1,.4,.9]},{'id':'char_b','region':[.6,.1,1,.9]}],'prompt':'Two distinct distant sword-practitioners interact in a courtyard.','negative':'No present-day objects','seed':7}
+  crops={'char_a':{'sha256':digest(source),'box':[100,30,500,450]},'char_b':{'sha256':digest(second),'box':[120,100,500,620]}}
+  parts=reference_inputs(spec,{'char_a':source,'char_b':second},crops)
+  self.assertEqual([p['kind'] for p in parts],['full_sheet','full_sheet','face_crop','face_crop']);self.assertEqual(parts[2]['original'],digest(source));self.assertEqual(parts[2]['crop_box'],[100,30,500,450]);self.assertLessEqual(max(parts[3]['size']),510);self.assertEqual(reserve_neurons(parts),820)
+  evidence=[{'text':'PRIVATE RAW NOVEL TEXT SHOULD NEVER LEAVE THE SERVER','semantic':{'location':'old courtyard','cast':['char_a','char_b'],'action':'watch opponents','memory':'present','emotion':'focused'}}]
+  prompt=fields(spec,parts,evidence)['prompt'];self.assertIn('2D Korean',prompt);self.assertIn('watch opponents',prompt);self.assertIn('Two distinct distant',prompt);self.assertIn('SAME char_a',prompt);self.assertNotIn('PRIVATE RAW NOVEL TEXT',prompt);self.assertIn('not the composition',prompt)
+  with self.assertRaises(Held):reference_inputs(spec,{'char_a':source,'char_b':second},{'char_a':{'sha256':'0'*64,'box':[100,30,500,450]}})
+  with self.assertRaises(Held):reference_inputs(spec,{'char_a':source,'char_b':second},{'char_a':{'sha256':digest(source),'box':[100,30,500,700]}})
+  three={**spec,'characters':spec['characters']+[{'id':'char_c','region':[.4,0,.6,1]}]}
+  with self.assertRaises(Held):reference_inputs(three,{'char_a':source,'char_b':second,'char_c':source},crops)
+  cfg=Config('a'*32,'fixture_token_only_not_real',4000,day(time.time()),crops,{'scene-001':['char_b']})
+  chosen=select_crops(three,cfg);threeparts=reference_inputs(three,{'char_a':source,'char_b':second,'char_c':source},chosen);self.assertEqual([p['id'] for p in threeparts],['char_a','char_b','char_c','char_b'])
+ def test_native_jpeg_conversion_and_exact_crop_scope(self):
+  from hosted_visual_worker import digest
+  raw=io.BytesIO();Image.new('RGB',(1344,768),'red').save(raw,format='JPEG');b=raw.getvalue();converted,meta=normalize_provider_image(b)
+  self.assertTrue(converted.startswith(b'\x89PNG'));self.assertEqual(meta['original_provider_format'],'JPEG');self.assertEqual(meta['original_provider_image_sha256'],digest(b));self.assertEqual(meta['converted_png_sha256'],digest(converted));self.assertEqual(meta['original_provider_dimensions'],[1344,768])
+  with self.assertRaises(Held):normalize_provider_image(png(512,512))
+  cfg=Config('a'*32,'fixture_token_only_not_real',4000,day(time.time()),{'char_a':{'sha256':'0'*64,'box':[1,1,5,5]}},{},'b'*64,'c'*32)
+  with self.assertRaises(Held):verify_crop_scope(cfg,{'art_revision':'d'*32,'owner_plan_import':{'plan_sha256':'b'*64,'scene_review_policy':'all_grounded_scene_changes_v1'}})
+  verify_crop_scope(cfg,{'art_revision':'c'*32,'owner_plan_import':{'plan_sha256':'b'*64,'scene_review_policy':'all_grounded_scene_changes_v1'}})
+  self.login_alt();ctx=self.get_context(1)
+  with patch.dict(os.environ,self.env),patch('hosted_cloudflare_image.httpx.stream',return_value=FakeResponse(200,b,'image/jpeg')):
+   self.assertEqual(self.client.post(self.path,json={'context':ctx['context'],'confirm':True},headers=self.headers).status_code,200)
+  usage=self.q.ledger.read()[0]['cloudflare_image_usage'];receipt=list(usage['attempts'].values())[0];self.assertEqual(receipt['provider_media']['original_provider_image_sha256'],digest(b));self.assertIn('2D Korean',receipt['exact_visual_prompt'])
  def test_original_reference_and_conservative_bound(self):
-  source=png(1024,512);parts=reference_inputs({'characters':[{'id':'char_a','region':'left'}]},{'char_a':source});self.assertEqual(parts[0]['size'],(511,256));self.assertTrue(parts[0]['transformed']);self.assertEqual(parts[0]['original'],__import__('hashlib').sha256(source).hexdigest());self.assertEqual(reserve_neurons(parts),754);self.assertEqual(reserve_neurons([]),732);self.assertEqual(reserve_neurons(parts*3),798);self.assertGreater(24*reserve_neurons(parts),10000)
+  source=png(1024,512);parts=reference_inputs({'characters':[{'id':'char_a','region':'left'}]},{'char_a':source});self.assertEqual(parts[0]['size'],[510,255]);self.assertTrue(parts[0]['transformed']);self.assertEqual(parts[0]['original'],__import__('hashlib').sha256(source).hexdigest());self.assertEqual(reserve_neurons(parts),754);self.assertEqual(reserve_neurons([]),732);self.assertEqual(reserve_neurons(parts*3),798);self.assertGreater(24*reserve_neurons(parts),10000)
   with self.assertRaises(Held):reference_inputs({'characters':[{'id':'char_a','region':'left'}]}, {})
  # inherited manual tests covered in original suite
  test_alternate_auth_reference_binding_and_verified_qa=None
