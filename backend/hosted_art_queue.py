@@ -34,6 +34,7 @@ def owner_review_hold(row):
     """User's revised scene-coverage policy applies only to the untouched 296 owner draft.
     Do not interrupt active or already generated candidates; those must be separately reviewed.
     """
+    if row.get('alternate_intake'):return True
     supersession=row.get('owner_plan_supersession',{})
     if supersession.get('status') in ('held','reserved','storage_uncertain'):return True
     receipt=row.get('owner_plan_import',{})
@@ -48,6 +49,7 @@ def has_ready_earlier_art(doc, before_chapter, eligible=None):
     return any(
         r.get('state')=='queued'
         and (eligible is None or eligible(r))
+        and not r.get('alternate_intake')
         and (owner_review_hold(r) or (r.get('scene_mode')!='pending_semantic' and r.get('phase') not in ('waiting_approved_visual_inputs','waiting_approved_references') and int(r.get('total',0))>0))
         and int(r.get('chapter',999999))<int(before_chapter)
         for r in _jobs(doc).values()
@@ -140,7 +142,7 @@ class ArtQueue:
         if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return []
         queued=[int(r.get('chapter',0)) for r in doc['jobs'].values() if r.get('state')=='queued' and self.eligible(r)]
         earliest=min(queued) if queued else None
-        held=[int(r['chapter']) for r in _jobs(doc).values() if owner_review_hold(r) and self.eligible(r)]
+        held=[int(r['chapter']) for r in _jobs(doc).values() if owner_review_hold(r) and not r.get('alternate_intake') and self.eligible(r)]
         if held:earliest=min([min(held)]+([earliest] if earliest is not None else []))
         return sorted((dict(r) for r in _jobs(doc).values() if r["state"]=="queued" and not owner_review_hold(r) and self.eligible(r) and (earliest is None or r["chapter"]<earliest) and current.get(str(r["chapter"]),{}).get("version")==r["version"]),key=lambda r:(r["chapter"],r["updated"]))
     def bind_semantic(self,row,scenes):
@@ -433,7 +435,7 @@ class ArtQueue:
             if gpu_hold(doc) or any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
             queued_audio=[int(r['chapter']) for r in doc['jobs'].values() if r.get('state')=='queued' and self.eligible(r)]
             earliest_audio=min(queued_audio) if queued_audio else None
-            held=[int(r['chapter']) for r in _jobs(doc).values() if owner_review_hold(r) and self.eligible(r)]
+            held=[int(r['chapter']) for r in _jobs(doc).values() if owner_review_hold(r) and not r.get('alternate_intake') and self.eligible(r)]
             if held:earliest_audio=min([min(held)]+([earliest_audio] if earliest_audio is not None else []))
             eligible=sorted(
                 (
@@ -489,6 +491,42 @@ class ArtQueue:
             if old.get('candidate_plan_hash',receipt['plan_hash'])!=receipt['plan_hash']:raise ArtError('Approved visual plan changed')
             old['candidate_plan_hash']=receipt['plan_hash'];old.setdefault('candidate_batches',[]).append(receipt);old.update(done=receipt['end'],phase='verified_candidate_batch',updated=self.clock());return dict(old)
         return self._change(row,act)
+    def reserve_candidate_upload(self,row,pending):
+        """Durable exact upload ID precedes every single-scene private upload."""
+        r=pending['receipt']
+        from services.private_archive import _id
+        _id(r['id'])
+        if r['end']!=r['start']+1 or any(not re.fullmatch('[0-9a-f]{64}',r[k]) for k in ('sha256','plan_hash','request_hash')) or not 1<=r['bytes']<=64*1024*1024:raise ArtError('Invalid single-scene reservation')
+        def act(old):
+            if old.get('candidate_upload'):raise ArtError('Candidate upload already reserved')
+            if old.get('candidate_plan_hash',r['plan_hash'])!=r['plan_hash']:raise ArtError('Candidate plan changed')
+            i=r['start'];name=pending['scene'];repair=pending['repair']
+            if type(i) is not int or not 0<=i<old['total'] or old['scenes'][i]['id']!=name:raise ArtError('Wrong reserved scene')
+            if repair:
+                if old.get('repair_pending',{}).get(name)!=repair:raise ArtError('Wrong repair revision')
+            elif i!=old['done']:raise ArtError('Wrong checkpoint coverage')
+            old['candidate_upload']=pending;old['candidate_plan_hash']=r['plan_hash'];return dict(old)
+        return self._change(row,act)
+    def clear_missing_candidate_upload(self,row,pending):
+        """Only caller's verified ArchiveMissing allows re-rendering an uncommitted scene."""
+        def act(old):
+            if old.get('candidate_upload')!=pending:raise ArtError('Candidate reservation changed')
+            old.pop('candidate_upload');return dict(old)
+        return self._change(row,act)
+    def commit_candidate_upload(self,row,pending):
+        """Caller has read back and verified the exact reserved object."""
+        def act(old):
+            if old.get('candidate_upload')!=pending:raise ArtError('Candidate reservation changed')
+            r=pending['receipt'];name=pending['scene'];repair=pending['repair']
+            if repair:
+                if old.get('repair_pending',{}).get(name)!=repair:raise ArtError('Wrong repair revision')
+                old.setdefault('candidate_repairs',{})[name]={'attempt':repair,'receipt':r}
+                old['repair_pending'].pop(name)
+            else:
+                if r['start']!=old['done']:raise ArtError('Candidate checkpoint coverage changed')
+                old.setdefault('candidate_batches',[]).append(r);old['done']=r['end']
+            old.pop('candidate_upload');old.update(phase='verified_candidate_batch',updated=self.clock());return dict(old)
+        return self._change(row,act)
     def release(self,row,*,runtime_released,failed=False):
         # Never relinquish the shared GPU lock merely because the lease is stale.
         if runtime_released is not True:raise ArtError('GPU cleanup unconfirmed; keep art lock')
@@ -498,7 +536,7 @@ class ArtQueue:
     def finish_candidates(self,row,*,runtime_released):
         if runtime_released is not True:raise ArtError('GPU cleanup unconfirmed; keep art lock')
         def act(old):
-            if old['done']!=old['total']:raise ArtError('Candidate set is incomplete')
+            if old['done']!=old['total'] or old.get('repair_pending') or old.get('candidate_upload'):raise ArtError('Candidate set is incomplete')
             old.update(state='review_required',phase='awaiting_visual_QA',updated=self.clock());old.pop('claim',None);return dict(old)
         return self._change(row,act)
     def retry(self,ch,v,*,explicit=True):

@@ -87,6 +87,32 @@ class TestVisualQA(unittest.TestCase):
   self.assertEqual(self.publish_now(i).status_code,409)
   self.assertEqual(self.art.get_manifest(C,V),None)
   self.assertEqual(self.q.status(C,V)['state'],'review_required')
+ def test_repair_rejected_scene_preserves_sibling_approval_and_requires_new_review(self):
+  from hosted_visual_worker import scene_request,VisualWorker
+  from test_visual_worker import Session,bundle
+  from unittest.mock import patch
+  i=self.login();self.assertEqual(self.decide(0,i,'reject').status_code,200);self.assertEqual(self.decide(1,i).status_code,200)
+  old=self.q.ledger.read()[0]['art_jobs'][f'{C}:{V}'];old_batch=old['candidate_batches'][0];approved=old['qa_scene_receipts']['scene-002']
+  r=self.client.post(self.base+'/repair',json={'candidate':i['candidate'],'scene':'scene-002','confirm':True},headers=self.headers);self.assertEqual(r.status_code,409)
+  r=self.client.post(self.base+'/repair',json={'candidate':i['candidate'],'scene':'scene-001','confirm':True},headers=self.headers);self.assertEqual(r.status_code,200,r.text)
+  row=self.q.ledger.read()[0]['art_jobs'][f'{C}:{V}'];self.assertEqual(row['repair_pending'],{'scene-001':1});self.assertEqual(row['qa_scene_receipts']['scene-002'],approved)
+  worker=self.worker;plan=worker.inputs.read('visual-plan-v1','x')
+  specs=semantic_scenes([f'cue-{x:04d}' for x in range(1,5)],plan['beats'])
+  ref=worker.inputs._reference('char_a',{});ih=digest(canonical({'plan':plan,'references':{'char_a':digest(ref)}}))
+  timings=[{k:s[k] for k in ('id','first_cue','last_cue')} for s in specs]
+  worker.inputs.prepare=lambda row:(specs,{'char_a':ref},ih,timings)
+  seen=[]
+  class Repair(Session):
+   def render(self,r):seen.append((r['start'],r['end'],r['scenes'][0]['seed']));return bundle(r)
+  with patch.object(self.q,'claim_free_colab',side_effect=lambda job,expected_revision=None:self.q.claim(free_confirmed=True,idle_confirmed=True,job=job,expected_revision=expected_revision)):
+   self.assertTrue(VisualWorker(self.q,worker.inputs,worker.storage,Repair,worker.model).run_one())
+  row=self.q.ledger.read()[0]['art_jobs'][f'{C}:{V}'];self.assertEqual(seen,[(0,1,scene_request(worker.model,specs,0,1,1)['scenes'][0]['seed'])])
+  self.assertEqual(row['candidate_batches'][0],old_batch);self.assertEqual(row['qa_scene_receipts']['scene-002'],approved);self.assertEqual(len(row['qa_rejected_history']['scene-001']),1)
+  latest=self.client.get(self.base);self.assertEqual(latest.status_code,200,latest.text);j=latest.json()
+  self.assertNotEqual(j['candidate'],i['candidate']);self.assertNotEqual(j['scenes'][0]['image']['sha256'],i['scenes'][0]['image']['sha256'])
+  self.assertEqual(self.publish_now(j).status_code,409);self.assertEqual(self.decide(0,i).status_code,409)
+  self.assertEqual(self.decide(0,j).status_code,200)
+  self.assertEqual(self.publish_now(j).status_code,200)
  def test_focus_and_candidate_corruption(self):
   i=self.login();self.archive.focus=310;self.assertEqual(self.decide(0,i).status_code,409)
   self.archive.focus=295

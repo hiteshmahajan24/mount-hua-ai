@@ -8,7 +8,7 @@ from services.private_archive import _id,atomic,ArchiveMissing
 from hosted_visual_diagnostics import VisualInputIssue,PROVIDER_CODES
 from hosted_gpu_hold import allocation_details,record_hold,gpu_hold
 LOG=logging.getLogger("uvicorn.error")
-MAX_BATCH=4
+MAX_BATCH=1  # One encrypted, readback-verified checkpoint per generated image.
 MAX_BYTES=64*1024*1024
 MAX_REF=8*1024*1024
 def canonical(x):return json.dumps(x,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode()
@@ -464,13 +464,18 @@ def measured_capacity(receipts):
 class CandidateStore:
     def __init__(self,backend,key):self.backend=backend;self.key=key
     def domain(self,row,receipt):return f"visual-candidate-v1:{row['chapter']}:{row['version']}:{row['art_revision']}:{receipt['start']}:{receipt['end']}:{receipt['request_hash']}"
-    def save(self,row,request,blob,plan_hash):
+    def reserve(self,row,request,blob,plan_hash):
         measurements=verify_bundle(blob,request)
         receipt={'id':self.backend.reserve(),'sha256':digest(blob),'bytes':len(blob),'start':request['start'],'end':request['end'],'plan_hash':plan_hash,'request_hash':digest(canonical(request)),'measurements':measurements}
+        return receipt
+    def upload(self,row,receipt,blob):
+        if len(blob)!=receipt['bytes'] or digest(blob)!=receipt['sha256']:raise ArtError('Candidate reservation mismatch')
         with tempfile.TemporaryDirectory(prefix='mh-candidate-') as t:
             p=Path(t)/'candidate.enc';p.write_bytes(cipher(self.key,self.domain(row,receipt),blob));self.backend.put(receipt['id'],p)
         if self.read(row,receipt)!=blob:raise ArtError('Candidate readback mismatch')
         return receipt
+    def save(self,row,request,blob,plan_hash):
+        return self.upload(row,self.reserve(row,request,blob,plan_hash),blob)
     def read(self,row,r):
         with tempfile.TemporaryDirectory(prefix='mh-candidate-read-') as t:
             p=Path(t)/'candidate.enc';self.backend.get(_id(r['id']),p)
@@ -478,6 +483,13 @@ class CandidateStore:
             b=uncipher(self.key,self.domain(row,r),p.read_bytes())
         if len(b)!=r['bytes'] or digest(b)!=r['sha256']:raise ArtError('Candidate checksum mismatch')
         return b
+
+def scene_request(model,scenes,start,end,repair=0):
+    selected=scenes[start:end]
+    if repair:
+        if end!=start+1 or type(repair) is not int or not 1<=repair<=5:raise ArtError('Invalid scene repair')
+        selected=[dict(selected[0],seed=(selected[0]['seed']+repair*104729)%2147483647)]
+    return {'model':model,'start':start,'end':end,'scenes':selected}
 
 class VisualWorker:
     def __init__(self,queue,inputs,storage,session_factory,model):
@@ -506,19 +518,48 @@ class VisualWorker:
                 covered=0
                 for receipt in row.get('candidate_batches',[]):
                     if receipt['start']!=covered or receipt['plan_hash']!=plan_hash:raise ArtError('Candidate resume coverage conflict')
-                    self.storage.read(row,receipt);covered=receipt['end']
+                    request=scene_request(self.model,scenes,receipt['start'],receipt['end'])
+                    if digest(canonical(request))!=receipt['request_hash']:raise ArtError('Candidate resume input mismatch')
+                    verify_bundle(self.storage.read(row,receipt),request);covered=receipt['end']
                 if covered!=row['done']:raise ArtError('Unverified prior visual checkpoint')
-                if row['done']<row['total']:
+                for name,entry in row.get('candidate_repairs',{}).items():
+                    r=entry['receipt'];i=r['start'];request=scene_request(self.model,scenes,i,i+1,entry['attempt'])
+                    if scenes[i]['id']!=name or r['end']!=i+1 or r['plan_hash']!=plan_hash or digest(canonical(request))!=r['request_hash']:raise ArtError('Candidate repair mismatch')
+                    verify_bundle(self.storage.read(row,r),request)
+                # A completed upload with a lost response is recovered by exact reserved ID, not rerendered.
+                pending=row.get('candidate_upload')
+                if pending:
+                    r=pending['receipt'];i=r['start'];repair=pending.get('repair',0)
+                    request=scene_request(self.model,scenes,i,r['end'],repair)
+                    if r['plan_hash']!=plan_hash or digest(canonical(request))!=r['request_hash']:raise ArtError('Reserved candidate input changed')
+                    try:verify_bundle(self.storage.read(row,r),request)
+                    except ArchiveMissing:
+                        # Distinguish missing reserved object from a missing/unauthorized archive folder.
+                        if hasattr(self.storage.backend,'verify_folder'):self.storage.backend.verify_folder()
+                        row=self.queue.clear_missing_candidate_upload(row,pending)
+                    else:row=self.queue.commit_candidate_upload(row,pending)
+                if row['done']<row['total'] or row.get('repair_pending'):
                     session=self.session_factory(row)
                     allocation_pending=True;started=time.monotonic();session.start(refs);startup=time.monotonic()-started;allocation_pending=False
-                while row['done']<row['total'] and not self.queue.audio_pending(row['chapter']):
-                    start=row['done'];end=min(start+MAX_BATCH,row['total'])
-                    request={'model':self.model,'start':start,'end':end,'scenes':scenes[start:end]}
+                while (row['done']<row['total'] or row.get('repair_pending')) and not self.queue.audio_pending(row['chapter']):
+                    repair=0
+                    if row['done']<row['total']:start=row['done']
+                    else:
+                        name,repair=next(iter(row['repair_pending'].items()))
+                        start=next(i for i,s in enumerate(scenes) if s['id']==name)
+                    end=start+1
+                    request=scene_request(self.model,scenes,start,end,repair)
                     t=time.monotonic();b=session.render(request)
-                    receipt=self.storage.save(row,request,b,plan_hash)
+                    if repair:
+                        with zipfile.ZipFile(io.BytesIO(b)) as z:h=digest(z.read(scenes[start]['id']+'.webp'))
+                        if h in {e['review']['image_sha256'] for e in row.get('qa_rejected_history',{}).get(scenes[start]['id'],[])}:raise ArtError('Repair reproduced a previously rejected image')
+                    receipt=self.storage.reserve(row,request,b,plan_hash)
                     receipt['measurements']['batch_wall_seconds']=time.monotonic()-t
                     receipt['measurements']['runtime_start_seconds']=startup;startup=0.
-                    row=self.queue.record_batch(row,receipt)
+                    pending={'receipt':receipt,'repair':repair,'scene':scenes[start]['id']}
+                    row=self.queue.reserve_candidate_upload(row,pending)
+                    self.storage.upload(row,receipt,b)
+                    row=self.queue.commit_candidate_upload(row,pending)
             except Exception as exc:
                 failed=True;details=allocation_details(exc)
                 if details or allocation_pending:
@@ -529,7 +570,7 @@ class VisualWorker:
                 except Exception:released=False
                 if not released:record_hold(self.queue.ledger,'runtime_cleanup_unconfirmed')
                 if released:
-                    if not failed and row['done']==row['total']:self.queue.finish_candidates(row,runtime_released=True)
+                    if not failed and row['done']==row['total'] and not row.get('repair_pending') and not row.get('candidate_upload'):self.queue.finish_candidates(row,runtime_released=True)
                     else:self.queue.release(row,runtime_released=True,failed=failed)
             return True
         return False

@@ -37,8 +37,61 @@ class TestVisualWorker(unittest.TestCase):
    self.assertTrue(w.run_one())
   row=self.q.ledger.read()[0]['art_jobs']['296:'+'a'*32]
   self.assertEqual(row['state'],'review_required');self.assertEqual(row['done'],2)
-  self.assertEqual(len(row['candidate_batches']),1);self.assertTrue(next(iter(self.backend.objs.values())).startswith(b'MHV1'))
+  self.assertEqual(len(row['candidate_batches']),2);self.assertTrue(next(iter(self.backend.objs.values())).startswith(b'MHV1'))
   self.assertIsNone(measured_capacity(row['candidate_batches'])['estimated_warm_images_per_hour'])
+ def test_resume_after_lost_upload_response_reuses_verified_id(self):
+  seen=[];backend=self.backend
+  class Lost(Session):
+   def render(self,r):seen.append(r['start']);return super().render(r)
+  real=backend.put
+  def uncertain(id,p):
+   real(id,p)
+   if len(seen)==1:raise OSError('fixture lost successful upload response')
+  with patch.object(self.q,'claim_free_colab',side_effect=lambda job,expected_revision=None:self.q.claim(free_confirmed=True,idle_confirmed=True,job=job,expected_revision=expected_revision)):
+   w=VisualWorker(self.q,Input(),self.storage,Lost,{})
+   with patch.object(backend,'put',side_effect=uncertain):self.assertTrue(w.run_one())
+   row=self.q.ledger.read()[0]['art_jobs']['296:'+'a'*32]
+   self.assertEqual(row['done'],0);self.assertEqual(row['state'],'failed')
+   old=row['candidate_upload']['receipt']['id'];self.assertIn(old,backend.objs)
+   self.q.retry(296,'a'*32)
+   self.assertTrue(w.run_one())
+   row=self.q.ledger.read()[0]['art_jobs']['296:'+'a'*32]
+   self.assertEqual(seen,[0,1]);self.assertEqual(row['done'],2)
+   self.assertEqual(row['candidate_batches'][0]['id'],old);self.assertNotIn('candidate_upload',row)
+ def test_verified_missing_reserved_upload_rerenders_only_uncommitted_scene(self):
+  from services.private_archive import ArchiveMissing
+  seen=[];backend=self.backend
+  class Lost(Session):
+   def render(self,r):seen.append(r['start']);return super().render(r)
+  real_put=backend.put;real_get=backend.get
+  def interrupted(id,p):
+   if seen==[0,1]:raise OSError('fixture stopped before upload')
+   real_put(id,p)
+  def get(id,p):
+   if id not in backend.objs:raise ArchiveMissing('verified fixture missing')
+   real_get(id,p)
+  with patch.object(self.q,'claim_free_colab',side_effect=lambda job,expected_revision=None:self.q.claim(free_confirmed=True,idle_confirmed=True,job=job,expected_revision=expected_revision)),patch.object(backend,'get',side_effect=get):
+   w=VisualWorker(self.q,Input(),self.storage,Lost,{})
+   with patch.object(backend,'put',side_effect=interrupted):self.assertTrue(w.run_one())
+   row=self.q.ledger.read()[0]['art_jobs']['296:'+'a'*32];self.assertEqual(row['done'],1);first=row['candidate_batches'][0]
+   self.q.retry(296,'a'*32);self.assertTrue(w.run_one())
+   row=self.q.ledger.read()[0]['art_jobs']['296:'+'a'*32];self.assertEqual(row['candidate_batches'][0],first);self.assertEqual(seen,[0,1,1]);self.assertEqual(row['state'],'review_required')
+ def test_resume_after_failed_second_scene_preserves_first(self):
+  seen=[]
+  class Lost(Session):
+   def render(self,r):
+    seen.append(r['start'])
+    if seen==[0,1]:raise OSError('fixture inference interrupted')
+    return super().render(r)
+  with patch.object(self.q,'claim_free_colab',side_effect=lambda job,expected_revision=None:self.q.claim(free_confirmed=True,idle_confirmed=True,job=job,expected_revision=expected_revision)):
+   w=VisualWorker(self.q,Input(),self.storage,Lost,{})
+   self.assertTrue(w.run_one())
+   row=self.q.ledger.read()[0]['art_jobs']['296:'+'a'*32]
+   self.assertEqual(row['done'],1);old=row['candidate_batches'][0]
+   self.q.retry(296,'a'*32);self.assertTrue(w.run_one())
+   row=self.q.ledger.read()[0]['art_jobs']['296:'+'a'*32]
+   self.assertEqual(seen,[0,1,1]);self.assertEqual(row['candidate_batches'][0],old)
+   self.assertEqual(row['state'],'review_required')
  def test_audio_prioritized(self):
   self.q.ledger.mutate(lambda doc:(doc['jobs'].update({'test':{'state':'queued'}}) is None,None))
   w=VisualWorker(self.q,Input(),self.storage,lambda r:self.fail('GPU allocated'),{})

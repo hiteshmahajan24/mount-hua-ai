@@ -8,7 +8,7 @@ from fastapi.responses import HTMLResponse, Response
 from starlette.concurrency import run_in_threadpool
 from hosted_story_art import ArtError,parse_final_cues,validate_manifest,MAX_CUE_BYTES
 from hosted_semantic_art import semantic_scenes
-from hosted_visual_worker import canonical,digest,verify_bundle
+from hosted_visual_worker import canonical,digest,verify_bundle,scene_request
 from services.private_archive import ArchiveError
 
 CHECKS=('identity','composition','action','anatomy','continuity','source_alignment')
@@ -28,7 +28,10 @@ def selected_row(reader,ch,v):
     return center,q,worker,row,current
 
 def signature(row):
-    return digest(canonical({k:row[k] for k in ('job','chapter','version','cue_hash','art_revision','scenes','candidate_plan_hash','candidate_batches')}))
+    payload={k:row[k] for k in ('job','chapter','version','cue_hash','art_revision','scenes','candidate_plan_hash','candidate_batches')}
+    if row.get('alternate_intake'):payload['alternate_intake']=row['alternate_intake']
+    if row.get('candidate_repairs'):payload['candidate_repairs']=row['candidate_repairs']
+    return digest(canonical(payload))
 
 def snapshot(reader,ch,v,*,write_to=None,image_name=None):
     center,q,worker,row,current=selected_row(reader,ch,v)
@@ -54,18 +57,36 @@ def snapshot(reader,ch,v,*,write_to=None,image_name=None):
             name=it['id']
             if name not in refs:refs[name]=inputs._reference(name,index['refs'].get(name,{}))
     ih=digest(canonical({'plan':plan,'references':{k:digest(b) for k,b in refs.items()}}))
-    ph=digest(canonical({'inputs':ih,'model':worker.model}))
+    alternate=row.get('alternate_intake')
+    from hosted_alt_candidate import plan_hash,request_for,verify_alternate,MODE
+    ph=plan_hash(ih) if alternate else digest(canonical({'inputs':ih,'model':worker.model}))
+    if alternate and (alternate.get('source')!=MODE or alternate.get('plan_hash')!=ph):raise ArtError('Alternate provenance mismatch')
     if ph!=row.get('candidate_plan_hash'):raise ArtError('Exact candidate plan or reference revision changed')
-    covered=0; records=[]; images={}; seen=set()
+    covered=0; records=[]; images={}; seen=set(); repairs=row.get('candidate_repairs',{})
+    if not set(repairs).issubset({s['id'] for s in specs}):raise ArtError('Unknown repaired scene')
     for r in row.get('candidate_batches',[]):
         start,end=r['start'],r['end']
         if type(start) is not int or type(end) is not int or start!=covered or not start<end<=len(specs) or r['plan_hash']!=ph:raise ArtError('Incomplete candidate receipt coverage')
-        request={'model':worker.model,'start':start,'end':end,'scenes':specs[start:end]}
+        request=request_for(specs[start],ph,start,r['origin'],0) if alternate else {'model':worker.model,'start':start,'end':end,'scenes':specs[start:end]}
+        if alternate and (r.get('source')!=MODE or end!=start+1 or r.get('repair_attempt')!=0):raise ArtError('Invalid alternate single-scene coverage')
         if digest(canonical(request))!=r['request_hash']:raise ArtError('Candidate request changed')
-        bundle=worker.storage.read(row,r);verify_bundle(bundle,request)
+        bundle=worker.storage.read(row,r)
+        if alternate:verify_alternate(bundle,request,r)
+        else:verify_bundle(bundle,request)
         with zipfile.ZipFile(io.BytesIO(bundle)) as z:
             for spec in specs[start:end]:
-                name=spec['id'];b=z.read(name+'.webp');h=digest(b)
+                name=spec['id'];b=z.read(name+'.webp')
+                if name in repairs:
+                    e=repairs[name];r2=e['receipt'];i=next(j for j,x in enumerate(specs) if x['id']==name)
+                    req2=request_for(spec,ph,i,r2['origin'],e['attempt']) if alternate else scene_request(worker.model,specs,i,i+1,e['attempt'])
+                    if r2['start']!=i or r2['end']!=i+1 or r2['plan_hash']!=ph or digest(canonical(req2))!=r2['request_hash']:raise ArtError('Repaired candidate request changed')
+                    b2=worker.storage.read(row,r2)
+                    if alternate:
+                        if r2.get('source')!=MODE or r2.get('repair_attempt')!=e['attempt']:raise ArtError('Alternate repair provenance mismatch')
+                        verify_alternate(b2,req2,r2)
+                    else:verify_bundle(b2,req2)
+                    with zipfile.ZipFile(io.BytesIO(b2)) as replacement:b=replacement.read(name+'.webp')
+                h=digest(b)
                 if h in seen:raise ArtError('Duplicate candidate illustration')
                 seen.add(h)
                 records.append({'id':name,'first_cue':spec['first_cue'],'last_cue':spec['last_cue'],'image':{'mime':'image/webp','sha256':h,'bytes':len(b),'width':1344,'height':768}})
@@ -79,6 +100,9 @@ def snapshot(reader,ch,v,*,write_to=None,image_name=None):
     for scene,spec in zip(verified['scenes'],specs):
         lo,hi=pos[scene['first_cue']],pos[scene['last_cue']]
         details.append({**scene,'prompt':spec['prompt'],'characters':spec['characters'],'evidence':[{'cue':cues[i], 'text':raw[i].get('text',''),'speaker':raw[i].get('speaker',''),'semantic':{k:plan['beats'][i][k] for k in ('location','cast','action','memory','emotion')}} for i in range(lo,hi+1)]})
+    if alternate:
+        for i,detail in enumerate(details):
+            origin=repairs.get(detail['id'],{}).get('receipt',row['candidate_batches'][i]);detail['generation_provenance']=origin['origin']
     return center,q,row,signature(row),manifest,details,blob,refs,images
 
 def receipt(row,fingerprint,scene,body):
@@ -101,6 +125,30 @@ def review_one(reader,ch,v,body):
         return True,{'state':'recorded','scene':scene['id'],'decision':rec['decision']}
     return q.ledger.mutate(op)
 
+def repair_rejected(reader,ch,v,body):
+    if set(body)!={'candidate','scene','confirm'} or body['confirm'] is not True:raise ArtError('Explicit repair confirmation required')
+    center,q,row,fp,manifest,detail,blob,refs,images=snapshot(reader,ch,v)
+    if fp!=body['candidate']:raise ArtError('Candidate revision changed')
+    scene=next((s for s in detail if s['id']==body['scene']),None)
+    if scene is None:raise ArtError('Unknown rejected scene')
+    name=scene['id']
+    def op(doc):
+        current=doc.get('art_jobs',{}).get(f'{ch}:{v}')
+        if reader.archive.center()!=center or not current or current.get('state')!='review_required' or current.get('qa_publish_claim') or signature(current)!=fp:raise ArtError('Review set changed')
+        old=current.get('qa_scene_receipts',{}).get(name)
+        if not old or old.get('decision')!='reject' or old.get('image_sha256')!=scene['image']['sha256']:raise ArtError('No rejected revision for that scene')
+        previous=current.get('candidate_repairs',{}).get(name);attempt=1+(previous['attempt'] if previous else 0)
+        if attempt>5:raise ArtError('Scene repair limit requires further operator review')
+        history=current.setdefault('qa_rejected_history',{}).setdefault(name,[])
+        history.append({'review':old,'candidate':previous or next(r for r in current['candidate_batches'] if r['start']<=next(i for i,s in enumerate(detail) if s['id']==name)<r['end'])})
+        prior=current.setdefault('qa_prior_candidate_signatures',[])
+        if fp not in prior:prior.append(fp)
+        current['qa_scene_receipts'].pop(name)
+        current['repair_pending']={name:attempt}
+        current.update(state='queued',phase='waiting_approved_worker',updated=time.time())
+        return True,{'state':'queued_rejected_scene_only','scene':name,'attempt':attempt}
+    return q.ledger.mutate(op)
+
 def publish(reader,art,ch,v,body,verify):
     if art is None or set(body)!={'candidate','confirm'} or body['confirm'] is not True:raise ArtError('Explicit publish confirmation required')
     with tempfile.TemporaryDirectory(prefix='mh-reviewed-publish-') as d:
@@ -113,7 +161,7 @@ def publish(reader,art,ch,v,body,verify):
             if set(receipts)!={s['id'] for s in detail}:raise ArtError('Incomplete visual review')
             for scene in detail:
                 r=receipts[scene['id']]
-                if r.get('decision')!='approve' or r.get('candidate')!=fp or r.get('scene')!=scene['id'] or r.get('image_sha256')!=scene['image']['sha256'] or set(r.get('checks',[]))!=set(CHECKS):raise ArtError('Rejected or stale scene receipt')
+                if r.get('decision')!='approve' or r.get('candidate') not in [fp]+current.get('qa_prior_candidate_signatures',[]) or r.get('scene')!=scene['id'] or r.get('image_sha256')!=scene['image']['sha256'] or set(r.get('checks',[]))!=set(CHECKS):raise ArtError('Rejected or stale scene receipt')
             current['qa_publish_claim']={'candidate':fp,'authorized_at':time.time()}
             return True,True
         q.ledger.mutate(claim)
@@ -125,12 +173,14 @@ def publish(reader,art,ch,v,body,verify):
     if not checked or checked['art_revision']!=m['art_revision']:raise ArtError('Published artwork readback not confirmed')
     return {'state':'approved_verified','scene_count':len(m['scenes']),'art_revision':m['art_revision']}
 
-HTML="""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Private visual review</title><link rel="stylesheet" href="/assets/visual-review.css"></head><body><h1>Private candidate review</h1><p>Review each exact image against source timing, action and approved character sheets. Rejection is immutable and prevents publishing. Technical checks alone do not establish visual accuracy.</p><p id="status" role="status">Loading verified candidates…</p><div id="scenes"></div><button id="publish" disabled>Publish fully reviewed images</button><script src="/assets/visual-review.js" defer></script></body></html>"""
+HTML="""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Private visual review</title><link rel="stylesheet" href="/assets/visual-review.css"></head><body><h1>Private candidate review</h1><p>Review each exact image against source timing, action and approved character sheets. Rejected revisions are preserved; only the exact rejected scene can be queued for repair. Technical checks alone do not establish visual accuracy.</p><p id="status" role="status">Loading verified candidates…</p><div id="scenes"></div><button id="publish" disabled>Publish fully reviewed images</button><script src="/assets/visual-review.js" defer></script></body></html>"""
 CSS="body{font:16px/1.5 system-ui;background:#122025;color:#eaf3ee;margin:24px}article{border:1px solid #52706a;padding:16px;margin:12px 0}img{max-width:100%;height:auto;display:block}figure img{max-width:min(100%,360px)}label{display:block}textarea{width:min(98%,640px)}button{padding:10px;margin:8px}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere}"
-JS="""(()=>{'use strict';const parts=location.pathname.split('/'),base='/api/art/'+parts[2]+'/'+parts[3]+'/review';const $=id=>document.getElementById(id),add=(parent,tag,text)=>{let e=document.createElement(tag);if(text!==undefined)e.textContent=text;parent.append(e);return e},msg=s=>$('status').textContent=s;let info;async function req(path,body){const opt=body?{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':info.csrf},body:JSON.stringify(body)}:{};const r=await fetch(path,opt);if(!r.ok)throw Error('Request held or unconfirmed. Reload to check the durable review state.');return r.json()}async function start(){try{info=await req(base);$('scenes').replaceChildren();for(const s of info.scenes){if(info.receipts[s.id])continue;const a=add($('scenes'),'article');add(a,'h2',s.id+' · '+s.start+'–'+s.end+'s');let im=add(a,'img');im.src=base+'/candidate/'+s.id+'?candidate='+info.candidate;im.alt=s.id;for(const c of s.characters){let f=add(a,'figure');add(f,'figcaption',c.id);let ref=add(f,'img');ref.alt=c.id;ref.src=base+'/reference/'+c.id+'?candidate='+info.candidate}add(a,'pre',JSON.stringify({prompt:s.prompt,evidence:s.evidence},null,2));const rec=info.receipts[s.id];if(rec){add(a,'p','Recorded: '+rec.decision+' — '+rec.note);continue}const xs=[];for(const k of info.checks){let label=add(a,'label'),x=add(label,'input');x.type='checkbox';xs.push([k,x]);label.append(' Confirm '+k)}let n=add(a,'textarea');n.placeholder='Explain actual visible findings for this scene';for(const decision of ['approve','reject']){let b=add(a,'button','Record '+decision+' '+s.id);b.onclick=async()=>{try{b.disabled=true;await req(base+'/scene',{candidate:info.candidate,scene:s.id,image_sha256:s.image.sha256,decision,checks:xs.filter(([,x])=>x.checked).map(([k])=>k),note:n.value});await start()}catch(e){msg(e.message);b.disabled=false}}}break}$('publish').disabled=!info.scenes.every(s=>info.receipts[s.id]?.decision==='approve');msg('Verified candidates, '+Object.keys(info.receipts).length+'/'+info.scenes.length+' individually reviewed.')}catch(e){msg(e.message)}}$('publish').onclick=async()=>{try{$('publish').disabled=true;const result=await req(base+'/publish',{candidate:info.candidate,confirm:true});msg('Verified publication: '+result.scene_count+' images.')}catch(e){msg(e.message)}};void start()})();"""
+JS="""(()=>{'use strict';const parts=location.pathname.split('/'),base='/api/art/'+parts[2]+'/'+parts[3]+'/review';const $=id=>document.getElementById(id),add=(parent,tag,text)=>{let e=document.createElement(tag);if(text!==undefined)e.textContent=text;parent.append(e);return e},msg=s=>$('status').textContent=s;let info;async function req(path,body){const opt=body?{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':info.csrf},body:JSON.stringify(body)}:{};const r=await fetch(path,opt);if(!r.ok)throw Error('Request held or unconfirmed. Reload to check the durable review state.');return r.json()}async function start(){try{info=await req(base);$('scenes').replaceChildren();for(const s of info.scenes){if(info.receipts[s.id]?.decision==='approve')continue;const a=add($('scenes'),'article');add(a,'h2',s.id+' · '+s.start+'–'+s.end+'s');let im=add(a,'img');im.src=base+'/candidate/'+s.id+'?candidate='+info.candidate;im.alt=s.id;for(const c of s.characters){let f=add(a,'figure');add(f,'figcaption',c.id);let ref=add(f,'img');ref.alt=c.id;ref.src=base+'/reference/'+c.id+'?candidate='+info.candidate}add(a,'pre',JSON.stringify({prompt:s.prompt,evidence:s.evidence,generation_provenance:s.generation_provenance},null,2));const rec=info.receipts[s.id];if(rec){add(a,'p','Recorded: '+rec.decision+' — '+rec.note);let b=add(a,'button','Regenerate only this rejected scene');b.onclick=async()=>{try{b.disabled=true;await req(base+'/repair',{candidate:info.candidate,scene:s.id,confirm:true});msg('Exact rejected scene queued; all other checkpoints preserved.')}catch(e){msg(e.message);b.disabled=false}};break}const xs=[];for(const k of info.checks){let label=add(a,'label'),x=add(label,'input');x.type='checkbox';xs.push([k,x]);label.append(' Confirm '+k)}let n=add(a,'textarea');n.placeholder='Explain actual visible findings for this scene';for(const decision of ['approve','reject']){let b=add(a,'button','Record '+decision+' '+s.id);b.onclick=async()=>{try{b.disabled=true;await req(base+'/scene',{candidate:info.candidate,scene:s.id,image_sha256:s.image.sha256,decision,checks:xs.filter(([,x])=>x.checked).map(([k])=>k),note:n.value});await start()}catch(e){msg(e.message);b.disabled=false}}}break}$('publish').disabled=!info.scenes.every(s=>info.receipts[s.id]?.decision==='approve');msg('Verified candidates, '+Object.keys(info.receipts).length+'/'+info.scenes.length+' individually reviewed.')}catch(e){msg(e.message)}}$('publish').onclick=async()=>{try{$('publish').disabled=true;const result=await req(base+'/publish',{candidate:info.candidate,confirm:true});msg('Verified publication: '+result.scene_count+' images.')}catch(e){msg(e.message)}};void start()})();"""
 
 def install(app,reader,art,verify):
     # Existing owner authentication, origin/CSRF verification & no-store middleware applies.
+    from hosted_alt_candidate import install as install_alt
+    install_alt(app,reader)
     lock=threading.RLock()
     def guarded(fn,*args):
         try:
@@ -169,6 +219,9 @@ def install(app,reader,art,verify):
     @app.post('/api/art/{chapter}/{version}/review/scene')
     async def decide(chapter:int,version:str,request:Request):
         body=await input_body(request);return await run_in_threadpool(guarded,review_one,reader,chapter,version,body)
+    @app.post('/api/art/{chapter}/{version}/review/repair')
+    async def repair(chapter:int,version:str,request:Request):
+        body=await input_body(request);return await run_in_threadpool(guarded,repair_rejected,reader,chapter,version,body)
     @app.post('/api/art/{chapter}/{version}/review/publish')
     async def publish_set(chapter:int,version:str,request:Request):
         body=await input_body(request);return await run_in_threadpool(guarded,publish,reader,art,chapter,version,body,verify)

@@ -1,0 +1,72 @@
+import base64,io,json,unittest
+from PIL import Image
+from test_hosted_visual_qa import TestVisualQA,C,V,ORIGIN
+from hosted_visual_worker import canonical,digest
+from hosted_gpu_hold import safe_hold
+from hosted_visual_qa import CHECKS
+
+class AlternateTests(TestVisualQA):
+ def setUp(self):
+  super().setUp()
+  self.alt=f'/api/art/{C}/{V}/alternate/'
+  plan=self.worker.inputs.read('visual-plan-v1','x')
+  def reset(doc):
+   r=doc['art_jobs'][f'{C}:{V}'];r.update(state='failed',phase='candidate_retry_required',done=0)
+   r.pop('candidate_batches');r.pop('candidate_plan_hash')
+   r['owner_plan_import']={'state':'complete','plan_sha256':digest(canonical(plan)),'scene_review_policy':'all_grounded_scene_changes_v1'}
+   # Use the exact approved fixture identity, with a real durable GPU quota hold.
+   doc['gpu_hold']=safe_hold('colab_allocate_resource_exhausted',1,{'provider_status':'RESOURCE_EXHAUSTED','provider_reason':'QUOTA_EXCEEDED_USAGE_TIME'})
+   return True,None
+  self.q.ledger.mutate(reset)
+ def login_alt(self):
+  token,session=self.config.issue('session',600);self.client.cookies.set('mh_session',token)
+  from hosted_reader import COOKIE
+  self.client.cookies.set(COOKIE,token);self.headers={'Origin':ORIGIN,'X-CSRF-Token':session['csrf']}
+ def get_context(self,n):
+  r=self.client.get(self.alt+f'scene-{n:03d}/context');self.assertEqual(r.status_code,200,r.text);return r.json()
+ def payload(self,n,info):
+  p=io.BytesIO();Image.new('RGB',(1344,768),color=(n*31,75,115)).save(p,format='PNG');b=p.getvalue()
+  return {'context':info['context'],'png_base64':base64.b64encode(b).decode(),'png_sha256':digest(b),'provenance':{'provider':'authorized fixture generator','model':'fixture alternate model','generation_id':f'fixture-{n}','reference_conditioned':True,'notes':'Synthetic fixture uses authorized exact references'},'confirm':True}
+ def test_alternate_auth_reference_binding_and_verified_qa(self):
+  self.assertEqual(self.client.get(self.alt+'scene-001/context').status_code,401)
+  self.login_alt();ctx=self.get_context(1);ctx2=self.get_context(2)
+  self.assertIn('char_a',ctx['identity']['references'])
+  self.assertEqual(self.client.get(self.alt+'scene-001/reference/char_a?context_sha256=bad').status_code,404)
+  rr=self.client.get(self.alt+'scene-001/reference/char_a?context_sha256='+ctx['context']);self.assertEqual(rr.status_code,200);self.assertEqual(digest(rr.content),ctx['identity']['references']['char_a'])
+  self.assertEqual(self.client.get(self.alt+'scene-001/reference/other?context_sha256='+ctx['context']).status_code,404)
+  hold=self.q.ledger.read()[0]['gpu_hold']
+  body=self.payload(1,ctx)
+  self.assertEqual(self.client.post(self.alt+'scene-001/candidate',json=body).status_code,403)
+  stale=self.payload(2,ctx2);stale['context']='bad';self.assertEqual(self.client.post(self.alt+'scene-002/candidate',json=stale,headers=self.headers).status_code,409)
+  r=self.client.post(self.alt+'scene-001/candidate',json=body,headers=self.headers);self.assertEqual(r.status_code,200,r.text)
+  self.assertEqual(r.json()['done'],1);self.assertIsNone(self.art.get_manifest(C,V))
+  self.assertEqual(self.q.pending(),[]);self.assertEqual(self.q.ledger.read()[0]['gpu_hold'],hold)
+  r=self.client.post(self.alt+'scene-002/candidate',json=self.payload(2,self.get_context(2)),headers=self.headers);self.assertEqual(r.status_code,200,r.text)
+  i=self.client.get(self.base);self.assertEqual(i.status_code,200,i.text);i=i.json()
+  self.assertEqual(i['scenes'][0]['generation_provenance']['model'],'fixture alternate model')
+  self.assertEqual(self.publish_now(i).status_code,409)
+  for n in range(2):self.assertEqual(self.decide(n,i).status_code,200)
+  self.assertEqual(self.publish_now(i).status_code,200)
+  self.assertEqual(self.q.ledger.read()[0]['gpu_hold'],hold)
+ def test_out_of_order_scene_is_saved_immediately_and_duplicate_is_idempotent(self):
+  self.login_alt();ctx=self.get_context(2);body=self.payload(2,ctx)
+  r=self.client.post(self.alt+'scene-002/candidate',json=body,headers=self.headers);self.assertEqual(r.status_code,200,r.text)
+  row=self.q.ledger.read()[0]['art_jobs'][f'{C}:{V}'];self.assertEqual(row['done'],1);self.assertEqual(row['candidate_batches'][0]['start'],1);self.assertIsNone(self.art.get_manifest(C,V))
+  same=self.client.post(self.alt+'scene-002/candidate',json=body,headers=self.headers);self.assertEqual(same.status_code,200,same.text);self.assertTrue(same.json()['already_verified'])
+  newer=self.client.post(self.alt+'scene-001/candidate',json=self.payload(1,self.get_context(1)),headers=self.headers);self.assertEqual(newer.status_code,200,newer.text)
+  row=self.q.ledger.read()[0]['art_jobs'][f'{C}:{V}'];self.assertEqual([r['start'] for r in row['candidate_batches']],[0,1]);self.assertEqual(row['state'],'review_required')
+ def test_alternate_upload_uncertain_reuses_exact_object(self):
+  from unittest.mock import patch
+  self.login_alt();ctx=self.get_context(1);body=self.payload(1,ctx)
+  real=self.vstore.put
+  def lost(oid,p):real(oid,p);raise OSError('Lost fixture response')
+  with patch.object(self.vstore,'put',side_effect=lost):
+   self.assertEqual(self.client.post(self.alt+'scene-001/candidate',json=body,headers=self.headers).status_code,409)
+  row=self.q.ledger.read()[0]['art_jobs'][f'{C}:{V}'];oid=row['candidate_upload']['receipt']['id'];self.assertEqual(row['done'],0)
+  r=self.client.post(self.alt+'scene-001/candidate',json=body,headers=self.headers);self.assertEqual(r.status_code,200,r.text)
+  row=self.q.ledger.read()[0]['art_jobs'][f'{C}:{V}'];self.assertEqual(row['candidate_batches'][0]['id'],oid)
+ # Parent fixture's regular pinned QA tests intentionally don't apply to reset alternate fixture.
+ test_auth_stale_review_publish_and_cache=None
+ test_rejected_candidate_cannot_be_published_even_with_other_scene_approved=None
+ test_repair_rejected_scene_preserves_sibling_approval_and_requires_new_review=None
+ test_focus_and_candidate_corruption=None
