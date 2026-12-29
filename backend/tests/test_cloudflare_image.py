@@ -99,6 +99,16 @@ class CloudflareAdapterTests(AlternateTests):
   with patch.dict(os.environ,self.env),patch('hosted_cloudflare_image.httpx.stream',return_value=FakeResponse(200,b,'image/jpeg')):
    self.assertEqual(self.client.post(self.path,json={'context':ctx['context'],'confirm':True},headers=self.headers).status_code,200)
   usage=self.q.ledger.read()[0]['cloudflare_image_usage'];receipt=list(usage['attempts'].values())[0];self.assertEqual(receipt['provider_media']['original_provider_image_sha256'],digest(b));self.assertIn('2D Korean',receipt['exact_visual_prompt'])
+ def test_scoped_oauth_dot_token_config_and_private_ui(self):
+  from hosted_cloudflare_image import valid_bearer
+  self.assertTrue(valid_bearer('cfoat_'+'x'*40+'.'+'y'*46));self.assertTrue(valid_bearer('fixture_token_only_not_real'))
+  for bad in ['x'*40+'.'+'y'*46,'cfoat_'+'x'*40+'\nAuthorization: Bearer y','cfoat_'+'x'*40+' ','cfoat_'+'x'*40+';','cfoat_abc']:
+   self.assertFalse(valid_bearer(bad))
+  self.login_alt()
+  with patch.dict(os.environ,{**self.env,'MOUNT_HUA_CF_TOKEN':'cfoat_'+'x'*40+'.'+'y'*46}):
+   self.assertIn('cf-batch',self.client.get(f'/alternate-review/{C}/{V}/scene-001').text)
+  with patch.dict(os.environ,{**self.env,'MOUNT_HUA_CF_TOKEN':'x'*40+'.'+'y'*46}):
+   self.assertNotIn('id="cf-batch"',self.client.get(f'/alternate-review/{C}/{V}/scene-001').text)
  def test_original_reference_and_conservative_bound(self):
   source=png(1024,512);parts=reference_inputs({'characters':[{'id':'char_a','region':'left'}]},{'char_a':source});self.assertEqual(parts[0]['size'],[510,255]);self.assertTrue(parts[0]['transformed']);self.assertEqual(parts[0]['original'],__import__('hashlib').sha256(source).hexdigest());self.assertEqual(reserve_neurons(parts),754);self.assertEqual(reserve_neurons([]),732);self.assertEqual(reserve_neurons(parts*3),798);self.assertGreater(24*reserve_neurons(parts),10000)
   with self.assertRaises(Held):reference_inputs({'characters':[{'id':'char_a','region':'left'}]}, {})

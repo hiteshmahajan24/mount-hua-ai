@@ -23,6 +23,12 @@ PROMPT_REVISION='grounded-manhwa-v1'
 class Held(ArtError):
     def __init__(self,code):self.code=code;super().__init__(code)
 
+def valid_bearer(token):
+    # Existing API keys remain accepted; Cloudflare's scoped OAuth cfoat_
+    # access token can include periods. Never accept arbitrary dotted strings,
+    # whitespace/control characters or header delimiters.
+    return isinstance(token,str) and bool(re.fullmatch('[A-Za-z0-9_-]{20,256}',token) or re.fullmatch('cfoat_[A-Za-z0-9_.-]{14,250}',token))
+
 def day(stamp):return datetime.datetime.fromtimestamp(stamp,datetime.timezone.utc).date().isoformat()
 @dataclass(frozen=True)
 class Config:
@@ -35,7 +41,7 @@ class Config:
     crop_plan_hash:str=''
     crop_art_revision:str=''
     def valid(self,now):
-        return bool(re.fullmatch('[0-9a-f]{32}',self.account) and re.fullmatch('[A-Za-z0-9_-]{20,256}',self.token) and type(self.budget) is int and 0<self.budget<=MAX_DAILY_NEURONS and self.budget_day==day(now))
+        return bool(re.fullmatch('[0-9a-f]{32}',self.account) and valid_bearer(self.token) and type(self.budget) is int and 0<self.budget<=MAX_DAILY_NEURONS and self.budget_day==day(now))
     @classmethod
     def from_env(cls,now):
         # Explicit owner verification of free (not Paid), source consent, exclusive
