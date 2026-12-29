@@ -123,6 +123,27 @@ class AutomaticVisualPlanner:
             raise VisualInputIssue(code) from None
         except (urllib.error.URLError,TimeoutError,OSError):raise VisualInputIssue('planner_transport_failure') from None
         except Exception:raise VisualInputIssue('planner_response_invalid') from None
+    def readiness_probe(self):
+        """One harmless synthetic structured request on the same pinned free Gemini model.
+        Never accepts chapter cues, source, references, user text or media.
+        """
+        expected={'status':'ok','check':314159}
+        schema={'type':'OBJECT','properties':{'status':{'type':'STRING'},'check':{'type':'INTEGER'}},'required':['status','check']}
+        payload={'contents':[{'role':'user','parts':[{'text':'Synthetic service readiness check. Return exactly the JSON object {"status":"ok","check":314159}.'}]}],'generationConfig':{'responseMimeType':'application/json','responseSchema':schema,'temperature':0.1,'maxOutputTokens':128}}
+        req=urllib.request.Request(ENDPOINT,data=json.dumps(payload).encode(),headers={'x-goog-api-key':self.key,'Content-Type':'application/json'},method='POST')
+        try:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect).open(req,timeout=40) as r:b=r.read(4097)
+            if len(b)>4096:raise ValueError()
+            c=json.loads(b)['candidates'][0]
+            if c.get('finishReason')!='STOP':raise ValueError()
+            result=json.loads(''.join(x['text'] for x in c['content']['parts'] if 'text' in x and not x.get('thought')))
+            if not isinstance(result,dict) or set(result)!=set(expected) or result['status']!='ok' or type(result['check']) is not int or result['check']!=expected['check']:raise ValueError()
+            return True
+        except urllib.error.HTTPError as exc:
+            code={429:'planner_provider_429',503:'planner_provider_503',401:'planner_provider_denied',403:'planner_provider_denied'}.get(exc.code,'planner_provider_unavailable')
+            raise VisualInputIssue(code) from None
+        except (urllib.error.URLError,TimeoutError,OSError):raise VisualInputIssue('planner_transport_failure') from None
+        except Exception:raise VisualInputIssue('planner_response_invalid') from None
     def preflight(self,rows,index):
         allowed=sorted(k for k,v in index['refs'].items() if v.get('approved') is True and v.get('original') is True)
         if not allowed:raise VisualInputIssue('visual_references_unapproved')
@@ -152,7 +173,7 @@ class AutomaticVisualPlanner:
             if normal:validate_decisions(grounded,normal,allowed,previous)
             candidate=assemble_micro_cues(batch,grounded,previous)
             checked=validate_decisions(candidate,batch,allowed,previous)
-            if checkpoint is not None:checkpoint.save(i//20,context,checkpoint_payload(candidate,checked,batch))
+            if checkpoint is not None:checkpoint.save(i//20,context,checkpoint_payload(candidate,checked,batch),provider_verified=bool(normal))
             result.extend(checked)
         validated_semantics([c['id'] for c in cues],result)
         return result

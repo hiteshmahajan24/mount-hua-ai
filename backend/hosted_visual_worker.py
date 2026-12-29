@@ -54,7 +54,7 @@ class PlannerCheckpoint:
             if old and int(old.get('attempt',0))>=attempt:return False,False
             batches[key]={'context':context,'status':'reserved','attempt':attempt};return True,True
         if not self.queue.ledger.mutate(op):raise InputsNotReady('planner_checkpoint_reserved')
-    def save(self,slot,context,payload):
+    def save(self,slot,context,payload,*,provider_verified=False):
         key=self._slot(slot);row=self._entry(self.queue.ledger.read()[0]);old=row.get('planner_batches',{}).get(key,{})
         if old.get('context')!=context or old.get('status')!='reserved' or int(old.get('attempt',0))!=int(row.get('planner_attempt_count',0)):raise InputsNotReady('planner_checkpoint_invalid')
         try:
@@ -66,7 +66,10 @@ class PlannerCheckpoint:
             def op(doc):
                 current=self._entry(doc);batch=current.get('planner_batches',{}).get(key)
                 if batch!=old:raise ValueError()
-                batch.update(status='complete',id=oid,payload_sha256=digest(canonical(payload)));return True,None
+                batch.update(status='complete',id=oid,payload_sha256=digest(canonical(payload)))
+                from hosted_batch_recovery import record_gemini_success
+                if provider_verified is True:record_gemini_success(doc,self.queue.clock())
+                return True,None
             self.queue.ledger.mutate(op)
         except Exception:raise InputsNotReady('planner_checkpoint_storage_failure') from None
 
@@ -101,6 +104,23 @@ class ApprovedInputs:
             if size>MAX_BYTES:raise InputsNotReady('visual_reference_invalid')
             cache[name]=data
         return cache
+    def verified_first_batch_lower_bound(self,row,now):
+        """Conservative migration for a v2 checkpoint made before success timestamps existed.
+        First batch must contain a normal cue; exact current-attempt encrypted readback, no provider call.
+        """
+        from hosted_visual_planner import PLANNER_PROTOCOL_REVISION
+        from hosted_batch_recovery import SUCCESS_SECONDS
+        try:
+            stamp=row.get('planner_attempt_started_at');count=row.get('planner_attempt_count')
+            if row.get('planner_protocol_revision')!=PLANNER_PROTOCOL_REVISION or type(stamp) not in (int,float) or not 0<=now-stamp<=SUCCESS_SECONDS or type(count) is not int:return None
+            receipt=row.get('planner_batches',{}).get(PLANNER_PROTOCOL_REVISION+':0',{})
+            if receipt.get('status')!='complete' or receipt.get('attempt')!=count:return None
+            blob,_=self.metadata.read(_id(receipt['id']));value=decode('visual-planner-batch-v1',blob,self.key);payload=value['payload']
+            if value.get('job')!=row.get('job') or value.get('context')!=receipt.get('context') or digest(canonical(payload))!=receipt.get('payload_sha256'):return None
+            decisions=payload['decisions'];evidence=payload['evidence']
+            if not isinstance(decisions,list) or not isinstance(evidence,list) or len(decisions)!=len(evidence) or not decisions or not any(type(e.get('start')) is int and type(e.get('end')) is int and e['end']-e['start']>=3 for e in evidence if isinstance(e,dict)):return None
+            return float(stamp) # conservative lower bound, not asserted exact completion time
+        except Exception:return None
     def revision_plan_absent(self,ch,version):
         # Read registry metadata only; no source/media or provider request.
         if self.planner is None or not self.model_valid or not self.index:return False

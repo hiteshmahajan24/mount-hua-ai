@@ -63,34 +63,8 @@ class JobLedger:
 LOOKAHEAD_CHAPTERS=WORK_FORWARD
 AUTO_RETRY_COOLDOWN_SECONDS=max(60,int(os.environ.get('MOUNT_HUA_AUTO_RETRY_COOLDOWN_SECONDS',str(15*60))))
 MAX_AUTO_RETRIES=max(0,min(10,int(os.environ.get('MOUNT_HUA_MAX_AUTO_RETRIES','5'))))
-KEEPALIVE_INTERVAL_SECONDS=max(60,min(600,int(os.environ.get('MOUNT_HUA_KEEPALIVE_INTERVAL_SECONDS','480'))))
 NON_RETRYABLE_PHASES={'speaker_attribution_review_required','cast_review_required'}
 NON_RETRYABLE_ERRORS={'invalid_render_input'}
-
-def _keepalive_ping(url):
-    """Send a lightweight unauthenticated GET to the public /login endpoint so
-    Render Free does not spin down mid-render. Never raises or leaks secrets.
-    """
-    try:
-        with httpx.Client(timeout=15.0,follow_redirects=False) as client:
-            client.get(url)
-    except Exception:pass
-
-class _RenderKeepalive:
-    def __init__(self,origin,interval=KEEPALIVE_INTERVAL_SECONDS,ping=_keepalive_ping):
-        self.url=origin.rstrip('/')+'/login' if isinstance(origin,str) and origin.startswith('https://') else None
-        self.interval=interval;self.ping=ping;self._stop=threading.Event();self._thread=None
-    def __enter__(self):
-        if self.url:
-            def loop():
-                while not self._stop.wait(self.interval):
-                    self.ping(self.url)
-            self._thread=threading.Thread(target=loop,daemon=True,name='mh-render-keepalive')
-            self._thread.start()
-        return self
-    def __exit__(self,*_):
-        self._stop.set()
-        if self._thread is not None:self._thread.join(timeout=1.0)
 
 class RenderBroker:
     def __init__(self,archive,store,source,ledger,reviewer=None,lookahead=None):
@@ -266,6 +240,75 @@ class RenderBroker:
             except ArchiveError:
                 if attempt==2:raise
                 time.sleep(.25*(attempt+1))
+    def authorize_batch_recovery(self,center,*,quota_confirmed=False):
+        from hosted_batch_recovery import create_policy
+        if not self.archive or not hasattr(self.archive,'center') or self.archive.center()!=center:return {'state':'held','reason':'reading_focus_changed'}
+        return create_policy(self.ledger,center,quota_confirmed=quota_confirmed,center_check=self.archive.center)
+    def apply_batch_recovery(self,doc):
+        # Called only on ordinary worker wake. No keepalive or GPU allocation here. One synthetic probe may be reserved.
+        from hosted_batch_recovery import active_policy,ready_after,record_gemini_success,reserve_readiness_probe,finish_readiness_probe,readiness_probe_active,SUCCESS_SECONDS
+        if not self.archive or not hasattr(self.archive,'center'):return False
+        center=self.archive.center();now=time.time();policy=active_policy(doc,center,now)
+        if not policy or readiness_probe_active(doc,now):return False
+        if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False
+        # Never overlap an explicitly armed/in-flight planner, including the user's 296 continuation.
+        targets=set(policy['targets']);art_rows=[r for r in doc.get('art_jobs',{}).values() if r.get('chapter') in targets and r.get('state')=='queued']
+        if any(r.get('phase')=='planning_visual_evidence' or r.get('planner_retry_authorized') or r.get('planner_revision_authorized') or r.get('planner_503_continuation_authorized') for r in art_rows):return False
+        marker=doc.get('gemini_verified_success',{});stamp=marker.get('at')
+        if self.visual_worker and (type(stamp) not in (int,float) or not 0<=now-stamp<=SUCCESS_SECONDS):
+            candidates=sorted((r for r in doc.get('art_jobs',{}).values() if r.get('chapter') in targets and type(r.get('planner_attempt_started_at')) in (int,float)),key=lambda r:r['planner_attempt_started_at'],reverse=True)
+            for row in candidates[:1]:
+                proven=self.visual_worker.inputs.verified_first_batch_lower_bound(row,now)
+                if type(proven) in (int,float):
+                    def op(current):
+                        prior=current.get('art_jobs',{}).get(f"{row['chapter']}:{row['version']}",{})
+                        if prior.get('job')!=row.get('job') or prior.get('planner_batches')!=row.get('planner_batches') or prior.get('planner_attempt_count')!=row.get('planner_attempt_count'):return False,None
+                        record_gemini_success(current,proven);return True,None
+                    self.ledger.mutate(op);doc=self.ledger.read()[0]
+        # If every eligible stage is held solely by missing fresh provider success, one
+        # synthetic same-model readiness diagnostic can break the deadlock after formal 503 cooldown.
+        if self.visual_worker and not policy.get('readiness_probe'):
+            candidate=None
+            catalog=self.store.catalog()['chapters']
+            for row in sorted(art_rows,key=lambda r:r['chapter']):
+                ch=row['chapter'];stamp=float(row.get('planner_attempt_finished_at',row.get('updated',0)));count=int(row.get('planner_attempt_count',1 if row.get('planner_attempted') else 0))
+                if count!=1 or row.get('visual_input_error') not in ('planner_attempt_already_used','planner_provider_503') or (row.get('visual_input_error')=='planner_attempt_already_used' and row.get('planner_protocol_revision')=='structured-checkpoint-v2') or ready_after(doc,stamp,now) or f'art:{ch}' in policy.get('actions',{}) or now<stamp+1800:continue
+                if self.art_queue and catalog.get(str(ch),{}).get('version')==row['version'] and not self.art_queue.already_approved(ch,row['version']) and self.visual_worker.inputs.revision_plan_absent(ch,row['version']):candidate=('art',ch,row['version']);break
+            if candidate is None and self.reviewer:
+                for row in sorted(doc['jobs'].values(),key=lambda r:r['chapter']):
+                    ch=row['chapter'];attempts=[a for a in doc.get('speaker_attempts',{}).values() if a.get('chapter')==ch and a.get('status')=='unavailable']
+                    if ch not in targets or row.get('state')!='failed' or row.get('phase')!='speaker_attribution_review_required' or f'speaker:{ch}' in policy.get('actions',{}) or len(attempts)!=1 or int(attempts[0].get('attempt_count',1))!=1:continue
+                    stamp=float(attempts[0].get('finished_at',attempts[0].get('at',now)))
+                    if ready_after(doc,stamp,now) or now<stamp+1800 or str(ch) in catalog:continue
+                    candidate=('speaker',ch,row['job']);break
+            planner=getattr(self.visual_worker.inputs,'planner',None)
+            if candidate is not None and planner is not None and reserve_readiness_probe(self.ledger,policy_id=policy['id'],center=center,candidate=candidate,clock=time.time,center_check=self.archive.center):
+                # CAS reservation consumed even if focus changes or process exits. Never retry probe.
+                if not active_policy(self.ledger.read()[0],self.archive.center(),time.time()):return False
+                from hosted_visual_diagnostics import VisualInputIssue
+                try:code='passed' if planner.readiness_probe() is True else 'planner_response_invalid'
+                except VisualInputIssue as exc:code=exc.code
+                except Exception:code='planner_response_invalid'
+                finish_readiness_probe(self.ledger,policy_id=policy['id'],code=code,clock=time.time)
+                if code!='passed':return False
+                doc=self.ledger.read()[0];now=time.time();policy=active_policy(doc,center,now)
+                if not policy:return False
+        for row in sorted(art_rows,key=lambda r:r['chapter']):
+            ch=row['chapter'];count=int(row.get('planner_attempt_count',1 if row.get('planner_attempted') else 0));stamp=float(row.get('planner_attempt_finished_at',row.get('updated',0)))
+            if count!=1 or row.get('visual_input_error') not in ('planner_attempt_already_used','planner_provider_503') or not ready_after(doc,stamp,now) or f'art:{ch}' in policy.get('actions',{}):continue
+            if not self.art_queue or not self.visual_worker or not self.visual_worker.inputs.revision_plan_absent(ch,row['version']):continue
+            result=self.art_queue.rearm_planner(ch,row['version'],provider_ready=True,batch_policy_id=policy['id'],batch_center=center)
+            if result.get('state')=='rearmed':return True
+        if self.reviewer:
+            for row in sorted(doc['jobs'].values(),key=lambda r:r['chapter']):
+                ch=row['chapter']
+                if ch not in targets or row.get('state')!='failed' or row.get('phase')!='speaker_attribution_review_required' or f'speaker:{ch}' in policy.get('actions',{}):continue
+                attempts=[a for a in doc.get('speaker_attempts',{}).values() if a.get('chapter')==ch and a.get('status')=='unavailable']
+                if len(attempts)!=1 or not ready_after(doc,float(attempts[0].get('finished_at',attempts[0].get('at',now))),now):continue
+                if str(ch) in self.store.catalog()['chapters']:continue
+                result=self.reviewer.rearm_unavailable(ch,provider_ready=True,eligible=self.eligible,batch_policy_id=policy['id'],batch_center=center,batch_center_check=self.archive.center)
+                if result.get('state')=='rearmed':return True
+        return False
     def _drain(self):
         while True:
             if self.window_preparing is not None:return
@@ -274,6 +317,8 @@ class RenderBroker:
                 self.auto_retry_eligible_failures()
                 doc=self.ledger.read()[0];jobs=doc['jobs'].values()
                 if any(r.get('state')=='running' for r in jobs):return
+                if self.apply_batch_recovery(doc):
+                    doc=self.ledger.read()[0];jobs=doc['jobs'].values()
                 # Prepare eligible earlier art before claiming later audio. Art-only work must also drain.
                 if self.visual_worker and self.visual_worker.run_one():continue
                 if gpu_hold(self.ledger.read()[0]):return
@@ -317,7 +362,7 @@ class RenderBroker:
                 except ArchiveError:
                     self._mark(ch,jid,'speaker_attribution_review_required',0,0,'failed');continue
                 mark('source_plan_verified',0,len(plan))
-                with _RenderKeepalive(os.environ.get('MOUNT_HUA_HOSTED_ORIGIN')), tempfile.TemporaryDirectory(prefix='.mh-colab-',dir=self.archive.root) as temp:
+                with tempfile.TemporaryDirectory(prefix='.mh-colab-',dir=self.archive.root) as temp:
                     folder,duration=render(ch,plan,jid,Path(temp),mark)
                     mark('validating_final_audio',len(plan),len(plan))
                     version=jid;dest=self.archive._folder(ch,version);dest.parent.mkdir(parents=True,exist_ok=True)

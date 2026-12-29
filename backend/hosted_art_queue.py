@@ -150,7 +150,7 @@ class ArtQueue:
             old.update(scenes=scenes,total=len(scenes),semantic_bound=True,scene_mode='semantic',phase='waiting_free_gpu',updated=self.clock())
             return True,dict(old)
         return self.ledger.mutate(op)
-    def rearm_planner(self,ch,version,*,provider_ready=False):
+    def rearm_planner(self,ch,version,*,provider_ready=False,batch_policy_id=None,batch_center=None):
         """Only owner-confirmed, bounded rearm; never a request or a GPU action itself."""
         if provider_ready is not True:return {'state':'held','reason':'provider_not_confirmed'}
         if self.already_approved(ch,version):return {'state':'held','reason':'already_approved'}
@@ -165,6 +165,15 @@ class ArtQueue:
             if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,{'state':'held','reason':'shared_worker_active'}
             stamp=float(row.get('planner_attempt_finished_at',row.get('updated',0)))
             if self.clock()<stamp+PLANNER_REARM_COOLDOWN:return False,{'state':'held','reason':'cooldown'}
+            if batch_policy_id is not None:
+                from hosted_batch_recovery import permit,consume
+                scope=self.window() if self.window is not None else set()
+                if not scope or min(scope)!=batch_center:return False,{'state':'held','reason':'batch_focus_changed'}
+                from hosted_visual_planner import PLANNER_PROTOCOL_REVISION
+                if row.get('visual_input_error') not in ('planner_provider_503','planner_attempt_already_used') or (row.get('visual_input_error')=='planner_attempt_already_used' and row.get('planner_protocol_revision')==PLANNER_PROTOCOL_REVISION):return False,{'state':'held','reason':'batch_failure_not_eligible'}
+                grant=permit(doc,policy_id=batch_policy_id,center=batch_center,ch=ch,kind='art',identity=version,failed_at=stamp,now=self.clock())
+                if not grant:return False,{'state':'held','reason':'batch_readiness_unconfirmed'}
+                consume(grant,identity=version,now=self.clock())
             row.update(planner_retry_authorized=True,planner_rearm_reason=row['visual_input_error'],planner_attempt_count=count,phase='waiting_approved_visual_inputs',updated=self.clock())
             return True,{'state':'rearmed','chapter':ch,'attempt_count':count}
         return self.ledger.mutate(op)
@@ -204,7 +213,9 @@ class ArtQueue:
             row.update(planner_503_continuation_authorized=protocol,planner_503_continuation_count=0,updated=self.clock())
             return True,{'state':'continuation_rearmed','chapter':ch,'attempt_count':count}
         return self.ledger.mutate(op)
-    def planner_cooldown(self):return self.clock()<float(self.ledger.read()[0].get("visual_planner_next_allowed",0))
+    def planner_cooldown(self):
+        from hosted_batch_recovery import readiness_probe_active
+        doc=self.ledger.read()[0];return readiness_probe_active(doc,self.clock()) or self.clock()<float(doc.get("visual_planner_next_allowed",0))
     def reserve_planner(self,row):
         # CAS one initial attempt plus at most one owner-approved rearm. No elapsed-only retries.
         def op(doc):
@@ -216,7 +227,8 @@ class ArtQueue:
             continuation=old.get('planner_503_continuation_history',{})
             continuation_grant=count==3 and old.get('planner_503_continuation_authorized')==PLANNER_PROTOCOL_REVISION and old.get('planner_503_continuation_count',0)==0 and old.get('planner_revision_attempt_count')==1 and old.get('planner_protocol_revision')==PLANNER_PROTOCOL_REVISION and continuation.get('previous_attempt_count')==3 and continuation.get('previous_failure')=='planner_provider_503' and continuation.get('protocol')==PLANNER_PROTOCOL_REVISION
             if not revision_grant and not continuation_grant and (count>=2 or (count and not (old.get('planner_retry_authorized') is True and old.get('planner_rearm_reason') in PLANNER_REARM_CODES))):return False,False
-            if self.clock()<float(doc.get('visual_planner_next_allowed',0)):return False,False
+            from hosted_batch_recovery import readiness_probe_active
+            if readiness_probe_active(doc,self.clock()) or self.clock()<float(doc.get('visual_planner_next_allowed',0)):return False,False
             if continuation_grant and self.clock()<float(continuation.get('previous_finished_at',self.clock()))+PLANNER_REARM_COOLDOWN:return False,False
             old.update(planner_attempted=True,planner_attempt_count=count+1,planner_protocol_revision=PLANNER_PROTOCOL_REVISION,planner_attempt_started_at=self.clock(),phase='planning_visual_evidence',visual_input_error='planner_attempt_reserved',updated=self.clock())
             if revision_grant:
@@ -244,6 +256,9 @@ class ArtQueue:
             old['updated']=self.clock()
             if old.get('planner_attempted') and code not in (None,'planner_attempt_reserved','planner_attempt_already_used','planner_cooldown') and 'planner_attempt_finished_at' not in old:
                 old['planner_attempt_finished_at']=self.clock()
+                if code in ('planner_provider_429','planner_provider_503','planner_provider_denied','planner_provider_unavailable','planner_transport_failure','planner_response_invalid','planner_attempt_failed'):
+                    from hosted_batch_recovery import record_gemini_failure
+                    record_gemini_failure(doc,self.clock(),code)
                 if code in ('planner_provider_429','planner_provider_503'):doc['visual_planner_next_allowed']=max(float(doc.get('visual_planner_next_allowed',0)),self.clock()+PLANNER_REARM_COOLDOWN)
             return True,dict(old)
         return self.ledger.mutate(op)

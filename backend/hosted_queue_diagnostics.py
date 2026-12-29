@@ -107,4 +107,8 @@ def summarize(broker):
     for row in attempts:
         chapter=_chapter(row);status=row.get('status')
         if chapter is not None and status in _ATTEMPTS:speaker_public.append({'chapter':chapter,'status':status})
-    return {'readiness':_readiness(broker,doc),'gpu_hold':gpu_hold(doc),'audio_counts':_count(audio,'state',_STATES),'art_counts':_count(art,'state',_STATES),'speaker_attempt_counts':_count(attempts,'status',_ATTEMPTS),'speaker_reviewer_configured':getattr(broker,'reviewer',None) is not None,'visual_registry':summary,'audio_jobs':sorted(audio_public,key=lambda r:r['chapter']),'art_jobs':sorted(art_public,key=lambda r:r['chapter']),'speaker_attempts':sorted(speaker_public,key=lambda r:r['chapter'])}
+    from hosted_batch_recovery import public_status
+    import time
+    try:center=broker.archive.center()
+    except Exception:center=None
+    return {'batch_recovery':public_status(doc,center,time.time()),'readiness':_readiness(broker,doc),'gpu_hold':gpu_hold(doc),'audio_counts':_count(audio,'state',_STATES),'art_counts':_count(art,'state',_STATES),'speaker_attempt_counts':_count(attempts,'status',_ATTEMPTS),'speaker_reviewer_configured':getattr(broker,'reviewer',None) is not None,'visual_registry':summary,'audio_jobs':sorted(audio_public,key=lambda r:r['chapter']),'art_jobs':sorted(art_public,key=lambda r:r['chapter']),'speaker_attempts':sorted(speaker_public,key=lambda r:r['chapter'])}

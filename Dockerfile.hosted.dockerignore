@@ -41,3 +41,4 @@
 !backend/hosted_gpu_hold.py
 !backend/hosted_visual_diagnostics.py
 !backend/hosted_queue_diagnostics.py
+!backend/hosted_batch_recovery.py

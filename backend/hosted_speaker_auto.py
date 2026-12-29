@@ -23,7 +23,8 @@ class DurableSpeakerReviewer:
             old=attempts.get(digest)
             if old is not None and old.get('status')!='rearmed':return False,dict(old)
             if old is None and any(a.get('chapter')==ch and a.get('status')=='rearmed' for a in attempts.values()):return False,{'status':'rearm_source_changed'}
-            if now<float(doc.get('speaker_review_next_allowed',0)):return False,{'status':'cooldown'}
+            from hosted_batch_recovery import readiness_probe_active
+            if readiness_probe_active(doc,now) or now<float(doc.get('speaker_review_next_allowed',0)):return False,{'status':'cooldown'}
             # Durable claim first, so concurrent or lost responses do not retry.
             count=int(old.get('attempt_count',1)) if old else 0
             if old and count!=1:return False,dict(old)
@@ -31,7 +32,7 @@ class DurableSpeakerReviewer:
             doc['speaker_review_next_allowed']=now+60
             return True,{'status':'start'}
         return self.ledger.mutate(op)
-    def rearm_unavailable(self,ch,*,provider_ready=False,eligible=None):
+    def rearm_unavailable(self,ch,*,provider_ready=False,eligible=None,batch_policy_id=None,batch_center=None,batch_center_check=None):
         if provider_ready is not True:return {'state':'held','reason':'provider_not_confirmed'}
         now=self.clock()
         def op(doc):
@@ -43,6 +44,13 @@ class DurableSpeakerReviewer:
             attempt=matches[0];count=int(attempt.get('attempt_count',1))
             if count!=1:return False,{'state':'held','reason':'retry_limit'}
             if now<float(attempt.get('finished_at',attempt.get('at',now)))+SPEAKER_REARM_COOLDOWN or now<float(doc.get('speaker_review_next_allowed',0)):return False,{'state':'held','reason':'cooldown'}
+            if batch_policy_id is not None:
+                from hosted_batch_recovery import permit,consume
+                if batch_center_check is None or batch_center_check()!=batch_center:return False,{'state':'held','reason':'batch_focus_changed'}
+                failed_at=float(attempt.get('finished_at',attempt.get('at',now)))
+                grant=permit(doc,policy_id=batch_policy_id,center=batch_center,ch=ch,kind='speaker',identity=row.get('job'),failed_at=failed_at,now=now)
+                if not grant:return False,{'state':'held','reason':'batch_readiness_unconfirmed'}
+                consume(grant,identity=row.get('job'),now=now)
             attempt.update(status='rearmed',attempt_count=count,owner_rearmed_at=now)
             row.update(state='queued',phase='speaker_review_rearmed',updated=now)
             return True,{'state':'rearmed','chapter':ch,'attempt_count':count}
@@ -54,8 +62,14 @@ class DurableSpeakerReviewer:
             if not row or row.get('status')!='reserved':raise ArchiveError('Speaker attempt identity changed')
             row['status']='complete' if receipt is not None else 'unavailable'
             row['finished_at']=now
-            if receipt is not None:row['receipt']=receipt
-            else:doc['speaker_review_next_allowed']=max(float(doc.get('speaker_review_next_allowed',0)),now+300)
+            if receipt is not None:
+                row['receipt']=receipt
+                from hosted_batch_recovery import record_gemini_success
+                record_gemini_success(doc,now)
+            else:
+                doc['speaker_review_next_allowed']=max(float(doc.get('speaker_review_next_allowed',0)),now+300)
+                from hosted_batch_recovery import record_gemini_failure
+                record_gemini_failure(doc,now,'speaker_unavailable')
             return True,dict(row)
         return self.ledger.mutate(op)
     def resolve(self,source,ch):

@@ -126,19 +126,16 @@ class TestJobs(unittest.TestCase):
   # Review gate must NOT auto-retry even after cooldown
   r2=self.broker.queue(296) if False else self.ledger.mutate(lambda d:(True,d['jobs'].setdefault('296',{'chapter':296,'job':'j2','state':'failed','phase':'speaker_attribution_review_required','done':0,'total':0,'updated':now-99999})))
   self.assertEqual(self.broker.auto_retry_eligible_failures(now=now+99999),[])
- def test_render_keepalive_pings_only_while_active(self):
-  import time
-  from hosted_render_jobs import _RenderKeepalive
-  hits=[]
-  with _RenderKeepalive('https://mount-hua-private.onrender.com',interval=0.05,ping=lambda u:hits.append(u)):
-   time.sleep(0.18)
-  self.assertGreaterEqual(len(hits),2)
-  self.assertTrue(all(u=='https://mount-hua-private.onrender.com/login' for u in hits))
-  count=len(hits);time.sleep(0.12)
-  self.assertEqual(len(hits),count)
-  # Non-HTTPS or missing origin is a safe no-op
-  hits2=[]
-  with _RenderKeepalive(None,interval=0.02,ping=lambda u:hits2.append(u)):
-   time.sleep(0.06)
-  self.assertEqual(hits2,[])
+ def test_render_drain_does_not_call_public_origin(self):
+  from unittest.mock import patch
+  from tempfile import TemporaryDirectory
+  from pathlib import Path
+  from types import SimpleNamespace
+  self.broker.source.render_plan=lambda ch:[{'text':'synthetic'}]*2
+  self.broker.queue(295)
+  with TemporaryDirectory() as folder:
+   self.broker.archive=SimpleNamespace(root=Path(folder))
+   with patch.dict('os.environ',{'MOUNT_HUA_HOSTED_ORIGIN':'https://example.invalid','MOUNT_HUA_KEEPALIVE_INTERVAL_SECONDS':'60'}),patch('hosted_render_jobs.httpx.Client') as network,patch('hosted_render_jobs.eligible_t4',return_value=True),patch('hosted_render_jobs.call',return_value={'runtimes':[]}),patch('hosted_render_jobs.render',side_effect=RuntimeError('AudioStudio GPU batch 1 failed')) as invoke:
+    self.broker._drain();invoke.assert_called_once();network.assert_not_called()
+  self.assertEqual(self.broker.status(295)['failure_code'],'gpu_batch_failed')
 if __name__=='__main__':unittest.main()
