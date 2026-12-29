@@ -3,7 +3,7 @@ import threading,time,tempfile,uuid,os,re,logging
 import httpx
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-from services.private_archive import ArchiveError,PrivateArchive,atomic,validate
+from services.private_archive import ArchiveError,PrivateArchive,atomic,validate,chapter_window,CACHE_FORWARD
 from hosted_catalog import MetadataDrive,encode,decode,validate_catalog
 from hosted_sources import SourceArchive
 from hosted_qwen_render import render
@@ -60,7 +60,7 @@ class JobLedger:
                 actual,_=self.read()
                 if actual!=doc:raise ArchiveError("Render ledger revision not verified")
             return result
-LOOKAHEAD_CHAPTERS=max(1,min(20,int(os.environ.get('MOUNT_HUA_LOOKAHEAD_CHAPTERS','7'))))
+LOOKAHEAD_CHAPTERS=CACHE_FORWARD
 AUTO_RETRY_COOLDOWN_SECONDS=max(60,int(os.environ.get('MOUNT_HUA_AUTO_RETRY_COOLDOWN_SECONDS',str(15*60))))
 MAX_AUTO_RETRIES=max(0,min(10,int(os.environ.get('MOUNT_HUA_MAX_AUTO_RETRIES','5'))))
 KEEPALIVE_INTERVAL_SECONDS=max(60,min(600,int(os.environ.get('MOUNT_HUA_KEEPALIVE_INTERVAL_SECONDS','480'))))
@@ -94,11 +94,15 @@ class _RenderKeepalive:
 
 class RenderBroker:
     def __init__(self,archive,store,source,ledger,reviewer=None,lookahead=None):
-        self.archive=archive;self.store=store;self.source=source;self.ledger=ledger;self.reviewer=reviewer;self.art_queue=configured_queue(ledger,store);self.visual_worker=configured_visual_worker(self.art_queue,archive,ledger)
-        self.lookahead=LOOKAHEAD_CHAPTERS if lookahead is None else max(1,min(20,int(lookahead)))
-        self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='colab-render');self.lock=threading.RLock();self.task=None;self.last_window=None
-    def queue(self,ch,retry=False,*,priority_ts=None):
-        if str(ch) in self.store.catalog()['chapters']:return {'chapter':ch,'state':'archived_verified'}
+        self.archive=archive;self.store=store;self.source=source;self.ledger=ledger;self.reviewer=reviewer;self.art_queue=configured_queue(ledger,store,window=getattr(archive,"work_window",None));self.visual_worker=configured_visual_worker(self.art_queue,archive,ledger)
+        self.lookahead=LOOKAHEAD_CHAPTERS
+        self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='colab-render');self.lock=threading.RLock();self.task=None;self.last_window=None;self.window_preparing=None
+    def eligible(self,row):
+        scope=getattr(self.archive,"work_window",None)
+        return scope is None or int(row["chapter"]) in scope()
+    def queue(self,ch,retry=False,*,priority_ts=None,catalog_chapters=None,wake_worker=True):
+        chapters=self.store.catalog()['chapters'] if catalog_chapters is None else catalog_chapters
+        if str(ch) in chapters:return {'chapter':ch,'state':'archived_verified'}
         # An explicit account resume plus per-job retry is required after an allocation failure.
         # Free eligibility is not a capacity guarantee; never claim while runtime state is unknown.
         existing=self.ledger.read()[0]['jobs'].get(str(ch)) if retry else None
@@ -119,7 +123,9 @@ class RenderBroker:
             stamp=time.time() if priority_ts is None else priority_ts
             row={'chapter':ch,'job':uuid.uuid4().hex,'state':'queued','phase':'queued','done':0,'total':0,'updated':stamp}
             doc['jobs'][str(ch)]=row;return True,dict(row)
-        row=self.ledger.mutate(op);self.wake();return row
+        row=self.ledger.mutate(op)
+        if wake_worker:self.wake()
+        return row
     def recover_stale(self,ch):
         """Safely release a stuck `running` audio lock only after verifying no Colab runtime is active."""
         if call("list_runtimes",{}).get("runtimes"):
@@ -138,20 +144,29 @@ class RenderBroker:
         # Avoid slowing reader requests and avoid duplicate scheduling for byte ranges.
         with self.lock:
             if self.last_window==ch:return
-            self.last_window=ch
+            self.last_window=ch;self.window_preparing=ch
         def select():
             try:
                 base=time.time()
-                upcoming=[n for n in range(ch+1,min(999999,ch+self.lookahead)+1)]
+                upcoming=[n for n in chapter_window(ch) if n>ch]
+                # Reuse one verified catalog snapshot for lookahead discovery. Claim/publish still recheck latest catalog.
+                chapters=self.store.catalog()['chapters']
                 for idx,n in enumerate(upcoming):
-                    self.queue(n,priority_ts=base+idx*0.001)
+                    if self.last_window!=ch:return
+                    self.queue(n,priority_ts=base+idx*0.001,catalog_chapters=chapters,wake_worker=False)
                 # Always enqueue missing art when the user explicitly opens/plays ch.
+                if self.last_window!=ch:return
                 self.reconcile_art(ch,explicit=True)
                 # Background lookahead auto-queues missing art only for chapters >= MIN_AUTO_CHAPTER (294).
                 for n in upcoming:
+                    if self.last_window!=ch:return
                     if n>=MIN_AUTO_CHAPTER:self.reconcile_art(n,explicit=False)
             except Exception:pass
-            self.wake()
+            finally:
+                with self.lock:
+                    latest=self.window_preparing==ch
+                    if latest:self.window_preparing=None
+                if latest:self.wake()
         threading.Thread(target=select,daemon=True,name='mh-window-enqueue').start()
     def reconcile_art(self,ch,*,explicit=False):
         if not self.art_queue or (not explicit and ch<MIN_AUTO_CHAPTER):return
@@ -190,7 +205,7 @@ class RenderBroker:
         def op(doc):
             requeued=[]
             for k,row in doc['jobs'].items():
-                if row.get('state')!='failed':continue
+                if row.get('state')!='failed' or not self.eligible(row):continue
                 if row.get('phase') in NON_RETRYABLE_PHASES:continue
                 if row.get('failure_code') in NON_RETRYABLE_ERRORS or allocation_retry_hold(row.get('failure_code')):continue
                 attempts=int(row.get('auto_retries',0))
@@ -201,6 +216,10 @@ class RenderBroker:
                 requeued.append(int(row.get('chapter',k)))
             return bool(requeued),sorted(requeued)
         return self.ledger.mutate(op)
+    def rearm_speaker(self,ch,*,provider_ready=False):
+        if not self.reviewer:return {"state":"held","reason":"reviewer_unconfigured"}
+        if str(ch) in self.store.catalog()["chapters"]:return {"state":"held","reason":"archived_verified"}
+        return self.reviewer.rearm_unavailable(ch,provider_ready=provider_ready,eligible=self.eligible)
     def resume_gpu(self):
         # This is an explicit owner action only. Eligibility is a prerequisite, never a promise.
         doc,_=self.ledger.read();hold=gpu_hold(doc)
@@ -216,15 +235,18 @@ class RenderBroker:
         result=self.ledger.mutate(op)
         if result['state']=='resumed':self.wake()
         return result
+    def earlier_review_hold(self,doc,before_chapter):
+        return any(r.get('state')=='failed' and r.get('phase') in NON_RETRYABLE_PHASES and self.eligible(r) and int(r['chapter'])<before_chapter for r in doc['jobs'].values())
     def _claim(self):
         def op(doc):
             if gpu_hold(doc) or any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
-            rows=sorted((r for r in doc['jobs'].values() if r.get('state')=='queued'),key=lambda x:(x['chapter'],x['updated']))
+            rows=sorted((r for r in doc['jobs'].values() if r.get('state')=='queued' and self.eligible(r)),key=lambda x:(x['chapter'],x['updated']))
             if not rows:return False,None
             row=rows[0]
+            if self.earlier_review_hold(doc,row['chapter']):return False,None
             # Chapter-first binge priority: finish runnable images for an earlier chapter
             # before starting audio for a later chapter.
-            if has_ready_earlier_art(doc,row['chapter']):return False,None
+            if has_ready_earlier_art(doc,row['chapter'],getattr(self.art_queue,"eligible",None)):return False,None
             row.update(state='running',phase='checking_source',updated=time.time());return True,dict(row)
         return self.ledger.mutate(op)
     def _mark(self,ch,jid,phase,done,total,state='running',audit=None,error=None,provider=None):
@@ -246,6 +268,7 @@ class RenderBroker:
                 time.sleep(.25*(attempt+1))
     def _drain(self):
         while True:
+            if self.window_preparing is not None:return
             # Never claim/allocate while another user-authorized GPU runtime is active.
             try:
                 self.auto_retry_eligible_failures()
@@ -254,7 +277,8 @@ class RenderBroker:
                 # Prepare eligible earlier art before claiming later audio. Art-only work must also drain.
                 if self.visual_worker and self.visual_worker.run_one():continue
                 if gpu_hold(self.ledger.read()[0]):return
-                if not any(r.get('state')=='queued' for r in jobs):return
+                ready=[r for r in jobs if r.get('state')=='queued' and self.eligible(r)]
+                if not ready or self.earlier_review_hold(doc,min(r['chapter'] for r in ready)):return
                 if not eligible_t4() or call("list_runtimes",{}).get("runtimes")!=[]:return
                 row=self._claim()
             except Exception:return
@@ -331,4 +355,10 @@ def configured_broker(archive,store):
     ledger=JobLedger(MetadataDrive(archive.backend),archive.key,jobs_id)
     scope=max(296,int(os.environ.get('MOUNT_HUA_ATTRIBUTION_FROM_CHAPTER','296')))
     source=SourceArchive(archive.backend,archive.key,source_id,mode=os.environ.get('MOUNT_HUA_ATTRIBUTION_MODE','shadow'),min_chapter=scope)
+    # Restore only the owner's persisted reading focus; never pick arbitrary stale jobs at boot.
+    if not archive.window():
+        try:
+            center=store.progress().get('current')
+            if isinstance(center,str) and center.isdecimal() and 1<=int(center)<=999999:archive.set_window(int(center))
+        except (ArchiveError,ValueError,OSError):pass
     return RenderBroker(archive,store,source,ledger,reviewer=configured_reviewer(ledger))

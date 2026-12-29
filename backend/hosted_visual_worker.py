@@ -25,6 +25,33 @@ class ApprovedInputs:
     def __init__(self,metadata,backend,key,index,archive,store,planner=None,queue=None,model_valid=True):self.metadata=metadata;self.backend=backend;self.key=key;self.index=index;self.archive=archive;self.store=store;self.planner=planner;self.queue=queue;self.model_valid=model_valid
     def read(self,kind,oid):
         b,_=self.metadata.read(_id(oid));return decode(kind,b,self.key)
+    def _reference(self,name,record):
+        if not isinstance(record,dict) or record.get('approved') is not True or record.get('original') is not True:raise InputsNotReady('visual_references_unapproved')
+        try:
+            if not isinstance(name,str) or not re.fullmatch('[a-z0-9_-]{1,48}',name):raise ValueError()
+            rev=record.get('revision');sha=record.get('sha256')
+            if not isinstance(rev,str) or not re.fullmatch('[0-9a-f]{32}',rev) or not isinstance(sha,str) or not re.fullmatch('[0-9a-f]{64}',sha):raise ValueError()
+            with tempfile.TemporaryDirectory(prefix='mh-reference-') as temp:
+                p=Path(temp)/'ref.enc';self.backend.get(_id(record['id']),p)
+                if p.stat().st_size>MAX_REF+32:raise ValueError()
+                data=uncipher(self.key,f'visual-reference-v1:{name}:{rev}',p.read_bytes())
+            if digest(data)!=sha:raise ValueError()
+            from PIL import Image
+            with Image.open(io.BytesIO(data)) as im:
+                if im.format!='PNG' or not (128<=im.width<=4096 and 128<=im.height<=4096):raise ValueError()
+                im.load()
+            return data
+        except Exception:raise InputsNotReady('visual_reference_invalid') from None
+    def _preflight_references(self,index):
+        approved={k:v for k,v in index['refs'].items() if v.get('approved') is True and v.get('original') is True}
+        if not approved:raise InputsNotReady('visual_references_unapproved')
+        if len(approved)>64:raise InputsNotReady('visual_reference_invalid')
+        cache={};size=0
+        for name,record in approved.items():
+            data=self._reference(name,record);size+=len(data)
+            if size>MAX_BYTES:raise InputsNotReady('visual_reference_invalid')
+            cache[name]=data
+        return cache
     def prepare(self,row):
         if not self.model_valid:raise InputsNotReady('visual_model_revision_invalid')
         if not self.index:raise InputsNotReady('visual_index_missing')
@@ -38,10 +65,11 @@ class ApprovedInputs:
         if not isinstance(index,dict) or index.get('schema')!=1 or not isinstance(index.get('plans',{}),dict) or not isinstance(index.get('refs'),dict) or any(not isinstance(v,dict) for v in index['refs'].values()):raise InputsNotReady('visual_index_invalid')
         oid=index.get('plans',{}).get(f"{row['chapter']}:{row['version']}")
         if not oid:
-            if row.get('planner_attempted'):
+            if row.get('planner_attempted') and row.get('planner_retry_authorized') is not True:
                 raise InputsNotReady('planner_attempt_reserved' if row.get('phase')=='planning_visual_evidence' else 'planner_attempt_already_used')
             if self.planner is None:raise InputsNotReady('planner_unavailable')
             if not any(v.get('approved') is True and v.get('original') is True for v in index['refs'].values()):raise InputsNotReady('visual_references_unapproved')
+            if self.queue is not None and self.queue.planner_cooldown():raise InputsNotReady('planner_cooldown')
         try:plan=self.read('visual-plan-v1',oid) if oid else None
         except Exception:raise InputsNotReady('visual_plan_invalid') from None
         from hosted_story_art import parse_final_cues,MAX_CUE_BYTES
@@ -53,20 +81,20 @@ class ApprovedInputs:
             with (folder/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
         if digest(blob)!=row['cue_hash']:raise InputsNotReady('visual_audio_revision_invalid')
         cues=parse_final_cues(blob)
-        if plan is None:
-            if self.queue is None or not self.queue.reserve_planner(row):raise InputsNotReady('planner_attempt_already_used')
-            try:beats=self.planner.plan(json.loads(blob),index)
+        preflight_refs={};new_plan=plan is None
+        if new_plan:
+            # Confirm approved original reference bytes and actual source cue shape before spending a provider attempt.
+            preflight_refs=self._preflight_references(index)
+            try:raw_rows=json.loads(blob);self.planner.preflight(raw_rows,index)
+            except VisualInputIssue:raise
+            except Exception:raise InputsNotReady('visual_audio_revision_invalid') from None
+            if self.queue is None or not self.queue.reserve_planner(row):
+                if self.queue is not None and self.queue.planner_cooldown():raise InputsNotReady('planner_cooldown')
+                raise InputsNotReady('planner_attempt_already_used')
+            try:beats=self.planner.plan(raw_rows,index)
             except VisualInputIssue:raise
             except Exception:raise InputsNotReady('planner_attempt_failed') from None
             plan={'approved':True,'chapter':row['chapter'],'version':row['version'],'cue_hash':row['cue_hash'],'art_revision':row['art_revision'],'beats':beats,'origin':'automatic_validated_visual_draft'}
-            try:
-                oid=self.backend.reserve()
-                with tempfile.TemporaryDirectory(prefix='mh-visual-plan-') as t:
-                    p=Path(t)/'plan.enc';p.write_bytes(encode('visual-plan-v1',plan,self.key));self.backend.put(oid,p)
-                if self.read('visual-plan-v1',oid)!=plan:raise ArtError('Visual draft readback failure')
-                index.setdefault('plans',{})[f"{row['chapter']}:{row['version']}"]=oid
-                self.metadata.replace(self.index,encode('visual-inputs-v1',index,self.key),index_tag)
-            except Exception:raise InputsNotReady('visual_plan_storage_failure') from None
         if not isinstance(plan,dict):raise InputsNotReady('visual_plan_invalid')
         if (plan.get('approved') is not True or plan.get('chapter')!=row['chapter'] or plan.get('version')!=row['version'] or plan.get('cue_hash')!=row['cue_hash'] or plan.get('art_revision')!=row['art_revision']):raise InputsNotReady('visual_plan_unapproved')
         scenes=semantic_scenes([c['id'] for c in cues],plan.get('beats'))
@@ -85,20 +113,16 @@ class ApprovedInputs:
                 if not isinstance(name,str) or not re.fullmatch('[a-z0-9_-]{1,48}',name) or name in seen or not isinstance(box,list) or len(box)!=4 or any(type(x) not in (float,int) or not math.isfinite(x) or not 0<=x<=1 for x in box) or not (box[0]<box[2] and box[1]<box[3]):raise ArtError('Invalid approved reference region')
                 seen.add(name)
                 if name in refs:continue
-                record=index.get('refs',{}).get(name,{})
-                if record.get('approved') is not True or record.get('original') is not True:raise InputsNotReady('visual_references_unapproved')
-                rev=record.get('revision')
-                if not isinstance(rev,str) or not re.fullmatch('[0-9a-f]{32}',rev):raise ArtError('Invalid reference revision')
-                with tempfile.TemporaryDirectory(prefix='mh-reference-') as temp:
-                    p=Path(temp)/'ref.enc';self.backend.get(_id(record['id']),p)
-                    if p.stat().st_size>MAX_REF+32:raise ArtError('Reference exceeds size bound')
-                    data=uncipher(self.key,f'visual-reference-v1:{name}:{rev}',p.read_bytes())
-                if digest(data)!=record.get('sha256'):raise ArtError('Original reference checksum mismatch')
-                from PIL import Image
-                with Image.open(io.BytesIO(data)) as im:
-                    if im.format!='PNG' or not (128<=im.width<=4096 and 128<=im.height<=4096):raise ArtError('Invalid original reference')
-                    im.load()
-                refs[name]=data
+                refs[name]=preflight_refs[name] if name in preflight_refs else self._reference(name,index.get('refs',{}).get(name,{}))
+        if new_plan:
+            try:
+                oid=self.backend.reserve()
+                with tempfile.TemporaryDirectory(prefix='mh-visual-plan-') as t:
+                    p=Path(t)/'plan.enc';p.write_bytes(encode('visual-plan-v1',plan,self.key));self.backend.put(oid,p)
+                if self.read('visual-plan-v1',oid)!=plan:raise ArtError('Visual draft readback failure')
+                index.setdefault('plans',{})[f"{row['chapter']}:{row['version']}"]=oid
+                self.metadata.replace(self.index,encode('visual-inputs-v1',index,self.key),index_tag)
+            except Exception:raise InputsNotReady('visual_plan_storage_failure') from None
         fingerprint=digest(canonical({'plan':plan,'references':{k:digest(v) for k,v in refs.items()}}))
         return scenes,refs,fingerprint,timings
 

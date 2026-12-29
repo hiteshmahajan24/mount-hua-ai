@@ -5,7 +5,7 @@ CODES=frozenset({
     'visual_index_missing','visual_index_invalid','visual_index_unavailable','visual_model_revision_invalid',
     'visual_plan_missing','visual_plan_invalid','visual_plan_unapproved','visual_plan_storage_failure',
     'visual_audio_revision_invalid','visual_references_unapproved','visual_reference_invalid',
-    'planner_unavailable','planner_attempt_reserved','planner_attempt_already_used',
+    'planner_unavailable','planner_cooldown','planner_attempt_reserved','planner_attempt_already_used',
     'planner_provider_429','planner_provider_503','planner_provider_denied','planner_provider_unavailable',
     'planner_response_invalid','planner_transport_failure','planner_attempt_failed','visual_input_invalid',
 })
@@ -15,4 +15,4 @@ class VisualInputIssue(ArtError):
         self.code=code if code in CODES else 'visual_input_invalid'
         super().__init__(self.code)
     @property
-    def phase(self):return 'waiting_approved_references' if self.code=='visual_references_unapproved' else 'waiting_approved_visual_inputs'
+    def phase(self):return 'waiting_approved_references' if self.code in ('visual_references_unapproved','visual_reference_invalid') else 'waiting_approved_visual_inputs'

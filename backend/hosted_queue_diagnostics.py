@@ -7,8 +7,8 @@ from hosted_visual_diagnostics import CODES
 from services.private_archive import _id,ArchiveMissing
 
 _STATES={'queued','running','failed','complete','review_required'}
-_ATTEMPTS={'reserved','complete','unavailable'}
-_AUDIO_PHASES={'queued','auto_retry_queued','checking_source','speaker_review','speaker_review_cooldown','speaker_attribution_review_required','cast_review_required','speaker_review_shadow_fallback','speaker_review_verified','cast_review_shadow_fallback','source_plan_verified','verified_in_drive','already_archived','recovered_after_idle_runtime'}
+_ATTEMPTS={'reserved','complete','unavailable','rearmed'}
+_AUDIO_PHASES={'queued','auto_retry_queued','checking_source','speaker_review','speaker_review_cooldown','speaker_review_rearmed','speaker_attribution_review_required','cast_review_required','speaker_review_shadow_fallback','speaker_review_verified','cast_review_shadow_fallback','source_plan_verified','verified_in_drive','already_archived','recovered_after_idle_runtime'}
 _ART_PHASES={'awaiting_semantic_scene_plan','planning_visual_evidence','waiting_approved_visual_inputs','waiting_approved_references','waiting_free_gpu','waiting_approved_worker','planning_and_rendering_candidates','verified_candidate_batch','candidate_retry_required','awaiting_visual_QA','approved_in_drive'}
 
 def _count(rows,key,allowed):
@@ -54,7 +54,7 @@ def summarize(broker):
     for row in art:
         chapter=_chapter(row)
         if chapter is None:continue
-        state=row.get('state');phase=row.get('phase');entry={'chapter':chapter,'state':state if state in _STATES else 'unknown','phase':phase if phase in _ART_PHASES else 'other','planner_attempted':row.get('planner_attempted') is True,'candidate_batches':len(row.get('candidate_batches',[])) if isinstance(row.get('candidate_batches',[]),list) else 0}
+        state=row.get('state');phase=row.get('phase');entry={'chapter':chapter,'state':state if state in _STATES else 'unknown','phase':phase if phase in _ART_PHASES else 'other','planner_attempted':row.get('planner_attempted') is True,'planner_attempt_count':int(row.get('planner_attempt_count',1 if row.get('planner_attempted') else 0)),'planner_retry_authorized':row.get('planner_retry_authorized') is True,'candidate_batches':len(row.get('candidate_batches',[])) if isinstance(row.get('candidate_batches',[]),list) else 0}
         if row.get('visual_input_error') in CODES:entry['visual_input_error']=row['visual_input_error']
         if (chapter,row.get('version')) in presence:entry['indexed_plan_present']=presence[(chapter,row['version'])]
         art_public.append(entry)

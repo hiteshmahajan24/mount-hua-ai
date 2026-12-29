@@ -49,14 +49,18 @@ class AutomaticVisualPlanner:
             raise VisualInputIssue(code) from None
         except (urllib.error.URLError,TimeoutError,OSError):raise VisualInputIssue('planner_transport_failure') from None
         except Exception:raise VisualInputIssue('planner_response_invalid') from None
-    def plan(self,rows,index):
+    def preflight(self,rows,index):
         allowed=sorted(k for k,v in index['refs'].items() if v.get('approved') is True and v.get('original') is True)
         if not allowed:raise VisualInputIssue('visual_references_unapproved')
         cues=[]
         for i,r in enumerate(rows,1):
             t=r.get('text')
-            if not isinstance(t,str) or not 1<=len(t)<=2000:raise ArtError('Source cue exceeds visual planning bound')
+            if not isinstance(t,str) or not 1<=len(t)<=2000:raise VisualInputIssue('visual_audio_revision_invalid')
             cues.append({'id':f'cue-{i:04d}','speaker':str(r.get('speaker',''))[:100],'text':t})
+        if not 1<=len(cues)<=301:raise VisualInputIssue('visual_audio_revision_invalid')
+        return cues,allowed
+    def plan(self,rows,index):
+        cues,allowed=self.preflight(rows,index)
         result=[]
         for i in range(0,len(cues),20):
             batch=cues[i:i+20]

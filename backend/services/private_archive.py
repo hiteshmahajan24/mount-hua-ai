@@ -22,6 +22,9 @@ SCOPE = "https://www.googleapis.com/auth/drive.file"
 DRIVE = "https://www.googleapis.com/drive/v3/files"
 UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
 MAGIC = b"MHARC1"
+CACHE_BEHIND=1
+CACHE_FORWARD=7
+MAX_CHAPTER=999999
 
 class ArchiveError(RuntimeError): pass
 class ArchiveMissing(ArchiveError): pass
@@ -43,6 +46,11 @@ def _chapter(value):
     if isinstance(value,bool) or not isinstance(value,int) or value<=0: raise ArchiveError("Invalid chapter")
     return value
 
+
+def chapter_window(center):
+    center=_chapter(center)
+    if center>MAX_CHAPTER:raise ArchiveError("Invalid chapter")
+    return range(max(1,center-CACHE_BEHIND),min(MAX_CHAPTER,center+CACHE_FORWARD)+1)
 
 def sha(path):
     h=hashlib.sha256()
@@ -215,6 +223,11 @@ class PrivateArchive:
             with self.guard:
                 self.pins[pair]-=1
                 if self.pins[pair]==0:self.pins.pop(pair)
+            # If focus changed mid-stream, remove only this verified, now-unpinned out-of-window local copy.
+            try:
+                keep=self.window()
+                if keep and ch not in keep:self.prune(chapters={ch})
+            except (ArchiveError,OSError):pass
 
     def _aad(self,ch,v):return f"mount-hua-private-v1:{ch}:{v}".encode("ascii")
 
@@ -300,11 +313,16 @@ class PrivateArchive:
                     os.replace(folder,folder.parent/(".corrupt-"+v+"-"+uuid.uuid4().hex))
                 os.replace(restore,folder);return folder
 
-    def set_window(self,ch):atomic(self.meta/"window.json",{"center":_chapter(ch)})
-    def window(self):
+    def set_window(self,ch):
+        chapter_window(ch);atomic(self.meta/"window.json",{"center":ch})
+    def center(self):
         p=self.meta/"window.json"
-        if not p.exists():return set()
-        center=_chapter(load(p)["center"]);return set(range(max(center-2,1),center+3))
+        return _chapter(load(p)["center"]) if p.exists() else None
+    def window(self):
+        center=self.center();return set(chapter_window(center)) if center is not None else set()
+    def work_window(self):
+        # Behind is cache-only. Never start unattended work for old chapters.
+        center=self.center();return {n for n in chapter_window(center) if n>=center} if center is not None else set()
 
     def prefetch(self):
         result={}
@@ -325,12 +343,13 @@ class PrivateArchive:
             except ArchiveError:result[ch]="archive_unavailable_or_corrupt"
         return result
 
-    def prune(self):
+    def prune(self,*,chapters=None):
         keep=self.window()
         if not keep:return
         for chapter_dir in self.root.iterdir():
             if not chapter_dir.name.isdecimal():continue
             ch=int(chapter_dir.name)
+            if chapters is not None and ch not in chapters:continue
             versions=chapter_dir/"versions"
             if not versions.is_dir() or versions.is_symlink():continue
             for folder in versions.iterdir():

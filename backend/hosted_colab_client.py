@@ -104,6 +104,13 @@ if __name__=="__main__":
     except Exception as e:print("Smoke failed:",type(e).__name__,str(e));raise SystemExit(1)
 
 
+def initial_uploads(driver_bytes,manifest,entries):
+    # Long Qwen jobs upload verified submanifests below; never send a duplicate full text manifest.
+    uploads=[("audiostudio_driver.py",driver_bytes)]
+    if sum(a['engine'].startswith('Qwen/') for a in entries)<=4:
+        uploads.append(("audiostudio_request.json",json.dumps(manifest,ensure_ascii=False).encode()))
+    return uploads
+
 def render_manifest(job, manifest, progress=lambda phase: None):
     """Only upload validated artifact manifest and reviewed driver; import through local API."""
     import base64, pathlib, re
@@ -149,7 +156,7 @@ def render_manifest(job, manifest, progress=lambda phase: None):
             test=h.get(url+"/files/content/"+probe)
             if test.status_code!=200 or test.content!=b"audiostudio-test":raise RuntimeError("Colab file roundtrip failed")
             progress("File transfer verified; uploading render request")
-            for name,data in (("audiostudio_driver.py",driver.read_bytes()),("audiostudio_request.json",json.dumps(manifest,ensure_ascii=False).encode())):
+            for name,data in initial_uploads(driver.read_bytes(),manifest,entries):
                 r=h.put(url+"/api/contents/content/"+name,json={"type":"file","format":"base64","content":base64.b64encode(data).decode("ascii")})
                 if r.status_code not in (200,201):raise RuntimeError("Colab file upload failed HTTP "+str(r.status_code))
         progress("Generating audio on free Colab GPU; this may take several minutes")

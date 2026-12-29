@@ -10,6 +10,8 @@ from services.private_archive import ArchiveError
 
 MIN_AUTO_CHAPTER=294
 MIN_CHAPTER=MIN_AUTO_CHAPTER  # Backwards-compatible alias
+PLANNER_REARM_COOLDOWN=30*60
+PLANNER_REARM_CODES=frozenset({"planner_provider_429","planner_provider_503","planner_attempt_already_used"})
 
 def _version(v):
     if not isinstance(v,str) or not re.fullmatch('[0-9a-f]{32}',v):raise ArtError('Invalid art audio version')
@@ -28,7 +30,7 @@ def _jobs(doc):
 def active_art(doc):
     return any(r.get('state')=='running' for r in _jobs(doc).values())
 
-def has_ready_earlier_art(doc, before_chapter):
+def has_ready_earlier_art(doc, before_chapter, eligible=None):
     """True when an earlier chapter already has verified audio and a runnable queued art job.
     Prevents jumping ahead to chapter N+1 audio before chapter N's images finish.
     Only runnable jobs (with a planned scene list and total > 0) block later audio so
@@ -36,6 +38,7 @@ def has_ready_earlier_art(doc, before_chapter):
     """
     return any(
         r.get('state')=='queued'
+        and (eligible is None or eligible(r))
         and r.get('scene_mode')!='pending_semantic'
         and r.get('phase') not in ('waiting_approved_visual_inputs','waiting_approved_references')
         and int(r.get('total',0))>0
@@ -44,8 +47,12 @@ def has_ready_earlier_art(doc, before_chapter):
     )
 
 class ArtQueue:
-    def __init__(self,ledger,store,clock=time.time,approved_art=None):
-        self.ledger=ledger;self.store=store;self.clock=clock;self.approved_art=approved_art
+    def __init__(self,ledger,store,clock=time.time,approved_art=None,window=None):
+        self.ledger=ledger;self.store=store;self.clock=clock;self.approved_art=approved_art;self.window=window
+    def eligible(self,row):
+        if self.window is None:return True # offline fixtures/explicit external worker
+        scope=self.window()
+        return int(row["chapter"]) in scope
     def already_approved(self,ch,version):
         return bool(self.approved_art and self.approved_art().get(str(ch),{}).get('version')==version)
     def reconcile_approved(self):
@@ -108,14 +115,19 @@ class ArtQueue:
         result={k:row[k] for k in ('state','phase','done','total','updated','scene_mode') if k in row}
         if row.get('visual_input_error') in CODES:result['visual_input_error']=row['visual_input_error']
         if row.get('planner_attempted') is True:result['planner_attempted']=True
+        result['planner_attempt_count']=int(row.get('planner_attempt_count',1 if row.get('planner_attempted') else 0))
+        if row.get('planner_retry_authorized') is True:result['planner_retry_authorized']=True
         return result
     def pending(self):
+        doc=self.ledger.read()[0]
+        if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return []
+        if not any(r.get('state')=='queued' and self.eligible(r) for r in _jobs(doc).values()):return []
         self.reconcile_approved()
         current=self.store.catalog()["chapters"];doc=self.ledger.read()[0]
         if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return []
-        queued=[int(r.get('chapter',0)) for r in doc['jobs'].values() if r.get('state')=='queued']
+        queued=[int(r.get('chapter',0)) for r in doc['jobs'].values() if r.get('state')=='queued' and self.eligible(r)]
         earliest=min(queued) if queued else None
-        return sorted((dict(r) for r in _jobs(doc).values() if r["state"]=="queued" and (earliest is None or r["chapter"]<earliest) and current.get(str(r["chapter"]),{}).get("version")==r["version"]),key=lambda r:(r["chapter"],r["updated"]))
+        return sorted((dict(r) for r in _jobs(doc).values() if r["state"]=="queued" and self.eligible(r) and (earliest is None or r["chapter"]<earliest) and current.get(str(r["chapter"]),{}).get("version")==r["version"]),key=lambda r:(r["chapter"],r["updated"]))
     def bind_semantic(self,row,scenes):
         def op(doc):
             old=_jobs(doc).get(_key(row['chapter'],row['version'],explicit=True))
@@ -134,16 +146,39 @@ class ArtQueue:
             old.update(scenes=scenes,total=len(scenes),semantic_bound=True,scene_mode='semantic',phase='waiting_free_gpu',updated=self.clock())
             return True,dict(old)
         return self.ledger.mutate(op)
+    def rearm_planner(self,ch,version,*,provider_ready=False):
+        """Only owner-confirmed, bounded rearm; never a request or a GPU action itself."""
+        if provider_ready is not True:return {'state':'held','reason':'provider_not_confirmed'}
+        if self.already_approved(ch,version):return {'state':'held','reason':'already_approved'}
+        current=self.store.catalog()['chapters'].get(str(ch),{})
+        if current.get('version')!=version:return {'state':'held','reason':'audio_version_changed'}
+        def op(doc):
+            row=_jobs(doc).get(_key(ch,version,explicit=True))
+            if not row or row.get('state')!='queued' or row.get('done')!=0 or not row.get('planner_attempted') or row.get('planner_retry_authorized') or row.get('phase')=='planning_visual_evidence':return False,{'state':'held','reason':'not_rearmable'}
+            count=int(row.get('planner_attempt_count',1))
+            if count!=1 or row.get('visual_input_error') not in PLANNER_REARM_CODES:return False,{'state':'held','reason':'not_rearmable'}
+            if not self.eligible(row):return False,{'state':'held','reason':'outside_active_window'}
+            if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,{'state':'held','reason':'shared_worker_active'}
+            stamp=float(row.get('planner_attempt_finished_at',row.get('updated',0)))
+            if self.clock()<stamp+PLANNER_REARM_COOLDOWN:return False,{'state':'held','reason':'cooldown'}
+            row.update(planner_retry_authorized=True,planner_rearm_reason=row['visual_input_error'],planner_attempt_count=count,phase='waiting_approved_visual_inputs',updated=self.clock())
+            return True,{'state':'rearmed','chapter':ch,'attempt_count':count}
+        return self.ledger.mutate(op)
+    def planner_cooldown(self):return self.clock()<float(self.ledger.read()[0].get("visual_planner_next_allowed",0))
     def reserve_planner(self,row):
-        # One model attempt per audio revision; do not drain provider quota on every UI poll.
+        # CAS one initial attempt plus at most one owner-approved rearm. No elapsed-only retries.
         def op(doc):
             old=_jobs(doc).get(_key(row['chapter'],row['version'],explicit=True))
-            if not old or old['job']!=row['job'] or old['state']!='queued' or old.get('planner_attempted'):return False,False
-            old.update(planner_attempted=True,phase='planning_visual_evidence',visual_input_error='planner_attempt_reserved',updated=self.clock())
+            if not old or old['job']!=row['job'] or old['state']!='queued' or not self.eligible(old):return False,False
+            count=int(old.get('planner_attempt_count',1 if old.get('planner_attempted') else 0))
+            if count>=2 or (count and not (old.get('planner_retry_authorized') is True and old.get('planner_rearm_reason') in PLANNER_REARM_CODES)):return False,False
+            if self.clock()<float(doc.get('visual_planner_next_allowed',0)):return False,False
+            old.update(planner_attempted=True,planner_attempt_count=count+1,planner_attempt_started_at=self.clock(),phase='planning_visual_evidence',visual_input_error='planner_attempt_reserved',updated=self.clock())
+            old.pop('planner_retry_authorized',None);old.pop('planner_rearm_reason',None);old.pop('planner_attempt_finished_at',None)
             return True,True
         return self.ledger.mutate(op)
     def audio_pending(self,chapter=None):
-        return any(r.get('state')=='running' or (r.get('state')=='queued' and (chapter is None or int(r.get('chapter',0))<=chapter)) for r in self.ledger.read()[0]['jobs'].values())
+        return any(r.get('state')=='running' or (r.get('state')=='queued' and self.eligible(r) and (chapter is None or int(r.get('chapter',0))<=chapter)) for r in self.ledger.read()[0]['jobs'].values())
     def wait_for_inputs(self,row,phase="waiting_approved_visual_inputs",*,code=None):
         if phase not in ("waiting_approved_visual_inputs","waiting_approved_references","waiting_free_gpu"):raise ArtError("Invalid visual wait phase")
         if code is not None and code not in CODES:raise ArtError('Invalid visual diagnostic')
@@ -158,6 +193,9 @@ class ArtQueue:
             if selected:old['visual_input_error']=selected
             else:old.pop('visual_input_error',None)
             old['updated']=self.clock()
+            if old.get('planner_attempted') and code not in (None,'planner_attempt_reserved','planner_attempt_already_used','planner_cooldown') and 'planner_attempt_finished_at' not in old:
+                old['planner_attempt_finished_at']=self.clock()
+                if code in ('planner_provider_429','planner_provider_503'):doc['visual_planner_next_allowed']=max(float(doc.get('visual_planner_next_allowed',0)),self.clock()+PLANNER_REARM_COOLDOWN)
             return True,dict(old)
         return self.ledger.mutate(op)
     def claim(self,*,free_confirmed,idle_confirmed,job=None):
@@ -166,12 +204,13 @@ class ArtQueue:
         current=self.store.catalog()['chapters']
         def op(doc):
             if gpu_hold(doc) or any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
-            queued_audio=[int(r['chapter']) for r in doc['jobs'].values() if r.get('state')=='queued']
+            queued_audio=[int(r['chapter']) for r in doc['jobs'].values() if r.get('state')=='queued' and self.eligible(r)]
             earliest_audio=min(queued_audio) if queued_audio else None
             eligible=sorted(
                 (
                     r for r in _jobs(doc).values()
                     if r['state']=='queued'
+                    and self.eligible(r)
                     and r.get('scene_mode')!='pending_semantic'
                     and r.get('phase') not in ('waiting_approved_visual_inputs','waiting_approved_references')
                     and (job is None or job==r['job'])
@@ -256,7 +295,7 @@ class ArtQueue:
             current.update(state='complete',phase='approved_in_drive',updated=self.clock());return True,pointer
         return self.ledger.mutate(op)
 
-def configured_queue(ledger,store):
+def configured_queue(ledger,store,window=None):
     index_id=os.environ.get('MOUNT_HUA_ART_CATALOG_ID')
     if not index_id or os.environ.get('MOUNT_HUA_FUTURE_ART_QUEUE','1')!='1':return None
     def approved():
@@ -264,4 +303,4 @@ def configured_queue(ledger,store):
         from hosted_catalog import decode
         blob,_=ledger.transport.read(index_id)
         return _index(decode('art-index-v1',blob,ledger.key))['chapters']
-    return ArtQueue(ledger,store,approved_art=approved)
+    return ArtQueue(ledger,store,approved_art=approved,window=window)

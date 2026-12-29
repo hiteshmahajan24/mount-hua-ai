@@ -9,6 +9,7 @@ FISH_SPACE='fishaudio/s1-mini'; FISH_SPACE_REV='78984635e739ec0cd5734e48bbcbaca8
 MUSIC_MODEL='facebook/musicgen-small'; MUSIC_REV='4c8334b' # official published commit; resolve full SHA and record; original smoke revision not independently recorded
 TORCH='2.8.0+cu126'; TRANSFORMERS='4.57.3'
 QWEN_MODEL='Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice'; QWEN_REV='0c0e305'
+_QWEN_RESOLVED=None
 QWEN_VOICES={'Vivian','Serena','Uncle_Fu','Dylan','Eric','Ryan','Aiden','Ono_Anna','Sohee'}
 EMOTIONS={'neutral','calm','energetic','excited','overexcited','joyful','nervous','scared','scary','angry','sad','surprised','tender','stern'}
 DELIVERIES={'natural','whisper','stutter','shout','breathy','hesitant'}
@@ -104,11 +105,19 @@ def music_render(py,text,out,work):
  return {'model_revision':revision,'license':'CC BY-NC 4.0','seed':417,'max_new_tokens':256,'note':'Original short music cue; combined driver not previously GPU-tested'}
 
 
+def qwen_revision():
+ # Same immutable model revision, resolved once per runtime process rather than per 4-cue batch.
+ global _QWEN_RESOLVED
+ if _QWEN_RESOLVED is None:
+  from huggingface_hub import HfApi
+  rev=HfApi().model_info(QWEN_MODEL,revision=QWEN_REV,token=False).sha
+  assert isinstance(rev,str) and re.fullmatch(r'[0-9a-f]{40}',rev) and rev.startswith(QWEN_REV)
+  _QWEN_RESOLVED=rev
+ return _QWEN_RESOLVED
+
 def qwen_batch(base, entries, outdir, shared_base=None):
  print('QWEN_STAGE_MODEL_RESOLUTION',flush=True)
- from huggingface_hub import HfApi
- rev=HfApi().model_info(QWEN_MODEL,revision=QWEN_REV,token=False).sha
- assert rev.startswith(QWEN_REV)
+ rev=qwen_revision()
  print('QWEN_STAGE_VENV',flush=True)
  shared=Path(shared_base) if shared_base else base
  shared.mkdir(parents=True,exist_ok=True)

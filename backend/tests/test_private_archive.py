@@ -31,11 +31,11 @@ class ArchiveTests(unittest.TestCase):
         self.assertNotIn(b'synthetic fixture',self.drive.contents[x['id']]);self.assertTrue(p.exists())
     def test_hot_window_and_rehydrate(self):
         v='a'*32
-        for ch in range(1,9):self.fixture(ch,v);self.a.archive(ch,v)
+        for ch in range(1,15):self.fixture(ch,v);self.a.archive(ch,v)
         self.a.set_window(4);self.a.prune()
-        self.assertEqual([c for c in range(1,9) if (self.root/str(c)/'versions'/v).exists()],[2,3,4,5,6])
+        self.assertEqual([c for c in range(1,15) if (self.root/str(c)/'versions'/v).exists()],list(range(3,12)))
         self.a.set_window(7);self.a.prefetch();self.a.prune()
-        self.assertEqual([c for c in range(1,9) if (self.root/str(c)/'versions'/v).exists()],[5,6,7,8])
+        self.assertEqual([c for c in range(1,15) if (self.root/str(c)/'versions'/v).exists()],list(range(6,15)))
         self.assertEqual((self.root/'8'/'versions'/v/'audio.mp3').read_bytes(),b'synthetic fixture')
     def test_failed_archive_does_not_evict_and_reuses_id(self):
         v='a'*32;p=self.fixture(1,v);self.drive.fail=True
@@ -65,7 +65,7 @@ class ArchiveTests(unittest.TestCase):
         v='b'*32;self.fixture(1,v);self.a.set_window(9);self.drive.fail=True
         with self.assertRaises(ArchiveError):self.a.archive(1,v)
         self.drive.fail=False;other=PrivateArchive(self.root,self.drive,b'k'*32)
-        self.assertEqual(other.window(),{7,8,9,10,11});other.archive(1,v)
+        self.assertEqual(other.window(),set(range(8,17)));other.archive(1,v)
         self.assertEqual(self.drive.ids,1);self.assertEqual(self.drive.puts,1)
     def test_concurrent_archive_requests_create_one_object(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -74,7 +74,7 @@ class ArchiveTests(unittest.TestCase):
             results=list(pool.map(lambda _:self.a.archive(2,v),range(4)))
         self.assertEqual(len({x['id'] for x in results}),1);self.assertEqual(self.drive.puts,1)
     def test_prefetch_distinguishes_valid_corrupt_missing(self):
-        v='d'*32;self.fixture(1,v);p=self.fixture(2,v);(p/'audio.mp3').write_bytes(b'corrupt');self.a.set_window(3)
+        v='d'*32;self.fixture(1,v);p=self.fixture(2,v);(p/'audio.mp3').write_bytes(b'corrupt');self.a.set_window(2)
         status=self.a.prefetch();self.assertEqual(status[1],'verified_cached');self.assertEqual(status[2],'corrupt_render');self.assertEqual(status[3],'missing_render');self.assertEqual(self.drive.puts,0)
 
     def test_optional_authorized_source_is_archived_and_restored(self):

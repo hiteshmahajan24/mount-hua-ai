@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from fastapi import FastAPI,Request,HTTPException
 from fastapi.responses import HTMLResponse,JSONResponse,PlainTextResponse,RedirectResponse,FileResponse,Response
 from starlette.concurrency import run_in_threadpool
-from services.private_archive import PrivateArchive,ArchiveError,atomic,MEDIA,SOURCE,_version,validate
+from services.private_archive import chapter_window, PrivateArchive,ArchiveError,atomic,load,MEDIA,SOURCE,_version,validate
 from hosted_catalog import DurableCatalog,MetadataDrive
 
 COOKIE='__Host-mh_session'; LOGIN_COOKIE='__Host-mh_login'; SESSION_SECONDS=8*3600
@@ -67,12 +67,16 @@ class Reader:
         version=row['version'];archive=self.archive
         old=archive._read_record(ch,version)
         if old is not None and old!=row['archive']:raise ArchiveError('Archive catalog changed for immutable rendition')
-        atomic(archive._record(ch,version),row['archive'])
-        atomic(archive.root/str(ch)/'current.json',{'version':version,'duration':row['duration'],'private':True})
+        if old is None:atomic(archive._record(ch,version),row['archive'])
+        pointer=archive.root/str(ch)/'current.json';desired={'version':version,'duration':row['duration'],'private':True}
+        try:prior=load(pointer) if pointer.is_file() else None
+        except ArchiveError:prior=None
+        if prior!=desired:atomic(pointer,desired)
     def select(self,ch):
         snapshot=self.catalog()
         with self.lock:
-            before=self.archive.window();self.archive.set_window(ch);new_record=False
+            before=self.archive.window();new_record=False
+            if self.archive.center()!=ch:self.archive.set_window(ch)
             for adjacent in self.archive.window():
                 row=snapshot['chapters'].get(str(adjacent))
                 if row:
@@ -84,19 +88,18 @@ class Reader:
     def _prefetch(self):
         try:
             while True:
-                snapshot=self.archive.window();results=self.archive.prefetch();self.archive.prune()
+                snapshot=self.archive.window();self.archive.prune();results=self.archive.prefetch();self.archive.prune()
                 with self.lock:self.window_results=results;self.window_checked=time.monotonic()
                 if self.archive.window()==snapshot:break
         except ArchiveError:pass
     def window_status(self,ch):
         if not 1<=ch<=999999:raise HTTPException(400,'Invalid chapter')
         catalog=self.catalog()['chapters'];rows=[]
-        lookahead=getattr(self.broker,'lookahead',7)
         ledger_doc=None
         if self.broker and hasattr(self.broker,'ledger'):
             try:ledger_doc=self.broker.ledger.read()[0]
             except ArchiveError:ledger_doc=None
-        for n in range(max(1,ch-2),min(999999,ch+lookahead)+1):
+        for n in chapter_window(ch):
             row=catalog.get(str(n));state='missing_render'
             if row:
                 state='archived_verified'
@@ -266,6 +269,23 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
         if not 1<=chapter<=999999:raise HTTPException(400,'Invalid chapter')
         if not reader.broker:raise HTTPException(503,'Remote render worker not configured')
         return reader.broker.queue(chapter,retry=True)
+    async def confirm_provider_ready(request):
+        try:body=await request.json()
+        except ValueError:raise HTTPException(400,'Explicit confirmation required') from None
+        if not isinstance(body,dict) or set(body)!={'confirm','provider_ready'} or body['confirm'] is not True or body['provider_ready'] is not True:raise HTTPException(400,'Explicit confirmation and verified provider readiness required')
+    @app.post('/api/art/{chapter}/{version}/rearm-planner',status_code=202)
+    async def rearm_visual_planner(chapter:int,version:str,request:Request):
+        await confirm_provider_ready(request)
+        broker=reader.broker;queue=getattr(broker,'art_queue',None);worker=getattr(broker,'visual_worker',None)
+        if queue is None or worker is None or worker.inputs.planner is None:raise HTTPException(503,'Visual planner not configured')
+        try:return await run_in_threadpool(queue.rearm_planner,chapter,version,provider_ready=True)
+        except (ValueError,TypeError):raise HTTPException(400,'Invalid chapter or rendition') from None
+    @app.post('/api/render/{chapter}/rearm-speaker',status_code=202)
+    async def rearm_speaker(chapter:int,request:Request):
+        await confirm_provider_ready(request)
+        if not 1<=chapter<=999999:raise HTTPException(400,'Invalid chapter')
+        if not reader.broker:raise HTTPException(503,'Remote render worker not configured')
+        return await run_in_threadpool(reader.broker.rearm_speaker,chapter,provider_ready=True)
     @app.post('/api/gpu/resume',status_code=202)
     async def resume_gpu(request:Request):
         if not reader.broker:raise HTTPException(503,'Remote render worker not configured')

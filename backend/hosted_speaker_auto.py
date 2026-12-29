@@ -7,6 +7,7 @@ All model evidence receipts remain in the existing encrypted job ledger.
 import hashlib,json,os,time
 from hosted_speaker_review import MODEL,apply_artifact,review_gemini
 from services.private_archive import ArchiveError
+SPEAKER_REARM_COOLDOWN=30*60
 
 def content_hash(raw,legacy):
     return hashlib.sha256(json.dumps({'source':raw,'legacy':legacy,'model':MODEL,'review_schema':1},sort_keys=True,separators=(',',':'),ensure_ascii=False).encode('utf8')).hexdigest()
@@ -20,12 +21,31 @@ class DurableSpeakerReviewer:
             attempts=doc.setdefault('speaker_attempts',{})
             if not isinstance(attempts,dict):raise ArchiveError('Invalid speaker attempt ledger')
             old=attempts.get(digest)
-            if old is not None:return False,dict(old)
+            if old is not None and old.get('status')!='rearmed':return False,dict(old)
+            if old is None and any(a.get('chapter')==ch and a.get('status')=='rearmed' for a in attempts.values()):return False,{'status':'rearm_source_changed'}
             if now<float(doc.get('speaker_review_next_allowed',0)):return False,{'status':'cooldown'}
             # Durable claim first, so concurrent or lost responses do not retry.
-            attempts[digest]={'status':'reserved','chapter':ch,'at':now}
+            count=int(old.get('attempt_count',1)) if old else 0
+            if old and count!=1:return False,dict(old)
+            attempts[digest]={'status':'reserved','chapter':ch,'at':now,'attempt_count':count+1}
             doc['speaker_review_next_allowed']=now+60
             return True,{'status':'start'}
+        return self.ledger.mutate(op)
+    def rearm_unavailable(self,ch,*,provider_ready=False,eligible=None):
+        if provider_ready is not True:return {'state':'held','reason':'provider_not_confirmed'}
+        now=self.clock()
+        def op(doc):
+            row=doc.get('jobs',{}).get(str(ch));attempts=doc.get('speaker_attempts',{})
+            if not row or row.get('state')!='failed' or row.get('phase')!='speaker_attribution_review_required' or (eligible and not eligible(row)):return False,{'state':'held','reason':'not_rearmable'}
+            if any(r.get('state')=='running' for r in doc['jobs'].values()) or any(r.get('state')=='running' for r in doc.get('art_jobs',{}).values()):return False,{'state':'held','reason':'shared_worker_active'}
+            matches=[a for a in attempts.values() if a.get('chapter')==ch and a.get('status')=='unavailable']
+            if len(matches)!=1 or any(a.get('chapter')==ch and a.get('status') in ('reserved','rearmed','complete') for a in attempts.values()):return False,{'state':'held','reason':'attempt_ambiguous'}
+            attempt=matches[0];count=int(attempt.get('attempt_count',1))
+            if count!=1:return False,{'state':'held','reason':'retry_limit'}
+            if now<float(attempt.get('finished_at',attempt.get('at',now)))+SPEAKER_REARM_COOLDOWN or now<float(doc.get('speaker_review_next_allowed',0)):return False,{'state':'held','reason':'cooldown'}
+            attempt.update(status='rearmed',attempt_count=count,owner_rearmed_at=now)
+            row.update(state='queued',phase='speaker_review_rearmed',updated=now)
+            return True,{'state':'rearmed','chapter':ch,'attempt_count':count}
         return self.ledger.mutate(op)
     def finish(self,digest,receipt=None):
         now=self.clock()
@@ -65,7 +85,7 @@ class DurableSpeakerReviewer:
             if not count:return {'plan':plan,'deferred':False,'audit':{'review_status':'verified','unresolved':0,'total':len(plan),'legacy_fallback':False}}
             status='partial'
         else:status='provider_unavailable' if attempt.get('status')=='unavailable' else 'attempt_already_reserved'
-        shadow=source.mode=='shadow'
+        shadow=source.mode=='shadow' and int(attempt.get('attempt_count',1))<2
         return {'plan':legacy if shadow else None,'deferred':False,
                 'audit':{'review_status':status,'unresolved':count,'total':len(plan),'legacy_fallback':shadow}}
 
