@@ -10,6 +10,7 @@ from hosted_qwen_render import render
 from hosted_speaker_auto import configured_reviewer,future_cast
 from hosted_art_queue import MIN_AUTO_CHAPTER,active_art,configured_queue,has_ready_earlier_art
 from hosted_story_art import ArtError,MAX_CUE_BYTES
+from hosted_visual_worker import configured_visual_worker
 from hosted_colab_client import eligible_t4,call
 import hosted_colab_connection as colab
 
@@ -92,7 +93,7 @@ class _RenderKeepalive:
 
 class RenderBroker:
     def __init__(self,archive,store,source,ledger,reviewer=None,lookahead=None):
-        self.archive=archive;self.store=store;self.source=source;self.ledger=ledger;self.reviewer=reviewer;self.art_queue=configured_queue(ledger,store)
+        self.archive=archive;self.store=store;self.source=source;self.ledger=ledger;self.reviewer=reviewer;self.art_queue=configured_queue(ledger,store);self.visual_worker=configured_visual_worker(self.art_queue,archive,ledger)
         self.lookahead=LOOKAHEAD_CHAPTERS if lookahead is None else max(1,min(20,int(lookahead)))
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='colab-render');self.lock=threading.RLock();self.task=None;self.last_window=None
     def queue(self,ch,retry=False,*,priority_ts=None):
@@ -146,7 +147,7 @@ class RenderBroker:
         if not self.art_queue or (not explicit and ch<MIN_AUTO_CHAPTER):return
         try:
             row=self.store.catalog()['chapters'].get(str(ch))
-            if not row or self.art_queue.status(ch,row['version'],explicit=explicit):return
+            if not row or self.art_queue.status(ch,row['version'],explicit=explicit) or self.art_queue.already_approved(ch,row['version']):return
             version=row['version'];atomic(self.archive._record(ch,version),row['archive'])
             with self.archive.lease(ch,version) as folder:
                 with (folder/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
@@ -221,8 +222,10 @@ class RenderBroker:
             try:
                 self.auto_retry_eligible_failures()
                 jobs=self.ledger.read()[0]['jobs'].values()
-                if not any(r.get('state')=='queued' for r in jobs):return
                 if any(r.get('state')=='running' for r in jobs):return
+                # Prepare eligible earlier art before claiming later audio. Art-only work must also drain.
+                if self.visual_worker and self.visual_worker.run_one():continue
+                if not any(r.get('state')=='queued' for r in jobs):return
                 if not eligible_t4() or call("list_runtimes",{}).get("runtimes"):return
                 row=self._claim()
             except Exception:return
