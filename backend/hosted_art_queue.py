@@ -4,6 +4,8 @@ External approved workers must use this shared ledger and explicit free-only eli
 import hashlib, os, re, time, uuid
 from hosted_story_art import ArtError, parse_final_cues, propose_scene_ranges, validate_manifest
 from hosted_semantic_art import semantic_scenes
+from hosted_visual_diagnostics import CODES, PROVIDER_CODES
+from hosted_gpu_hold import gpu_hold
 from services.private_archive import ArchiveError
 
 MIN_AUTO_CHAPTER=294
@@ -102,7 +104,11 @@ class ArtQueue:
     def status(self,ch,v,*,explicit=False):
         if not explicit and ch<MIN_AUTO_CHAPTER:return None
         row=_jobs(self.ledger.read()[0]).get(_key(ch,v,explicit=explicit))
-        return {k:row[k] for k in ('state','phase','done','total','updated','scene_mode') if k in row} if row else None
+        if not row:return None
+        result={k:row[k] for k in ('state','phase','done','total','updated','scene_mode') if k in row}
+        if row.get('visual_input_error') in CODES:result['visual_input_error']=row['visual_input_error']
+        if row.get('planner_attempted') is True:result['planner_attempted']=True
+        return result
     def pending(self):
         self.reconcile_approved()
         current=self.store.catalog()["chapters"];doc=self.ledger.read()[0]
@@ -133,24 +139,33 @@ class ArtQueue:
         def op(doc):
             old=_jobs(doc).get(_key(row['chapter'],row['version'],explicit=True))
             if not old or old['job']!=row['job'] or old['state']!='queued' or old.get('planner_attempted'):return False,False
-            old.update(planner_attempted=True,phase='planning_visual_evidence',updated=self.clock())
+            old.update(planner_attempted=True,phase='planning_visual_evidence',visual_input_error='planner_attempt_reserved',updated=self.clock())
             return True,True
         return self.ledger.mutate(op)
     def audio_pending(self,chapter=None):
         return any(r.get('state')=='running' or (r.get('state')=='queued' and (chapter is None or int(r.get('chapter',0))<=chapter)) for r in self.ledger.read()[0]['jobs'].values())
-    def wait_for_inputs(self,row,phase="waiting_approved_visual_inputs"):
+    def wait_for_inputs(self,row,phase="waiting_approved_visual_inputs",*,code=None):
         if phase not in ("waiting_approved_visual_inputs","waiting_approved_references","waiting_free_gpu"):raise ArtError("Invalid visual wait phase")
+        if code is not None and code not in CODES:raise ArtError('Invalid visual diagnostic')
         def op(doc):
             old=_jobs(doc).get(_key(row["chapter"],row["version"],explicit=True))
-            if not old or old["job"]!=row["job"] or old["state"]!="queued" or old["phase"]==phase:return False,None
-            old["phase"]=phase;return True,dict(old)
+            if not old or old["job"]!=row["job"] or old["state"]!="queued":return False,None
+            prior=old.get('visual_input_error')
+            # Preserve the last known provider failure on repeated polls, and never infer a retry.
+            selected=prior if code in ('planner_attempt_reserved','planner_attempt_already_used') and prior in PROVIDER_CODES|{'visual_references_unapproved','visual_plan_storage_failure','visual_plan_invalid'} else code
+            if old["phase"]==phase and prior==selected:return False,None
+            old["phase"]=phase
+            if selected:old['visual_input_error']=selected
+            else:old.pop('visual_input_error',None)
+            old['updated']=self.clock()
+            return True,dict(old)
         return self.ledger.mutate(op)
     def claim(self,*,free_confirmed,idle_confirmed,job=None):
         """Worker checks actual official free eligibility and empty runtime list immediately before CAS; no stale automatic takeover."""
         if free_confirmed is not True or idle_confirmed is not True:return None
         current=self.store.catalog()['chapters']
         def op(doc):
-            if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
+            if gpu_hold(doc) or any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
             queued_audio=[int(r['chapter']) for r in doc['jobs'].values() if r.get('state')=='queued']
             earliest_audio=min(queued_audio) if queued_audio else None
             eligible=sorted(
@@ -172,12 +187,13 @@ class ArtQueue:
     def claim_free_colab(self,job=None):
         """Approved worker entry point; check current official account eligibility and runtime list."""
         from hosted_colab_client import eligible_t4,call
-        if not eligible_t4() or call('list_runtimes',{}).get('runtimes'):return None
+        if gpu_hold(self.ledger.read()[0]):return None
+        if not eligible_t4() or call('list_runtimes',{}).get('runtimes')!=[]:return None
         return self.claim(free_confirmed=True,idle_confirmed=True,job=job)
     def recover_after_verified_idle(self,row):
         """Explicit recovery for an interrupted worker. Must verify known runtime is gone first; never terminate one."""
         from hosted_colab_client import call
-        if call('list_runtimes',{}).get('runtimes'):raise ArtError('Runtime still active; no recovery')
+        if call('list_runtimes',{}).get('runtimes')!=[]:raise ArtError('Runtime still active or idle unconfirmed; no recovery')
         return self.release(row,runtime_released=True,failed=True)
     def _change(self,row,fn):
         def op(doc):

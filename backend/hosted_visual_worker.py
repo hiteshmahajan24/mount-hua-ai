@@ -1,10 +1,13 @@
 """Private approved visual inputs and durable candidate orchestration, never publication."""
-import hashlib, io, json, os, re, tempfile, time, zipfile, math
+import hashlib, io, json, os, re, tempfile, time, zipfile, math, logging
 from pathlib import Path
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from hosted_catalog import decode,encode
 from hosted_story_art import ArtError
-from services.private_archive import _id,atomic
+from services.private_archive import _id,atomic,ArchiveMissing
+from hosted_visual_diagnostics import VisualInputIssue,PROVIDER_CODES
+from hosted_gpu_hold import allocation_details,record_hold
+LOG=logging.getLogger("uvicorn.error")
 MAX_BATCH=4
 MAX_BYTES=64*1024*1024
 MAX_REF=8*1024*1024
@@ -17,37 +20,55 @@ def uncipher(key,domain,b):
     try:return AESGCM(key).decrypt(b[4:16],b[16:],domain.encode())
     except Exception:raise ArtError('Visual object authentication failed') from None
 def revision(v):return isinstance(v,str) and bool(re.fullmatch('[0-9a-f]{40}',v))
-class InputsNotReady(ArtError):pass
+class InputsNotReady(VisualInputIssue):pass
 class ApprovedInputs:
-    def __init__(self,metadata,backend,key,index,archive,store,planner=None,queue=None):self.metadata=metadata;self.backend=backend;self.key=key;self.index=_id(index);self.archive=archive;self.store=store;self.planner=planner;self.queue=queue
+    def __init__(self,metadata,backend,key,index,archive,store,planner=None,queue=None,model_valid=True):self.metadata=metadata;self.backend=backend;self.key=key;self.index=index;self.archive=archive;self.store=store;self.planner=planner;self.queue=queue;self.model_valid=model_valid
     def read(self,kind,oid):
         b,_=self.metadata.read(_id(oid));return decode(kind,b,self.key)
     def prepare(self,row):
-        index_blob,index_tag=self.metadata.read(self.index);index=decode('visual-inputs-v1',index_blob,self.key)
-        if index.get('schema')!=1:raise ArtError('Invalid visual input index')
+        if not self.model_valid:raise InputsNotReady('visual_model_revision_invalid')
+        if not self.index:raise InputsNotReady('visual_index_missing')
+        try:_id(self.index)
+        except Exception:raise InputsNotReady('visual_index_invalid') from None
+        try:index_blob,index_tag=self.metadata.read(self.index)
+        except ArchiveMissing:raise InputsNotReady('visual_index_missing') from None
+        except Exception:raise InputsNotReady('visual_index_unavailable') from None
+        try:index=decode('visual-inputs-v1',index_blob,self.key)
+        except Exception:raise InputsNotReady('visual_index_invalid') from None
+        if not isinstance(index,dict) or index.get('schema')!=1 or not isinstance(index.get('plans',{}),dict) or not isinstance(index.get('refs'),dict) or any(not isinstance(v,dict) for v in index['refs'].values()):raise InputsNotReady('visual_index_invalid')
         oid=index.get('plans',{}).get(f"{row['chapter']}:{row['version']}")
-        if not oid and self.planner is None:raise InputsNotReady('waiting_approved_visual_inputs')
-        plan=self.read('visual-plan-v1',oid) if oid else None
+        if not oid:
+            if row.get('planner_attempted'):
+                raise InputsNotReady('planner_attempt_reserved' if row.get('phase')=='planning_visual_evidence' else 'planner_attempt_already_used')
+            if self.planner is None:raise InputsNotReady('planner_unavailable')
+            if not any(v.get('approved') is True and v.get('original') is True for v in index['refs'].values()):raise InputsNotReady('visual_references_unapproved')
+        try:plan=self.read('visual-plan-v1',oid) if oid else None
+        except Exception:raise InputsNotReady('visual_plan_invalid') from None
         from hosted_story_art import parse_final_cues,MAX_CUE_BYTES
         from hosted_semantic_art import semantic_scenes
         current=self.store.catalog()['chapters'].get(str(row['chapter']),{})
-        if current.get('version')!=row['version'] or current.get('archive',{}).get('state')!='verified':raise ArtError('Audio archive changed')
+        if current.get('version')!=row['version'] or current.get('archive',{}).get('state')!='verified':raise InputsNotReady('visual_audio_revision_invalid')
         atomic(self.archive._record(row['chapter'],row['version']),current['archive'])
         with self.archive.lease(row['chapter'],row['version']) as folder:
             with (folder/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
-        if digest(blob)!=row['cue_hash']:raise ArtError('Final cues changed')
+        if digest(blob)!=row['cue_hash']:raise InputsNotReady('visual_audio_revision_invalid')
         cues=parse_final_cues(blob)
         if plan is None:
-            if self.queue is None or not self.queue.reserve_planner(row):raise InputsNotReady('waiting_approved_visual_inputs')
-            beats=self.planner.plan(json.loads(blob),index)
+            if self.queue is None or not self.queue.reserve_planner(row):raise InputsNotReady('planner_attempt_already_used')
+            try:beats=self.planner.plan(json.loads(blob),index)
+            except VisualInputIssue:raise
+            except Exception:raise InputsNotReady('planner_attempt_failed') from None
             plan={'approved':True,'chapter':row['chapter'],'version':row['version'],'cue_hash':row['cue_hash'],'art_revision':row['art_revision'],'beats':beats,'origin':'automatic_validated_visual_draft'}
-            oid=self.backend.reserve()
-            with tempfile.TemporaryDirectory(prefix='mh-visual-plan-') as t:
-                p=Path(t)/'plan.enc';p.write_bytes(encode('visual-plan-v1',plan,self.key));self.backend.put(oid,p)
-            if self.read('visual-plan-v1',oid)!=plan:raise ArtError('Visual draft readback failure')
-            index.setdefault('plans',{})[f"{row['chapter']}:{row['version']}"]=oid
-            self.metadata.replace(self.index,encode('visual-inputs-v1',index,self.key),index_tag)
-        if (plan.get('approved') is not True or plan.get('chapter')!=row['chapter'] or plan.get('version')!=row['version'] or plan.get('cue_hash')!=row['cue_hash'] or plan.get('art_revision')!=row['art_revision']):raise InputsNotReady('waiting_approved_visual_inputs')
+            try:
+                oid=self.backend.reserve()
+                with tempfile.TemporaryDirectory(prefix='mh-visual-plan-') as t:
+                    p=Path(t)/'plan.enc';p.write_bytes(encode('visual-plan-v1',plan,self.key));self.backend.put(oid,p)
+                if self.read('visual-plan-v1',oid)!=plan:raise ArtError('Visual draft readback failure')
+                index.setdefault('plans',{})[f"{row['chapter']}:{row['version']}"]=oid
+                self.metadata.replace(self.index,encode('visual-inputs-v1',index,self.key),index_tag)
+            except Exception:raise InputsNotReady('visual_plan_storage_failure') from None
+        if not isinstance(plan,dict):raise InputsNotReady('visual_plan_invalid')
+        if (plan.get('approved') is not True or plan.get('chapter')!=row['chapter'] or plan.get('version')!=row['version'] or plan.get('cue_hash')!=row['cue_hash'] or plan.get('art_revision')!=row['art_revision']):raise InputsNotReady('visual_plan_unapproved')
         scenes=semantic_scenes([c['id'] for c in cues],plan.get('beats'))
         timings=[{k:s[k] for k in ('id','first_cue','last_cue')} for s in scenes]
         if row.get('semantic_bound') and timings!=row['scenes']:raise ArtError('Semantic revision changed')
@@ -65,7 +86,7 @@ class ApprovedInputs:
                 seen.add(name)
                 if name in refs:continue
                 record=index.get('refs',{}).get(name,{})
-                if record.get('approved') is not True or record.get('original') is not True:raise InputsNotReady('waiting_approved_references')
+                if record.get('approved') is not True or record.get('original') is not True:raise InputsNotReady('visual_references_unapproved')
                 rev=record.get('revision')
                 if not isinstance(rev,str) or not re.fullmatch('[0-9a-f]{32}',rev):raise ArtError('Invalid reference revision')
                 with tempfile.TemporaryDirectory(prefix='mh-reference-') as temp:
@@ -133,16 +154,21 @@ class VisualWorker:
     def run_one(self):
         for row in self.queue.pending():
             try:scenes,refs,plan_hash,timings=self.inputs.prepare(row)
-            except InputsNotReady as exc:self.queue.wait_for_inputs(row,str(exc));continue
-            except Exception:self.queue.wait_for_inputs(row);continue
+            except VisualInputIssue as exc:
+                changed=self.queue.wait_for_inputs(row,exc.phase,code=exc.code)
+                if changed:LOG.info('Mount Hua visual input hold chapter=%d category=%s',row['chapter'],changed.get('visual_input_error',exc.code))
+                continue
+            except Exception:
+                if self.queue.wait_for_inputs(row,code='visual_input_invalid'):LOG.info('Mount Hua visual input hold chapter=%d category=visual_input_invalid',row['chapter'])
+                continue
             plan_hash=digest(canonical({'inputs':plan_hash,'model':self.model}))
-            if row.get('candidate_plan_hash',plan_hash)!=plan_hash:self.queue.wait_for_inputs(row);continue
+            if row.get('candidate_plan_hash',plan_hash)!=plan_hash:self.queue.wait_for_inputs(row,code='visual_plan_invalid');continue
             row=self.queue.bind_semantic(row,timings) if not row.get('semantic_bound') else row
             if not row:continue
             self.queue.wait_for_inputs(row,'waiting_free_gpu')
             claim=self.queue.claim_free_colab(job=row['job'])
             if not claim:self.queue.wait_for_inputs(row,'waiting_free_gpu');return False
-            row=claim;session=None;failed=False;startup=0.
+            row=claim;session=None;failed=False;startup=0.;allocation_pending=False
             try:
                 if self.queue.audio_pending(row['chapter']):return True
                 covered=0
@@ -152,7 +178,7 @@ class VisualWorker:
                 if covered!=row['done']:raise ArtError('Unverified prior visual checkpoint')
                 if row['done']<row['total']:
                     session=self.session_factory(row)
-                    started=time.monotonic();session.start(refs);startup=time.monotonic()-started
+                    allocation_pending=True;started=time.monotonic();session.start(refs);startup=time.monotonic()-started;allocation_pending=False
                 while row['done']<row['total'] and not self.queue.audio_pending(row['chapter']):
                     start=row['done'];end=min(start+MAX_BATCH,row['total'])
                     request={'model':self.model,'start':start,'end':end,'scenes':scenes[start:end]}
@@ -161,9 +187,15 @@ class VisualWorker:
                     receipt['measurements']['batch_wall_seconds']=time.monotonic()-t
                     receipt['measurements']['runtime_start_seconds']=startup;startup=0.
                     row=self.queue.record_batch(row,receipt)
-            except Exception:failed=True
+            except Exception as exc:
+                failed=True;details=allocation_details(exc)
+                if details or allocation_pending:
+                    code='colab_allocate_'+details['provider_status'].lower() if details else 'colab_allocation_uncertain'
+                    record_hold(self.queue.ledger,code,details)
             finally:
-                released=session is None or session.close()
+                try:released=session is None or session.close()
+                except Exception:released=False
+                if not released:record_hold(self.queue.ledger,'runtime_cleanup_unconfirmed')
                 if released:
                     if not failed and row['done']==row['total']:self.queue.finish_candidates(row,runtime_released=True)
                     else:self.queue.release(row,runtime_released=True,failed=failed)
@@ -174,7 +206,8 @@ def configured_visual_worker(queue,archive,ledger):
     if queue is None or os.getenv('MOUNT_HUA_FREE_VISUAL_WORKER')!='1':return None
     index=os.getenv('MOUNT_HUA_VISUAL_INPUTS_ID','')
     model={'base_revision':os.getenv('MOUNT_HUA_VISUAL_MODEL_REVISION',''),'adapter_revision':os.getenv('MOUNT_HUA_VISUAL_ADAPTER_REVISION','')}
-    if not index or not all(revision(v) for v in model.values()):return None
     from hosted_colab_visual_session import RemoteVisualSession
     from hosted_visual_planner import configured_planner
-    return VisualWorker(queue,ApprovedInputs(ledger.transport,archive.backend,ledger.key,index,archive,queue.store,configured_planner(),queue),CandidateStore(archive.backend,ledger.key),RemoteVisualSession,model)
+    try:planner=configured_planner()
+    except ArtError:planner=None
+    return VisualWorker(queue,ApprovedInputs(ledger.transport,archive.backend,ledger.key,index,archive,queue.store,planner,queue,all(revision(v) for v in model.values())),CandidateStore(archive.backend,ledger.key),RemoteVisualSession,model)

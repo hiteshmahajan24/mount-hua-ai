@@ -11,6 +11,7 @@ from hosted_speaker_auto import configured_reviewer,future_cast
 from hosted_art_queue import MIN_AUTO_CHAPTER,active_art,configured_queue,has_ready_earlier_art
 from hosted_story_art import ArtError,MAX_CUE_BYTES
 from hosted_visual_worker import configured_visual_worker
+from hosted_gpu_hold import allocation_retry_hold,allocation_details,gpu_hold,safe_hold
 from hosted_colab_client import eligible_t4,call
 import hosted_colab_connection as colab
 
@@ -98,6 +99,14 @@ class RenderBroker:
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='colab-render');self.lock=threading.RLock();self.task=None;self.last_window=None
     def queue(self,ch,retry=False,*,priority_ts=None):
         if str(ch) in self.store.catalog()['chapters']:return {'chapter':ch,'state':'archived_verified'}
+        # An explicit account resume plus per-job retry is required after an allocation failure.
+        # Free eligibility is not a capacity guarantee; never claim while runtime state is unknown.
+        existing=self.ledger.read()[0]['jobs'].get(str(ch)) if retry else None
+        if existing and existing.get('state')=='failed' and allocation_retry_hold(existing.get('failure_code')):
+            if gpu_hold(self.ledger.read()[0]):return {**existing,'retry_blocked':'account_gpu_hold'}
+            try:ready=eligible_t4() and call('list_runtimes',{}).get('runtimes')==[]
+            except Exception:ready=False
+            if not ready:return {**existing,'retry_blocked':'free_gpu_or_idle_unconfirmed'}
         state=self.source.status(ch)
         if state!='analyzed_ready' and not (state=='source_attribution_review' and self.reviewer and not self.source.has_review(ch)):
             result={'chapter':ch,'state':state}
@@ -106,6 +115,7 @@ class RenderBroker:
         def op(doc):
             old=doc['jobs'].get(str(ch))
             if old and (old['state'] in ('queued','running','complete') or not retry):return False,dict(old)
+            if old and old.get('state')=='failed' and allocation_retry_hold(old.get('failure_code')) and (not existing or existing!=old):return False,dict(old)
             stamp=time.time() if priority_ts is None else priority_ts
             row={'chapter':ch,'job':uuid.uuid4().hex,'state':'queued','phase':'queued','done':0,'total':0,'updated':stamp}
             doc['jobs'][str(ch)]=row;return True,dict(row)
@@ -182,7 +192,7 @@ class RenderBroker:
             for k,row in doc['jobs'].items():
                 if row.get('state')!='failed':continue
                 if row.get('phase') in NON_RETRYABLE_PHASES:continue
-                if row.get('failure_code') in NON_RETRYABLE_ERRORS:continue
+                if row.get('failure_code') in NON_RETRYABLE_ERRORS or allocation_retry_hold(row.get('failure_code')):continue
                 attempts=int(row.get('auto_retries',0))
                 if attempts>=MAX_AUTO_RETRIES:continue
                 cooldown=AUTO_RETRY_COOLDOWN_SECONDS*(attempts+1)
@@ -191,9 +201,24 @@ class RenderBroker:
                 requeued.append(int(row.get('chapter',k)))
             return bool(requeued),sorted(requeued)
         return self.ledger.mutate(op)
+    def resume_gpu(self):
+        # This is an explicit owner action only. Eligibility is a prerequisite, never a promise.
+        doc,_=self.ledger.read();hold=gpu_hold(doc)
+        if hold is None:return {'state':'not_held'}
+        if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return {'state':'held','reason':'shared_worker_active','gpu_hold':hold}
+        try:ready=eligible_t4() and call('list_runtimes',{}).get('runtimes')==[]
+        except Exception:ready=False
+        if not ready:return {'state':'held','reason':'free_gpu_or_idle_unconfirmed','gpu_hold':hold}
+        def op(current):
+            if gpu_hold(current)!=hold or any(r.get('state')=='running' for r in current['jobs'].values()) or active_art(current):return False,{'state':'held','reason':'ledger_changed'}
+            current.pop('gpu_hold',None);current['gpu_resumed_at']=max(time.time(),hold['at'])
+            return True,{'state':'resumed'}
+        result=self.ledger.mutate(op)
+        if result['state']=='resumed':self.wake()
+        return result
     def _claim(self):
         def op(doc):
-            if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
+            if gpu_hold(doc) or any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
             rows=sorted((r for r in doc['jobs'].values() if r.get('state')=='queued'),key=lambda x:(x['chapter'],x['updated']))
             if not rows:return False,None
             row=rows[0]
@@ -202,13 +227,16 @@ class RenderBroker:
             if has_ready_earlier_art(doc,row['chapter']):return False,None
             row.update(state='running',phase='checking_source',updated=time.time());return True,dict(row)
         return self.ledger.mutate(op)
-    def _mark(self,ch,jid,phase,done,total,state='running',audit=None,error=None):
+    def _mark(self,ch,jid,phase,done,total,state='running',audit=None,error=None,provider=None):
         def op(doc):
             row=doc['jobs'].get(str(ch))
             if not row or row['job']!=jid:raise ArchiveError("Render job identity changed")
             row.update(state=state,phase=phase,done=done,total=total,updated=time.time())
             if audit is not None:row['attribution_audit']=audit
             if error is not None:row['failure_code']=error
+            if state=='failed' and allocation_retry_hold(error):
+                doc['gpu_hold']=safe_hold(error,time.time(),provider)
+                row.update({k:v for k,v in doc['gpu_hold'].items() if k in ('provider_status','provider_reason')})
             return True,None
         # Retrying a state-only idempotent CAS is safe; never resubmit a GPU action.
         for attempt in range(3):
@@ -221,12 +249,13 @@ class RenderBroker:
             # Never claim/allocate while another user-authorized GPU runtime is active.
             try:
                 self.auto_retry_eligible_failures()
-                jobs=self.ledger.read()[0]['jobs'].values()
+                doc=self.ledger.read()[0];jobs=doc['jobs'].values()
                 if any(r.get('state')=='running' for r in jobs):return
                 # Prepare eligible earlier art before claiming later audio. Art-only work must also drain.
                 if self.visual_worker and self.visual_worker.run_one():continue
+                if gpu_hold(self.ledger.read()[0]):return
                 if not any(r.get('state')=='queued' for r in jobs):return
-                if not eligible_t4() or call("list_runtimes",{}).get("runtimes"):return
+                if not eligible_t4() or call("list_runtimes",{}).get("runtimes")!=[]:return
                 row=self._claim()
             except Exception:return
             if not row:return
@@ -287,9 +316,11 @@ class RenderBroker:
                         except (ArchiveError,ArtError,OSError):pass
                     self.archive.prune()
             except Exception as exc:
-                code=failure_code(exc)
+                code=failure_code(exc);provider=allocation_details(exc)
+                if provider:code='colab_allocate_'+provider['provider_status'].lower()
+                elif last[0]=='Allocating free T4 GPU' and not allocation_retry_hold(code):code='colab_allocation_uncertain'
                 LOG.warning('Mount Hua chapter %d failed at %s (%s; %d/%d)',ch,last[0],code,last[1],last[2])
-                try:self._mark(ch,jid,last[0],last[1],last[2],'failed',error=code)
+                try:self._mark(ch,jid,last[0],last[1],last[2],'failed',error=code,provider=provider)
                 except Exception:LOG.warning('Mount Hua chapter %d failure state not saved',ch)
                 # No blind allocation retries; later explicit retry can request again.
                 return

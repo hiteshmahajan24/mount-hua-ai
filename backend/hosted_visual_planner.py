@@ -3,6 +3,7 @@ The image provider receives only compact original visual prompts, never source t
 """
 import json,re,hashlib,urllib.request,urllib.error
 from hosted_story_art import ArtError
+from hosted_visual_diagnostics import VisualInputIssue
 from hosted_speaker_review import ENDPOINT,NoRedirect
 from hosted_semantic_art import semantic_scenes
 FIELDS={'cue','location','cast','action','memory','emotion','prompt','negative','characters','seed','evidence'}
@@ -13,7 +14,7 @@ def validate_decisions(items,cues,allowed,previous=None):
         if not isinstance(item,dict) or set(item)!=FIELDS or item['cue']!=c['id']:raise ArtError('Unexpected semantic decision')
         evidence=item['evidence']
         if not isinstance(evidence,str) or not 3<=len(evidence)<=160 or evidence not in c['text']:raise ArtError('Unverified semantic evidence')
-        if not isinstance(item['cast'],list) or any(not isinstance(x,str) or x not in allowed for x in item['cast']):raise ArtError('Unknown visual character; reference review required')
+        if not isinstance(item['cast'],list) or any(not isinstance(x,str) or x not in allowed for x in item['cast']):raise VisualInputIssue('visual_references_unapproved')
         if not isinstance(item['prompt'],str) or not 20<=len(item['prompt'])<=1600:raise ArtError('Invalid generated visual prompt')
         # Do not allow an actual source passage to travel to the image generator.
         words=lambda x:re.findall(r'[\w]+',x.casefold())
@@ -43,10 +44,14 @@ class AutomaticVisualPlanner:
             c=json.loads(b)['candidates'][0]
             if c.get('finishReason')!='STOP':raise ValueError()
             return json.loads(''.join(x['text'] for x in c['content']['parts'] if 'text' in x and not x.get('thought')))
-        except Exception:raise ArtError('Automatic free visual planner unavailable; no retry or fallback') from None
+        except urllib.error.HTTPError as exc:
+            code={429:'planner_provider_429',503:'planner_provider_503',401:'planner_provider_denied',403:'planner_provider_denied'}.get(exc.code,'planner_provider_unavailable')
+            raise VisualInputIssue(code) from None
+        except (urllib.error.URLError,TimeoutError,OSError):raise VisualInputIssue('planner_transport_failure') from None
+        except Exception:raise VisualInputIssue('planner_response_invalid') from None
     def plan(self,rows,index):
         allowed=sorted(k for k,v in index['refs'].items() if v.get('approved') is True and v.get('original') is True)
-        if not allowed:raise ArtError('No approved original character registry')
+        if not allowed:raise VisualInputIssue('visual_references_unapproved')
         cues=[]
         for i,r in enumerate(rows,1):
             t=r.get('text')

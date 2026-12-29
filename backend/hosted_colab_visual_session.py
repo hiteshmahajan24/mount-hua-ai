@@ -33,7 +33,7 @@ class RemoteVisualSession:
         result=call('execute_code',{'session':self.session,'executionId':str(uuid.uuid4()),'code':code},timeout)
         if result.get('executionError') or 'MH_VISUAL_READY' not in json.dumps(result):raise RuntimeError('Visual remote execution did not complete')
     def start(self,refs):
-        if not eligible_t4() or call('list_runtimes',{}).get('runtimes'):raise RuntimeError('Free idle visual GPU unavailable')
+        if not eligible_t4() or call('list_runtimes',{}).get('runtimes')!=[]:raise RuntimeError('Free idle visual GPU unavailable')
         self.attempted=True
         try:r=create_runtime_rest(self.runtime.split('/')[-1])
         except RuntimeError as exc:
@@ -60,6 +60,6 @@ class RemoteVisualSession:
                 try:call('delete_session',{'name':self.session})
                 except Exception:pass
             call('delete_runtime',{'name':self.runtime,'allowMissing':True})
-            rt=call('list_runtimes',{}).get('runtimes',[])
-            return not any(r.get('name')==self.runtime for r in rt)
+            rt=call('list_runtimes',{}).get('runtimes')
+            return isinstance(rt,list) and not any(r.get('name')==self.runtime for r in rt)
         except Exception:return False

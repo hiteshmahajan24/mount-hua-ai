@@ -112,7 +112,9 @@ class Reader:
                     except ArchiveError:detail={'state':'worker_status_unavailable'}
             rows.append({'chapter':n,**detail})
         if self.broker:self.broker.wake()
-        return {'center':ch,'worker_connected':self.broker is not None,'prefetch_running':self.task is not None and not self.task.done(),'chapters':rows}
+        from hosted_gpu_hold import gpu_hold
+        hold=gpu_hold(ledger_doc) if ledger_doc is not None else None
+        return {'gpu_hold':hold,'center':ch,'worker_connected':self.broker is not None,'prefetch_running':self.task is not None and not self.task.done(),'chapters':rows}
     def lease(self,ch,v,name):
         row=self.entry(ch,v)
         if name not in MEDIA|{SOURCE} or name==SOURCE and not row['source_text_authorized']:raise HTTPException(404,'Artifact not available')
@@ -258,6 +260,13 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
         if not 1<=chapter<=999999:raise HTTPException(400,'Invalid chapter')
         if not reader.broker:raise HTTPException(503,'Remote render worker not configured')
         return reader.broker.queue(chapter,retry=True)
+    @app.post('/api/gpu/resume',status_code=202)
+    async def resume_gpu(request:Request):
+        if not reader.broker:raise HTTPException(503,'Remote render worker not configured')
+        try:body=await request.json()
+        except ValueError:raise HTTPException(400,'Explicit confirmation required') from None
+        if not isinstance(body,dict) or set(body)!={'confirm'} or body['confirm'] is not True:raise HTTPException(400,'Explicit confirmation required')
+        return await run_in_threadpool(reader.broker.resume_gpu)
     @app.post('/api/render/{chapter}/recover',status_code=202)
     def recover_render(chapter:int):
         if not 1<=chapter<=999999:raise HTTPException(400,'Invalid chapter')

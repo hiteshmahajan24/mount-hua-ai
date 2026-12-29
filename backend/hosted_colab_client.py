@@ -27,14 +27,15 @@ def call(name, args, timeout=90):
 def allocation_error(error, http_status=None):
     """Return only formal structured status and ErrorInfo reason (not tokens or messages)."""
     import re
+    from hosted_gpu_hold import STATUSES,REASONS
     codes={3:"INVALID_ARGUMENT",5:"NOT_FOUND",6:"ALREADY_EXISTS",7:"PERMISSION_DENIED",8:"RESOURCE_EXHAUSTED",9:"FAILED_PRECONDITION",13:"INTERNAL",14:"UNAVAILABLE",16:"UNAUTHENTICATED"}
     status=error.get("status") or codes.get(error.get("code"),"HTTP_"+str(http_status) if http_status else "UNKNOWN")
-    if not re.fullmatch(r"[A-Z0-9_]{1,64}",str(status)):status="UNKNOWN"
+    if not isinstance(status,str) or (status not in STATUSES and not re.fullmatch(r"HTTP_[45][0-9]{2}",status)):status="UNKNOWN"
     reason=""
     for detail in error.get("details",[]):
         if isinstance(detail,dict) and detail.get("@type")=="type.googleapis.com/google.rpc.ErrorInfo":
             value=detail.get("reason","")
-            if re.fullmatch(r"[A-Z0-9_]{1,80}",str(value)):reason=" "+value;break
+            if isinstance(value,str) and value in REASONS:reason=" "+value;break
     return "Colab allocation "+status+reason
 
 def create_runtime_rest(uid,timeout=180):
@@ -238,6 +239,9 @@ def render_manifest(job, manifest, progress=lambda phase: None):
             except Exception:pass
         if created:
             progress("Releasing temporary Colab GPU")
-            try:call("delete_runtime",{"name":runtime,"allowMissing":True})
+            try:
+                call("delete_runtime",{"name":runtime,"allowMissing":True})
+                remaining=call("list_runtimes",{}).get("runtimes")
+                if not isinstance(remaining,list) or any(r.get("name")==runtime for r in remaining):raise RuntimeError("Runtime release unverified")
             except Exception as exc:
                 raise RuntimeError("Colab runtime release not confirmed") from None
