@@ -8,7 +8,7 @@ from hosted_catalog import MetadataDrive,encode,decode,validate_catalog
 from hosted_sources import SourceArchive
 from hosted_qwen_render import render
 from hosted_speaker_auto import configured_reviewer,future_cast
-from hosted_art_queue import MIN_AUTO_CHAPTER,active_art,configured_queue
+from hosted_art_queue import MIN_AUTO_CHAPTER,active_art,configured_queue,has_ready_earlier_art
 from hosted_story_art import ArtError,MAX_CUE_BYTES
 from hosted_colab_client import eligible_t4,call
 import hosted_colab_connection as colab
@@ -193,9 +193,13 @@ class RenderBroker:
     def _claim(self):
         def op(doc):
             if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
-            rows=sorted((r for r in doc['jobs'].values() if r.get('state')=='queued'),key=lambda x:x['updated'])
+            rows=sorted((r for r in doc['jobs'].values() if r.get('state')=='queued'),key=lambda x:(x['chapter'],x['updated']))
             if not rows:return False,None
-            row=rows[0];row.update(state='running',phase='checking_source',updated=time.time());return True,dict(row)
+            row=rows[0]
+            # Chapter-first binge priority: finish runnable images for an earlier chapter
+            # before starting audio for a later chapter.
+            if has_ready_earlier_art(doc,row['chapter']):return False,None
+            row.update(state='running',phase='checking_source',updated=time.time());return True,dict(row)
         return self.ledger.mutate(op)
     def _mark(self,ch,jid,phase,done,total,state='running',audit=None,error=None):
         def op(doc):

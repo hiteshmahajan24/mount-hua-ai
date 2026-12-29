@@ -42,11 +42,17 @@ class TestArtQueue(unittest.TestCase):
  def test_free_and_audio_priority_shared_claim(self):
   self.q.enqueue(296,'a'*32,self.blob,semantic_beats=sample_beats(20));self.assertIsNone(self.q.claim(free_confirmed=False,idle_confirmed=True));self.assertIsNone(self.q.claim(free_confirmed=True,idle_confirmed=False))
   broker=RenderBroker(None,self.store,Sources(),self.ledger);broker.wake=lambda:None;self.addCleanup(broker.pool.shutdown)
-  broker.queue(299);self.assertIsNone(self.q.claim(free_confirmed=True,idle_confirmed=True));audio=broker._claim();self.assertIsNotNone(audio)
-  self.assertIsNone(self.q.claim(free_confirmed=True,idle_confirmed=True));broker._mark(299,audio['job'],'done',1,1,'complete')
-  art=self.q.claim(free_confirmed=True,idle_confirmed=True);self.assertTrue(active_art(self.ledger.read()[0]));broker.queue(300);self.assertIsNone(broker._claim());self.assertIsNone(self.q.claim(free_confirmed=True,idle_confirmed=True))
+  # Chapter-first binge priority: 296 has runnable art, so 299 audio waits until 296 art finishes!
+  broker.queue(299)
+  self.assertIsNone(broker._claim())
+  art=self.q.claim(free_confirmed=True,idle_confirmed=True)
+  self.assertIsNotNone(art);self.assertEqual(art['chapter'],296)
+  self.assertTrue(active_art(self.ledger.read()[0]));broker.queue(300);self.assertIsNone(broker._claim());self.assertIsNone(self.q.claim(free_confirmed=True,idle_confirmed=True))
   with self.assertRaises(ArtError):self.q.release(art,runtime_released=False)
-  self.q.release(art,runtime_released=True);self.assertIsNotNone(broker._claim())
+  self.q.release(art,runtime_released=True)
+  # After 296 art completes, 299 audio claims next in chapter order!
+  self.ledger.mutate(lambda d:(True,d['art_jobs']['296:'+'a'*32].update(state='complete')))
+  claimed_audio=broker._claim();self.assertIsNotNone(claimed_audio);self.assertEqual(claimed_audio['chapter'],299)
  def test_candidate_resume_and_strict_qa(self):
   self.q.enqueue(296,'a'*32,self.blob,semantic_beats=sample_beats(20));a=self.q.claim(free_confirmed=True,idle_confirmed=True);self.q.checkpoint(a,1)
   with self.assertRaises(ArtError):self.q.finish_candidates(a,runtime_released=True)

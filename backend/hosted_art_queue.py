@@ -26,6 +26,20 @@ def _jobs(doc):
 def active_art(doc):
     return any(r.get('state')=='running' for r in _jobs(doc).values())
 
+def has_ready_earlier_art(doc, before_chapter):
+    """True when an earlier chapter already has verified audio and a runnable queued art job.
+    Prevents jumping ahead to chapter N+1 audio before chapter N's images finish.
+    Only runnable jobs (with a planned scene list and total > 0) block later audio so
+    an unplanned `pending_semantic` slot can never deadlock the queue.
+    """
+    return any(
+        r.get('state')=='queued'
+        and r.get('scene_mode')!='pending_semantic'
+        and int(r.get('total',0))>0
+        and int(r.get('chapter',999999))<int(before_chapter)
+        for r in _jobs(doc).values()
+    )
+
 class ArtQueue:
     def __init__(self,ledger,store,clock=time.time):self.ledger=ledger;self.store=store;self.clock=clock
     def enqueue(self,ch,version,cue_blob,*,explicit=False,semantic_beats=None):
@@ -78,8 +92,20 @@ class ArtQueue:
         if free_confirmed is not True or idle_confirmed is not True:return None
         current=self.store.catalog()['chapters']
         def op(doc):
-            if any(r.get('state') in ('queued','running') for r in doc['jobs'].values()) or active_art(doc):return False,None
-            eligible=sorted((r for r in _jobs(doc).values() if r['state']=='queued' and current.get(str(r['chapter']),{}).get('version')==r['version']),key=lambda r:(r['updated'],r['chapter']))
+            if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
+            queued_audio=[int(r['chapter']) for r in doc['jobs'].values() if r.get('state')=='queued']
+            earliest_audio=min(queued_audio) if queued_audio else None
+            eligible=sorted(
+                (
+                    r for r in _jobs(doc).values()
+                    if r['state']=='queued'
+                    and r.get('scene_mode')!='pending_semantic'
+                    and int(r.get('total',0))>0
+                    and current.get(str(r['chapter']),{}).get('version')==r['version']
+                    and (earliest_audio is None or int(r['chapter'])<earliest_audio)
+                ),
+                key=lambda r:(r['chapter'],r['updated']),
+            )
             if not eligible:return False,None
             row=eligible[0];row.update(state='running',phase='planning_and_rendering_candidates',claim=uuid.uuid4().hex,updated=self.clock());return True,dict(row)
         return self.ledger.mutate(op)
