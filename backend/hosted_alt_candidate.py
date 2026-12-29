@@ -1,8 +1,8 @@
 """Owner-supplied generated art, private exact per-scene intake. No provider calls."""
-import base64,io,json,re,tempfile,time,zipfile
+import base64,io,json,re,tempfile,time,zipfile,html
 from pathlib import Path
 from fastapi import HTTPException,Request
-from fastapi.responses import Response
+from fastapi.responses import Response,HTMLResponse
 from starlette.concurrency import run_in_threadpool
 from hosted_story_art import ArtError,MAX_CUE_BYTES,parse_final_cues
 from hosted_semantic_art import semantic_scenes
@@ -56,7 +56,7 @@ def context(reader,ch,v,scene):
     evidence=[{'cue':cues[i],'text':raw[i].get('text',''),'speaker':raw[i].get('speaker',''),'semantic':{k:plan['beats'][i][k] for k in ('location','cast','action','memory','emotion')}} for i in range(lo,hi+1)]
     saved={r['start'] for r in row.get('candidate_batches',[])}
     missing=next((s['id'] for i,s in enumerate(specs) if i not in saved),None)
-    public={'context':fp,'identity':identity,'evidence':evidence,'scene_index':pos,'total':len(specs),'done':row.get('done',0),'qa_only':True,'repair_pending':row.get('repair_pending',{}).get(scene,0),'next_upload_scene':missing}
+    public={'context':fp,'identity':identity,'evidence':evidence,'scene_index':pos,'total':len(specs),'done':row.get('done',0),'qa_only':True,'repair_pending':row.get('repair_pending',{}).get(scene,0),'next_upload_scene':missing,'scene_saved':pos in saved and not row.get('repair_pending',{}).get(scene),'upload_pending':row.get('candidate_upload',{}).get('scene')==scene}
     return q,w,row,center,specs,timings,selected,public
 
 def provenance(x):
@@ -156,10 +156,33 @@ def upload(reader,ch,v,scene,body):
         return True,{'state':'private_candidate_verified','scene':scene,'done':old['done'],'total':old['total'],'image_sha256':h,'qa_required':True,'published':False}
     return q.ledger.mutate(complete)
 
+CSS="""body{font:16px/1.5 system-ui;background:#122025;color:#eaf3ee;max-width:1000px;margin:24px auto;padding:0 16px}h1,h2{line-height:1.2}a{color:#92dfda}section,form{border:1px solid #52706a;padding:16px;margin:16px 0}figure{display:inline-block;vertical-align:top;max-width:360px;margin:12px}img{display:block;max-width:100%;height:auto}label{display:block;margin:10px 0}input:not([type=checkbox]),textarea{display:block;box-sizing:border-box;width:100%;max-width:640px;padding:8px}button{padding:12px;font-weight:bold}pre{white-space:pre-wrap;overflow-wrap:anywhere}#preview{max-width:min(100%,680px)}"""
+JS="""(()=>{'use strict';const $=id=>document.getElementById(id),form=$('candidate-form'),file=$('png'),preview=$('preview'),submit=$('submit'),status=$('status'),msg=s=>status.textContent=s;if(form.hidden)return;let bytes=null,dataURL='',sha='',seq=0,busy=false;const reset=()=>{$('confirmed').checked=false;submit.disabled=true};function ready(){submit.disabled=busy||!bytes||!$('confirmed').checked||!form.checkValidity()}for(const e of form.querySelectorAll('input,textarea'))e.addEventListener('input',ready);file.addEventListener('change',async()=>{let active=++seq;bytes=null;sha='';preview.removeAttribute('src');reset();const f=file.files?.[0];if(!f)return;try{if(f.size<8||f.size>12*1024*1024)throw Error();const b=new Uint8Array(await f.arrayBuffer());if(b.slice(0,8).join(',')!=='137,80,78,71,13,10,26,10')throw Error();const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',b))).map(x=>x.toString(16).padStart(2,'0')).join('');let binary='';for(let i=0;i<b.length;i+=16384)binary+=String.fromCharCode(...b.subarray(i,i+16384));const encoded=btoa(binary),url='data:image/png;base64,'+encoded,im=new Image();im.src=url;await im.decode();if(im.naturalWidth!==1344||im.naturalHeight!==768)throw Error();if(active!==seq)return;bytes=b;sha=digest;dataURL=encoded;preview.src=url;$('hash').textContent=digest;msg('PNG checked locally. Review exact reference and scene, then confirm.');ready()}catch{if(active===seq){bytes=null;sha='';$('hash').textContent='';msg('Choose a static, opaque RGB/RGBA PNG exactly 1344 × 768, at most 12 MiB.');reset()}}});form.addEventListener('submit',async e=>{e.preventDefault();if(submit.disabled||!bytes||busy)return;busy=true;ready();const body={context:form.dataset.context,png_base64:dataURL,png_sha256:sha,provenance:{provider:$('provider').value,model:$('model').value,generation_id:$('generation-id').value,reference_conditioned:true,notes:$('notes').value},confirm:true};msg('Saving private candidate and verifying encrypted Drive readback…');try{const res=await fetch(form.dataset.endpoint,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':form.dataset.csrf},body:JSON.stringify(body)});if(!res.ok)throw Error();const d=await res.json();if(d.state!=='private_candidate_verified'||d.published!==false||d.qa_required!==true)throw Error();msg((d.already_verified?'Already verified: ':'Encrypted Drive candidate verified: ')+d.scene+' · '+d.done+'/'+d.total+' unique saved scenes. Not published; genuine visual QA required.');form.replaceChildren();if(d.done===d.total)$('qa').hidden=false}catch{msg('Upload outcome unconfirmed. Reload this exact scene before retrying with identical file and provenance.');form.querySelectorAll('input,textarea,button').forEach(el=>el.disabled=true)}});})();"""
+
+def review_page(info,csrf):
+    esc=lambda x:html.escape(str(x),quote=True)
+    identity=info['identity'];ch=identity['chapter'];v=identity['version'];spec=identity['scene'];name=spec['id'];base=f'/api/art/{ch}/{v}/alternate/{name}'
+    refs=[]
+    for ref,h in identity['references'].items():
+        url=base+'/reference/'+ref+'?context_sha256='+info['context']
+        refs.append(f'<figure><figcaption>{esc(ref)} · SHA-256 {esc(h)}</figcaption><img alt="Reference {esc(ref)}" src="{esc(url)}"><a download="{esc(ref)}.png" href="{esc(url)}">Download reference {esc(ref)} PNG</a></figure>')
+    nav=' '.join(f'<a href="/alternate-review/{ch}/{v}/scene-{i:03d}">Scene {i:03d}</a>' for i in range(1,info['total']+1))
+    full=info['done']==info['total'];qa='' if full else ' hidden'
+    saved=info['scene_saved'];form_hidden=' hidden' if saved else '';initial='Exact candidate checkpoint already recorded. No duplicate upload is needed.' if saved else ('Prior upload outcome pending. Use the identical original PNG and provenance to reconcile.' if info['upload_pending'] else 'No new candidate submitted.')
+    return f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Private alternate scene candidate</title><link rel="stylesheet" href="/alternate-review.css"><main><h1>Chapter {ch} · {esc(name)}</h1><p>Private exact grounded scene · {info['done']}/{info['total']} unique candidate images stored. A saved candidate is not published artwork.</p><nav>{nav}</nav><section><h2>Exact scene identity and cue evidence</h2><p>Context SHA-256: <code>{esc(info['context'])}</code></p><pre>{esc(json.dumps({'identity':identity,'evidence':info['evidence']},ensure_ascii=False,indent=2))}</pre></section><section><h2>Approved character references for this scene only</h2>{''.join(refs) if refs else '<p>This exact scene has no named character reference requirement.</p>'}</section><form id="candidate-form"{form_hidden} data-context="{esc(info['context'])}" data-csrf="{esc(csrf)}" data-endpoint="{esc(base+'/candidate')}"><h2>Save generated candidate PNG</h2><p>Use an actually generated scene image conditioned on the exact context and selected references. This is an encrypted checkpoint only, not a visual approval.</p><label>Generated PNG (1344 × 768)<input type="file" id="png" accept="image/png,.png" required></label><img id="preview" alt="Local candidate preview"><p>Local SHA-256: <code id="hash"></code></p><label>Actual generation provider<input id="provider" maxlength="80" required autocomplete="off"></label><label>Actual model or documented tool name<input id="model" maxlength="120" required autocomplete="off"></label><label>Actual generation identifier<input id="generation-id" maxlength="120" required autocomplete="off"></label><label>Provenance notes, references used and any framing or PNG conversion<textarea id="notes" maxlength="500" required rows="4"></textarea></label><label><input type="checkbox" id="confirmed" required> Confirm actual generated scene, exact grounding and selected references as applicable. I understand independent visual QA is still required before publication.</label><button id="submit" disabled>Save encrypted candidate and verify Drive</button></form><p id="status" role="status" aria-live="polite">{esc(initial)}</p><p id="qa"{qa}><a href="/review/{ch}/{v}">Open full visual QA review</a></p></main><script src="/alternate-review.js" defer></script></html>'''
+
 def install(app,reader):
     def guarded(fn,*args):
         try:return fn(*args)
         except (ArtError,ArchiveError,ValueError,KeyError,TypeError,OSError) as exc:raise HTTPException(409,'Alternate candidate held; no upload or approval assumed confirmed.') from None
+    @app.get('/alternate-review.js')
+    def javascript():return Response(JS,media_type='application/javascript')
+    @app.get('/alternate-review.css')
+    def stylesheet():return Response(CSS,media_type='text/css')
+    @app.get('/alternate-review/{chapter}/{version}/{scene}')
+    def page(chapter:int,version:str,scene:str,request:Request):
+        info=guarded(context,reader,chapter,version,scene)[-1]
+        return HTMLResponse(review_page(info,request.state.session['csrf']))
     @app.get('/api/art/{chapter}/{version}/alternate/{scene}/context')
     def selected(chapter:int,version:str,scene:str,request:Request):
         info=guarded(context,reader,chapter,version,scene)[-1]

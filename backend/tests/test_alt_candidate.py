@@ -55,6 +55,29 @@ class AlternateTests(TestVisualQA):
   same=self.client.post(self.alt+'scene-002/candidate',json=body,headers=self.headers);self.assertEqual(same.status_code,200,same.text);self.assertTrue(same.json()['already_verified'])
   newer=self.client.post(self.alt+'scene-001/candidate',json=self.payload(1,self.get_context(1)),headers=self.headers);self.assertEqual(newer.status_code,200,newer.text)
   row=self.q.ledger.read()[0]['art_jobs'][f'{C}:{V}'];self.assertEqual([r['start'] for r in row['candidate_batches']],[0,1]);self.assertEqual(row['state'],'review_required')
+ def test_private_html_page_and_downloadable_reference_no_leakage(self):
+  from html.parser import HTMLParser
+  page=f'/alternate-review/{C}/{V}/scene-001'
+  self.assertEqual(self.client.get(page).status_code,401);self.assertEqual(self.client.get('/alternate-review.js').status_code,401)
+  self.login_alt();r=self.client.get(page);self.assertEqual(r.status_code,200,r.text)
+  self.assertEqual(r.headers['cache-control'],'private, no-store')
+  class Collect(HTMLParser):
+   def __init__(self):super().__init__();self.images=[];self.links=[]
+   def handle_starttag(self,tag,attrs):
+    d=dict(attrs)
+    if tag=='img':self.images.append(d)
+    if tag=='a':self.links.append(d)
+  p=Collect();p.feed(r.text);ref=next(x for x in p.images if x.get('alt')=='Reference char_a')
+  self.assertEqual(self.client.get(ref['src']).status_code,200)
+  self.assertIn(ref['src'],[x['href'] for x in p.links if x.get('download')=='char_a.png'])
+  self.assertNotIn('fixture-plan',r.text);self.assertNotIn('fixture-index',r.text)
+  self.assertIn('type="file" id="png"',r.text)
+  self.assertEqual(self.client.get('/alternate-review.js').status_code,200)
+  self.assertEqual(self.client.get('/alternate-review.css').status_code,200)
+  self.assertEqual(self.client.get('/visual-review.js').status_code,200)
+  self.assertEqual(self.client.get('/visual-review.css').status_code,200)
+  self.assertEqual(self.client.get(f'/alternate-review/{C}/{V}/scene-999').status_code,409)
+  self.archive.focus=310;self.assertEqual(self.client.get(page).status_code,409)
  def test_alternate_upload_uncertain_reuses_exact_object(self):
   from unittest.mock import patch
   self.login_alt();ctx=self.get_context(1);body=self.payload(1,ctx)
