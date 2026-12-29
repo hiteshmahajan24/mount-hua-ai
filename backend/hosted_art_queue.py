@@ -119,6 +119,8 @@ class ArtQueue:
         if row.get('planner_retry_authorized') is True:result['planner_retry_authorized']=True
         if row.get('planner_revision_authorized'):result['planner_revision_authorized']=True
         if row.get('planner_revision_attempt_count'):result['planner_revision_attempt_count']=int(row['planner_revision_attempt_count'])
+        if row.get('planner_503_continuation_authorized'):result['planner_503_continuation_authorized']=True
+        if row.get('planner_503_continuation_count'):result['planner_503_continuation_count']=int(row['planner_503_continuation_count'])
         return result
     def pending(self):
         doc=self.ledger.read()[0]
@@ -183,6 +185,25 @@ class ArtQueue:
             row['planner_revision_history']={'legacy_attempt_count':count,'legacy_failure':code,'legacy_finished_at':stamp,'new_protocol':protocol,'authorized_at':self.clock()}
             row.update(planner_revision_authorized=protocol,planner_revision_attempt_count=0,updated=self.clock());return True,{'state':'revision_rearmed','chapter':ch,'attempt_count':count}
         return self.ledger.mutate(op)
+    def rearm_planner_503_continuation(self,ch,version,*,provider_ready=False,plan_absent_verified=False,protocol=None):
+        """One explicit continuation after a formal 503 on consumed v2; never a blind retry."""
+        from hosted_visual_planner import PLANNER_PROTOCOL_REVISION
+        if provider_ready is not True or plan_absent_verified is not True or protocol!=PLANNER_PROTOCOL_REVISION:return {'state':'held','reason':'continuation_not_confirmed'}
+        if self.already_approved(ch,version):return {'state':'held','reason':'already_approved'}
+        current=self.store.catalog()['chapters'].get(str(ch),{})
+        if current.get('version')!=version:return {'state':'held','reason':'audio_version_changed'}
+        def op(doc):
+            row=_jobs(doc).get(_key(ch,version,explicit=True))
+            if not row or row.get('state')!='queued' or row.get('done')!=0 or not self.eligible(row) or row.get('phase')=='planning_visual_evidence' or row.get('planner_retry_authorized') or row.get('planner_revision_authorized') or row.get('planner_503_continuation_authorized') or row.get('planner_503_continuation_count',0) or row.get('planner_503_continuation_history'):return False,{'state':'held','reason':'not_rearmable'}
+            history=row.get('planner_revision_history',{});count=int(row.get('planner_attempt_count',0));stamp=row.get('planner_attempt_finished_at')
+            if count!=3 or row.get('planner_revision_attempt_count')!=1 or row.get('planner_protocol_revision')!=protocol or history.get('legacy_attempt_count')!=2 or history.get('new_protocol')!=protocol or row.get('visual_input_error')!='planner_provider_503' or type(stamp) not in (int,float) or stamp<=0:return False,{'state':'held','reason':'not_rearmable'}
+            if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,{'state':'held','reason':'shared_worker_active'}
+            earliest=max(float(stamp)+PLANNER_REARM_COOLDOWN,float(doc.get('visual_planner_next_allowed',0)))
+            if self.clock()<earliest:return False,{'state':'held','reason':'cooldown','cooldown_until':earliest}
+            row['planner_503_continuation_history']={'previous_attempt_count':count,'previous_failure':'planner_provider_503','previous_finished_at':stamp,'protocol':protocol,'authorized_at':self.clock()}
+            row.update(planner_503_continuation_authorized=protocol,planner_503_continuation_count=0,updated=self.clock())
+            return True,{'state':'continuation_rearmed','chapter':ch,'attempt_count':count}
+        return self.ledger.mutate(op)
     def planner_cooldown(self):return self.clock()<float(self.ledger.read()[0].get("visual_planner_next_allowed",0))
     def reserve_planner(self,row):
         # CAS one initial attempt plus at most one owner-approved rearm. No elapsed-only retries.
@@ -192,11 +213,16 @@ class ArtQueue:
             count=int(old.get('planner_attempt_count',1 if old.get('planner_attempted') else 0))
             from hosted_visual_planner import PLANNER_PROTOCOL_REVISION
             revision_grant=count==2 and old.get('planner_revision_authorized')==PLANNER_PROTOCOL_REVISION and old.get('planner_revision_attempt_count',0)==0
-            if not revision_grant and (count>=2 or (count and not (old.get('planner_retry_authorized') is True and old.get('planner_rearm_reason') in PLANNER_REARM_CODES))):return False,False
+            continuation=old.get('planner_503_continuation_history',{})
+            continuation_grant=count==3 and old.get('planner_503_continuation_authorized')==PLANNER_PROTOCOL_REVISION and old.get('planner_503_continuation_count',0)==0 and old.get('planner_revision_attempt_count')==1 and old.get('planner_protocol_revision')==PLANNER_PROTOCOL_REVISION and continuation.get('previous_attempt_count')==3 and continuation.get('previous_failure')=='planner_provider_503' and continuation.get('protocol')==PLANNER_PROTOCOL_REVISION
+            if not revision_grant and not continuation_grant and (count>=2 or (count and not (old.get('planner_retry_authorized') is True and old.get('planner_rearm_reason') in PLANNER_REARM_CODES))):return False,False
             if self.clock()<float(doc.get('visual_planner_next_allowed',0)):return False,False
+            if continuation_grant and self.clock()<float(continuation.get('previous_finished_at',self.clock()))+PLANNER_REARM_COOLDOWN:return False,False
             old.update(planner_attempted=True,planner_attempt_count=count+1,planner_protocol_revision=PLANNER_PROTOCOL_REVISION,planner_attempt_started_at=self.clock(),phase='planning_visual_evidence',visual_input_error='planner_attempt_reserved',updated=self.clock())
             if revision_grant:
                 old['planner_revision_attempt_count']=1;old['planner_protocol_revision']=PLANNER_PROTOCOL_REVISION;old.pop('planner_revision_authorized',None)
+            if continuation_grant:
+                old['planner_503_continuation_count']=1;old.pop('planner_503_continuation_authorized',None)
             old.pop('planner_retry_authorized',None);old.pop('planner_rearm_reason',None);old.pop('planner_attempt_finished_at',None)
             return True,True
         return self.ledger.mutate(op)

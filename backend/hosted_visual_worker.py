@@ -122,7 +122,7 @@ class ApprovedInputs:
         oid=index.get('plans',{}).get(f"{row['chapter']}:{row['version']}")
         if not oid:
             from hosted_visual_planner import PLANNER_PROTOCOL_REVISION
-            if row.get('planner_attempted') and row.get('planner_retry_authorized') is not True and row.get('planner_revision_authorized')!=PLANNER_PROTOCOL_REVISION:
+            if row.get('planner_attempted') and row.get('planner_retry_authorized') is not True and row.get('planner_revision_authorized')!=PLANNER_PROTOCOL_REVISION and row.get('planner_503_continuation_authorized')!=PLANNER_PROTOCOL_REVISION:
                 raise InputsNotReady('planner_attempt_reserved' if row.get('phase')=='planning_visual_evidence' else 'planner_attempt_already_used')
             if self.planner is None:raise InputsNotReady('planner_unavailable')
             if not any(v.get('approved') is True and v.get('original') is True for v in index['refs'].values()):raise InputsNotReady('visual_references_unapproved')
