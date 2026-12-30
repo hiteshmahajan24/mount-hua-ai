@@ -55,7 +55,7 @@ def grant(reader,ch,v,body):
     ident=uuid.uuid4().hex;stamp=time.time();members={}
     for x in prepared:
         n=x['scene'];file=x['body'];native=x['native'];review=x['review'];prior=x['original']
-        queued={'mode':MODE,'batch':ident,'scene':n,'attempt':1,'candidate':x['candidate_fp'],'full_candidate':full,'image_sha256':review['image_sha256'],'review_sha256':digest(canonical(review)),'registry_sha256':native['registry_sha256'],'reference_hashes':copy.deepcopy(REFS),'prior_candidate_receipt_sha256':digest(canonical(prior)),'queued_at':stamp,'replacement_png_sha256':file['png_sha256'],'replacement_visual_sha256':x['visual_sha256'],'provenance_sha256':digest(canonical(file['provenance'])),'context':file['context']}
+        queued={'mode':MODE,'batch':ident,'scene':n,'attempt':1,'candidate':x['candidate_fp'],'full_candidate':full,'image_sha256':review['image_sha256'],'review_sha256':digest(canonical(review)),'registry_sha256':native['registry_sha256'],'reference_hashes':copy.deepcopy(native['reference_hashes']),'prior_candidate_receipt_sha256':digest(canonical(prior)),'queued_at':stamp,'replacement_png_sha256':file['png_sha256'],'replacement_visual_sha256':x['visual_sha256'],'provenance_sha256':digest(canonical(file['provenance'])),'context':file['context']}
         members[n]={'queue':queued,'queue_sha256':digest(canonical(queued)),'cf_proof':native}
     wave={'batch':ident,'chapter':ch,'version':v,'member_order':[x['scene'] for x in prepared],'members':members,'completed':{},'state':'admitted','at':stamp,'preserved_gpu_hold':gpu_hold(doc),'archive_fp':archive_fp}
     def op(d):
@@ -74,7 +74,7 @@ def grant(reader,ch,v,body):
 
 def stage_for(wave,scene):
     m=wave['members'][scene]
-    return {'kind':MODE,'batch':wave['batch'],'chapter':wave['chapter'],'version':wave['version'],'scene':scene,'attempt':1,'queue_sha256':m['queue_sha256'],'cf_proof':m['cf_proof'],'reference_hashes':copy.deepcopy(REFS),'preserved_gpu_hold':wave['preserved_gpu_hold']}
+    return {'kind':MODE,'batch':wave['batch'],'chapter':wave['chapter'],'version':wave['version'],'scene':scene,'attempt':1,'queue_sha256':m['queue_sha256'],'cf_proof':m['cf_proof'],'reference_hashes':copy.deepcopy(m['cf_proof']['reference_hashes']),'preserved_gpu_hold':wave['preserved_gpu_hold']}
 
 def allowed(doc,ch,v,row,scene,run=None):
     if run is not None or os.getenv(FLAG)!='1':return False
