@@ -91,7 +91,7 @@ def pilot_gate(doc,e,row,specs,scene,revision):
     if not approvals or pilot.get('approval_proof') is not None and pilot['approval_proof']!=approvals:held('cf_quality_v2_pilot_qa_required')
     return {**pilot,'approval_proof':approvals}
 
-def reserve(reader,ch,v,scene,body,*,clock=time.time,meter_post=None,_simple=False):
+def reserve(reader,ch,v,scene,body,*,clock=time.time,meter_post=None,_simple=False,_simple_view=False):
     keys={'confirm','correction_reviewed','candidate','image_sha256','review_sha256','defect','correction'}
     if not isinstance(body,dict) or set(body)!=keys or body['confirm'] is not True or body['correction_reviewed'] is not True or not isinstance(body['defect'],str) or body['defect'] not in cf.REPAIR_DEFECTS or not isinstance(body['correction'],str) or not 12<=len(body['correction'].strip())<=400 or any(ord(c)<32 for c in body['correction']) or any(not isinstance(body[k],str) or not re.fullmatch('[0-9a-f]{64}',body[k]) for k in ('candidate','image_sha256','review_sha256')):held('cf_quality_repair_confirmation_required')
     cfg=cf.Config.from_env(clock());cache=AlternateContextCache();prepared=context(reader,ch,v,scene,cache=cache);q,w,row,center,specs,timings,refs,info=prepared
@@ -108,19 +108,29 @@ def reserve(reader,ch,v,scene,body,*,clock=time.time,meter_post=None,_simple=Fal
         crop=cf.select_crops(specs[pos],cfg)
     else:
         profile=u['forward_chain']['policy']['crop_profile'];crop={name:profile[name] for name in e['scene_selection'][scene]}
-    parts=cf.reference_inputs(specs[pos],refs,crop);revision=cf.selected_prompt_revision();simple=None
-    if _simple:
+    original_parts=cf.reference_inputs(specs[pos],refs,crop);parts=original_parts;revision=cf.selected_prompt_revision();simple=None;simple_view=None
+    if _simple and _simple_view:held()
+    if _simple_view:
+        from hosted_cf_simple_view_diagnostic import gate
+        from hosted_cf_simple_view import REVISION,single_views,fields
+        if revision!=cf.PROMPT_REVISION_V2:held('cf_simple_view_diagnostic_held')
+        simple_view=gate(d,e,row,specs,w,scene,body);pilot=None;revision=REVISION
+        parts=single_views(specs[pos],refs);data=fields(specs[pos],parts,info['evidence'])
+    elif _simple:
         from hosted_cf_simple_pilot import simple_gate
         if revision!=cf.PROMPT_REVISION_V2:held('cf_simple_pilot_held')
         simple=simple_gate(d,e,row,specs,w,scene,body);pilot=None
-    else:pilot=pilot_gate(d,e,row,specs,scene,revision)
-    data=cf.fields(specs[pos],parts,info['evidence'],revision=revision);charge=cf.reserve_neurons(parts)
+        data=cf.fields(specs[pos],parts,info['evidence'],revision=revision)
+    else:
+        pilot=pilot_gate(d,e,row,specs,scene,revision)
+        data=cf.fields(specs[pos],parts,info['evidence'],revision=revision)
+    charge=cf.reserve_neurons(parts)
     matching=[a for a in u['attempts'].values() if a.get('epoch')==e['id'] and a.get('scene')==scene]
-    if len(matching)!=1 or matching[0].get('status')!='complete' or matching[0].get('model')!=cf.MODEL or matching[0].get('references')!=cf.reference_receipt(parts) or matching[0].get('provider_media',{}).get('converted_png_sha256')!=prior.get('original_png_sha256') or prior.get('origin',{}).get('generation_id')!='client-'+matching[0]['run']:held('cf_quality_repair_identity_invalid')
+    if len(matching)!=1 or matching[0].get('status')!='complete' or matching[0].get('model')!=cf.MODEL or matching[0].get('references')!=cf.reference_receipt(original_parts) or matching[0].get('provider_media',{}).get('converted_png_sha256')!=prior.get('original_png_sha256') or prior.get('origin',{}).get('generation_id')!='client-'+matching[0]['run']:held('cf_quality_repair_identity_invalid')
     correction=body['correction'].strip();directive=f"ISOLATED REVIEWED VISUAL CORRECTION ({body['defect']}): {correction}\nActual review finding: {old['note']}. Preserve exact source-grounded events, cast, setting, time, costume and style. Correct only the defect; no new story event, duplicate character or changed source identity."
     # V2 leads with the reviewed correction rather than burying it after a
     # long generic prompt. V1 stays byte-identical for prior/disabled policy.
-    data['prompt']=directive+'\n'+data['prompt'] if revision==cf.PROMPT_REVISION_V2 else data['prompt']+'\n'+directive
+    data['prompt']=directive+'\n'+data['prompt'] if revision==cf.PROMPT_REVISION_V2 or simple_view is not None else data['prompt']+'\n'+directive
     if len(data['prompt'])>8000:held()
     covered=cf.covered_receipts(u,today);proofs=u['analytics_reconciliations'][today];snap=cf.account_usage_snapshot(cfg,clock=clock,post=meter_post);proof=_proof(snap,covered,u,cfg)
     if snap['neurons_micro']<proofs[-1]['neurons_micro'] or snap['count']>proofs[-1]['count'] and snap['neurons_micro']<=proofs[-1]['neurons_micro'] or (snap['neurons_micro']+999999)//1000000+charge>cfg.budget:held('cf_quality_repair_meter_held')
@@ -128,10 +138,15 @@ def reserve(reader,ch,v,scene,body,*,clock=time.time,meter_post=None,_simple=Fal
     stage={'kind':MODE,'chapter':ch,'version':v,'scene':scene,'run':run,'identity':identity,'epoch':e['id']}
     rec={**stage,'status':'reserved','day':today,'neurons':charge,'art_revision':row['art_revision'],'model':cf.MODEL,'references':cf.reference_receipt(parts),'prompt_sha256':ph,'prompt_revision':revision,'seed':specs[pos]['seed'],'at':clock(),'credential_fingerprint':cf.credential_fingerprint(q,cfg),'repair_attempt':1,'rejected_image_sha256':body['image_sha256'],'rejected_review_sha256':body['review_sha256'],'prior_receipt_sha256':digest(canonical(prior)),'defect':body['defect'],'correction_sha256':digest(correction.encode())}
     if simple is not None:rec.update(simple_pilot_mode=simple['mode'],simple_target_sha256=digest(canonical(simple['targets'][scene])))
+    if simple_view is not None:rec.update(simple_view_mode=simple_view['mode'],simple_view_target_sha256=digest(canonical(simple_view['targets'][scene])),original_conditioning_sha256=digest(canonical(cf.reference_receipt(original_parts))))
     def op(x):
         live=x['cloudflare_image_usage'];current=x['art_jobs'][f'{ch}:{v}']
         if not base_scope(reader,q,x,cfg,e,clock()) or not _settled(live,today) or current!=row or not inputs_equal(w,e,info,timings) or not archive_equal(reader,e,cache) or cf.covered_receipts(live,today)!=covered or live['analytics_reconciliations'][today]!=proofs or identity in live['attempts'] or len(proofs)>=120:held()
-        if simple is not None:
+        if simple_view is not None:
+            if gate(x,e,current,specs,w,scene,body,read_images=False)!=simple_view:held('cf_simple_view_diagnostic_held')
+            exact=copy.deepcopy(simple_view);exact['admitted'][scene]={'identity':identity,'run':run,'review_sha256':body['review_sha256'],'references':copy.deepcopy(rec['references'])}
+            live.setdefault('simple_view_diagnostics',{})[e['id']]=exact
+        elif simple is not None:
             if simple_gate(x,e,current,specs,w,scene,body,read_images=False)!=simple:held('cf_simple_pilot_held')
             exact=copy.deepcopy(simple);exact['admitted'][scene]={'identity':identity,'run':run,'review_sha256':body['review_sha256']}
             live.setdefault('simple_quality_pilots',{})[e['id']]=exact
@@ -147,7 +162,7 @@ def reserve(reader,ch,v,scene,body,*,clock=time.time,meter_post=None,_simple=Fal
         x['forward_plan_stage']=copy.deepcopy(stage);live['days'][today]+=charge;live['attempts'][identity]=copy.deepcopy(rec);live['active']=run
         return True,True
     if not q.ledger.mutate(op):held()
-    return {'reader':reader,'q':q,'w':w,'config':cfg,'epoch':e,'stage':stage,'ch':ch,'v':v,'scene':scene,'run':run,'identity':identity,'repair_attempt':1,'info':info,'timings':timings,'context_cache':cache,'parts':parts,'data':data,'prompt_revision':revision,'charge':charge,'parallel':False,'simple':simple,'simple_specs':specs}
+    return {'reader':reader,'q':q,'w':w,'config':cfg,'epoch':e,'stage':stage,'ch':ch,'v':v,'scene':scene,'run':run,'identity':identity,'repair_attempt':1,'info':info,'timings':timings,'context_cache':cache,'parts':parts,'data':data,'prompt_revision':revision,'charge':charge,'parallel':False,'simple':simple,'simple_specs':specs,'simple_view':simple_view}
 
 def finish(res,state,code=None,media=None,*,clock=time.time):
     def op(d):
@@ -168,6 +183,9 @@ def execute(res,*,clock=time.time,post=None):
     from hosted_alt_candidate import upload
     q=res['q'];media=None;dispatched=False
     def simple_current(doc,row):
+        if res.get('simple_view') is not None:
+            from hosted_cf_simple_view_diagnostic import current
+            return current(doc,res['epoch'],row,res['simple_specs'],res['w'],res['simple_view'],res['scene'],res['identity'],res['run'])
         if res.get('simple') is None:return True
         from hosted_cf_simple_pilot import current
         return current(doc,res['epoch'],row,res['simple_specs'],res['w'],res['simple'],res['scene'],res['identity'],res['run'])
@@ -184,6 +202,8 @@ def execute(res,*,clock=time.time,post=None):
         dispatched=True
         png,media=cf.request(res['config'],res['data'],res['parts'],post=post)
         origin={'provider':'Cloudflare Workers AI','model':cf.MODEL,'generation_id':'client-'+res['run'],'reference_conditioned':True,'notes':'One exact QA correction; prompt revision '+res['prompt_revision']+'. Provider original SHA '+media['original_provider_image_sha256']+'; prompt SHA '+digest(res['data']['prompt'].encode())+'.'}
+        if res.get('simple_view') is not None:
+            origin['notes']+=' Exact neutral-view crop SHA(s): '+', '.join(p['id']+':'+p['sha256'] for p in res['parts'])+'.'
         result=upload(res['reader'],res['ch'],res['v'],res['scene'],{'context':res['info']['context'],'png_base64':base64.b64encode(png).decode(),'png_sha256':digest(png),'provenance':origin,'confirm':True},cloudflare_run=res['run'],context_cache=res['context_cache'])
         if result.get('qa_required') is not True or result.get('published') is not False:held('cf_quality_repair_storage_uncertain')
     except Exception as exc:

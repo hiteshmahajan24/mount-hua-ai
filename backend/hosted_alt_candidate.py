@@ -500,6 +500,32 @@ def install(app,reader):
         except (ArtError,ArchiveError,ValueError,KeyError,TypeError,OSError):raise HTTPException(409,'cf_simple_pilot_held') from None
         background_tasks.add_task(execute,reserved)
         return {'state':'simple_correction_authorized','scene':scene,'attempt':1,'qa_required':True,'published':False,'bulk_unlocked':False}
+    @app.get('/repair-cloudflare-simple-v3/{chapter}/{version}/{scene}')
+    def cf_simple_view_page(chapter:int,version:str,scene:str,request:Request):
+        from hosted_cf_simple_view_diagnostic import enabled
+        if not enabled(chapter,version,scene):raise HTTPException(404)
+        info=guarded(context,reader,chapter,version,scene)[-1];csrf=html.escape(request.state.session['csrf'],quote=True);api=f'/api/art/{chapter}/{version}/alternate/{scene}/repair-cloudflare-simple-v3'
+        return HTMLResponse(f'<html><meta charset="utf-8"><title>Private V3 simple-view diagnostic</title><link rel="stylesheet" href="/visual-review.css"><body><h1>Exact one-shot V3 simple-view diagnostic {html.escape(scene)}</h1><p>Only scene 006 first. Scene 012 is held until exact fresh 006 approval. This uses a single reviewed neutral identity view per actor, not the whole contact sheet. Old failed V2 and 005 receipts remain unchanged; no bulk grant.</p><form id="simple-view" data-endpoint="{api}" data-csrf="{csrf}"><input id="simple-view-file" type="file" accept=".json,application/json"><label><input id="simple-view-confirm" type="checkbox">I confirm this exact current original reject and one separately scoped V3 diagnostic request only.</label><button id="simple-view-submit" disabled>Authorize one exact V3 diagnostic</button></form><pre id="simple-view-status" role="status"></pre></body><script src="/simple-view-diagnostic.js" defer></script></html>')
+    @app.get('/simple-view-diagnostic.js')
+    def cf_simple_view_js():
+        return Response(r'''(()=>{'use strict';const $=id=>document.getElementById(id),f=$('simple-view'),file=$('simple-view-file'),check=$('simple-view-confirm'),go=$('simple-view-submit'),out=$('simple-view-status');function update(){go.disabled=!file.files[0]||!check.checked}file.onchange=check.onchange=update;f.onsubmit=async e=>{e.preventDefault();if(go.disabled)return;go.disabled=true;file.disabled=check.disabled=true;try{if(file.files[0].size>8192)throw Error();const d=JSON.parse(await file.files[0].text());if(d.confirm!==true||d.diagnostic_only!==true||!d.attestation)throw Error();const r=await fetch(f.dataset.endpoint,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':f.dataset.csrf},body:JSON.stringify(d)});out.textContent=JSON.stringify(await r.json(),null,2);if(r.ok)out.textContent+=' Wait for exact stored candidate and independent QA.';else out.textContent+=' Held. Verify actual readback before any further action.'}catch{out.textContent='Outcome unconfirmed or invalid; do not repeat blindly.'}}})();''',media_type='application/javascript')
+    @app.post('/api/art/{chapter}/{version}/alternate/{scene}/repair-cloudflare-simple-v3',status_code=202)
+    async def cf_simple_view_correction(chapter:int,version:str,scene:str,request:Request,background_tasks:BackgroundTasks):
+        from hosted_cf_simple_view_diagnostic import enabled
+        from hosted_cf_quality_repair import reserve,execute
+        from hosted_cloudflare_image import Held
+        raw=bytearray()
+        async for part in request.stream():
+            raw.extend(part)
+            if len(raw)>8192:raise HTTPException(413)
+        try:body=json.loads(raw)
+        except (ValueError,UnicodeError):raise HTTPException(400) from None
+        if not enabled(chapter,version,scene) or not isinstance(body,dict) or set(body)!={'confirm','diagnostic_only','attestation'} or body['confirm'] is not True or body['diagnostic_only'] is not True:raise HTTPException(409,'cf_simple_view_diagnostic_held')
+        try:reserved=await run_in_threadpool(reserve,reader,chapter,version,scene,body['attestation'],_simple_view=True)
+        except Held as exc:raise HTTPException(409,exc.code) from None
+        except (ArtError,ArchiveError,ValueError,KeyError,TypeError,OSError):raise HTTPException(409,'cf_simple_view_diagnostic_held') from None
+        background_tasks.add_task(execute,reserved)
+        return {'state':'simple_view_diagnostic_authorized','scene':scene,'attempt':1,'qa_required':True,'published':False,'bulk_unlocked':False}
     @app.post('/api/art/{chapter}/{version}/alternate/{scene}/repair-cloudflare',status_code=202)
     async def cloudflare_repair(chapter:int,version:str,scene:str,request:Request,background_tasks:BackgroundTasks):
         from hosted_cloudflare_image import reserve_repair,execute_repair,Held
