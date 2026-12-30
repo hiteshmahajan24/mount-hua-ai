@@ -600,6 +600,11 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
     def catalog(request:Request):
         rows=reader.catalog()['chapters'];progress=reader.store.progress()
         return {'chapters':[{'chapter':int(ch),**{k:row[k] for k in ('title','version','duration','source_text_authorized')}} for ch,row in sorted(rows.items(),key=lambda k:int(k[0]))],'progress':progress,'csrf':request.state.session['csrf']}
+    @app.get('/api/audio-job/{chapter}/{job}/allocation-reconciliation')
+    def colab_allocation_reconciliation(chapter:int,job:str):
+        from hosted_colab_reconciliation import exact_failed_job_reconciliation
+        try:return exact_failed_job_reconciliation(reader,chapter,job)
+        except (ArchiveError,ValueError,TypeError,KeyError,AttributeError):raise HTTPException(409,'Exact held allocation evidence unavailable') from None
     @app.get('/api/audio-job/{chapter}/{job}/diagnostics')
     def audio_job_diagnostics(chapter:int,job:str):
         try:return exact_audio_job_diagnostics(reader,chapter,job)
