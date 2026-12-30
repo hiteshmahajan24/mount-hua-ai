@@ -21,6 +21,16 @@ MAX_DAILY_NEURONS=10000
 MAX_RESPONSE=17*1024*1024
 W,H=1344,768
 PROMPT_REVISION='grounded-manhwa-v1'
+PROMPT_REVISION_V2='grounded-distinct-cast-v2'
+PROMPT_V2_FLAG='MOUNT_HUA_CF_PROMPT_V2_ENABLED'
+# Anchors are tied to the exact owner-approved original bytes, never guessed
+# from the character name or a provider-generated face. Scene-specific wardrobe,
+# wounds, expression and weapon state still belong to the reviewed scene.
+V2_IDENTITY_ANCHORS={
+    ('chung_myung','73ebe59fc629c66107297407c816dd785bede87d99d4fee1fb92014238b85bd5'):'Dark high ponytail, red eyes when readable, black/crimson martial robe; exact distinct face.',
+    ('lee_song_baek','0a6fc98c44737dbd21ffa3d99080e82db9126ab8293078575373aae857f26c25'):'Indigo eyes, swept dark hair, silver-blue lozenge bun ornament, exactly two flat white hair ribbons attached behind it, ivory/navy robe; hair ties, not scarf/bandage.',
+}
+V2_EXACT_DRAFT_PREFIX='Original high quality Korean martial arts comic illustration, cinematic widescreen 16:9, crisp expressive 2D colored linework, restrained refined cel shadows, painterly depth, coherent muted colors, realistic period clothing and anatomy. Match each actual approved original character sheet exactly for face, hairstyle, costume, body proportions and insignia only within its assigned region; never borrow another identity. Unknown people remain anonymous silhouettes, cropped backs or blurred crowd. '
 MAX_PARALLEL=3  # Only explicitly granted new batches. Legacy grants remain serial.
 
 class Held(ArtError):
@@ -134,7 +144,7 @@ def reserve_neurons(parts):
         return math.ceil(max(mb,tiles,catalog_neurons))
     return cost(W,H,True)+sum(cost(*p['size'],False) for p in parts)
 
-def fields(spec,parts,evidence):
+def _fields_v1(spec,parts,evidence):
     prompt=spec['prompt'];negative=spec['negative'];seed=spec['seed']
     if not isinstance(prompt,str) or not isinstance(negative,str) or type(seed) is not int or not 0<=seed<=2**32-1:raise Held('cf_scene_invalid')
     # Exact validated plan-derived semantic state. No raw story text, dialogue,
@@ -156,6 +166,62 @@ def fields(spec,parts,evidence):
     assembled=f"{lock}\nGROUNDED SCENE: {json.dumps(state,ensure_ascii=False,separators=(',',':'))}\nEXACT APPROVED VISUAL PROMPT: {prompt}\n" + ' '.join(placement) + f"\nAvoid: {negative}"
     if len(assembled)>7000:raise Held('cf_scene_invalid')
     return {'prompt':assembled,'width':str(W),'height':str(H),'seed':str(seed)}
+
+def selected_prompt_revision():
+    return PROMPT_REVISION_V2 if os.getenv(PROMPT_V2_FLAG)=='1' else PROMPT_REVISION
+
+def _natural_region(region):
+    if not isinstance(region,list) or len(region)!=4 or any(type(x) not in (int,float) or not math.isfinite(x) for x in region):raise Held('cf_reference_coverage_invalid')
+    l,t,r,b=region
+    if not 0<=l<r<=1 or not 0<=t<b<=1:raise Held('cf_reference_coverage_invalid')
+    x=(l+r)/2;y=(t+b)/2;h='screen-left' if x<.4 else 'screen-right' if x>.6 else 'screen-center'
+    vertical='upper' if y<.36 else 'lower' if y>.64 else 'middle'
+    return f'{h}, {vertical} frame (exact normalized bounds {l:.3f},{t:.3f},{r:.3f},{b:.3f})'
+
+def fields(spec,parts,evidence,*,revision=PROMPT_REVISION):
+    # Legacy grants retain their exact original prompt. V2 is explicit and
+    # never rewrites source cues, scene identities or previous requests.
+    legacy=_fields_v1(spec,parts,evidence)
+    if revision==PROMPT_REVISION:return legacy
+    if revision!=PROMPT_REVISION_V2:raise Held('cf_prompt_revision_invalid')
+    state=evidence[0]['semantic'];chars=spec['characters'];ids=[c['id'] for c in chars]
+    if len(ids)!=len(set(ids)) or len(parts)>4:raise Held('cf_reference_coverage_invalid')
+    mapping={name:{'sheet':None,'face':None} for name in ids};originals=set()
+    h64=lambda x:isinstance(x,str) and bool(re.fullmatch('[0-9a-f]{64}',x))
+    for i,p in enumerate(parts):
+        if not isinstance(p,dict) or p.get('id') not in mapping or p.get('kind') not in ('full_sheet','face_crop') or not h64(p.get('original')) or not h64(p.get('sha256')) or not isinstance(p.get('bytes'),bytes) or digest(p['bytes'])!=p['sha256']:raise Held('cf_reference_coverage_invalid')
+        c=next(x for x in chars if x['id']==p['id'])
+        if p.get('region')!=c['region']:raise Held('cf_reference_coverage_invalid')
+        slot='sheet' if p['kind']=='full_sheet' else 'face'
+        if mapping[p['id']][slot] is not None:raise Held('cf_reference_coverage_invalid')
+        mapping[p['id']][slot]=(i,p)
+    roles=[]
+    for j,c in enumerate(chars):
+        name=c['id'];m=mapping[name];sheet=m['sheet'];face=m['face']
+        if not sheet or sheet[1]['original'] in originals or face and face[1]['original']!=sheet[1]['original']:raise Held('cf_reference_coverage_invalid')
+        originals.add(sheet[1]['original']);i,p=sheet;label=name.replace('_',' ').replace('-',' ').title()
+        if name=='lee_song_baek':label='Lee Song-Baek'
+        if name=='jin_geum_ryong':label='Jin Geum-Ryong'
+        line=f'Actor {chr(65+j)} = {label} ({name}), image {i} / input_image_{i}: ONE identity, {_natural_region(c["region"])}. Use only this sheet for this actor’s face, hair and costume.'
+        if face:line+=f' Image {face[0]} / input_image_{face[0]} is a close-up of this SAME actor {chr(65+j)}'+'; facial detail only, no extra body or copied pose.'
+        anchor=V2_IDENTITY_ANCHORS.get((name,p['original']))
+        if anchor:line+=' '+anchor
+        roles.append(line)
+    # Only remove the exact repeated boilerplate from the reviewed 298 draft.
+    # Keep every approved scene-specific word, including hair/weapon/bandage
+    # continuity; there is no summarizer or arbitrary truncation.
+    exact=spec['prompt']
+    if exact.startswith(V2_EXACT_DRAFT_PREFIX):exact=exact[len(V2_EXACT_DRAFT_PREFIX):]
+    cardinality=(f'Exactly {len(ids)} distinct named actors, each present once in the frame: '+', '.join(c['id'] for c in chars)+'.' if ids else 'Zero named actors in this scene; anonymous background figures only if specified by the approved scene.')
+    intro=f'One coherent 16:9 illustrated scene. {cardinality} Source moment: {state["action"]}; setting: {state["location"]}; time/memory: {state["memory"]}; emotion: {state["emotion"]}.'
+    action='EXACT ACTION, CAMERA AND CONTINUITY: '+exact
+    separation='One body per actor, each distinct face/hair/costume; sheets and crops are identity guides, not layout. Separate silhouettes with source-directed gaze and interaction. Scene-specific weapon, injury and costume states override the sheet.'
+    style='STYLE: original 2D Korean martial-arts manhwa, expressive ink, refined cel shadows, painterly depth, natural anatomy. One period-authentic camera frame; non-cast figures anonymous only as source specifies.'
+    assembled='\n'.join([intro,*roles,action,separation,style,'EXACT EXCLUSIONS / CONTINUITY: '+spec['negative']])
+    if len(assembled)>7000:raise Held('cf_scene_invalid')
+    # Official FLUX.2 Klein multipart permits only prompt, image slots, width,
+    # height, seed and optional guidance; retain the existing guidance default.
+    return {**legacy,'prompt':assembled}
 
 def normalize_provider_image(raw):
     if not isinstance(raw,bytes) or not 1<=len(raw)<=MAX_PNG:raise Held('cf_response_uncertain')
