@@ -126,6 +126,15 @@ def provenance(x):
     if not x['notes'].strip() or x['model'].strip().lower() in ('unknown','t4','pinned'):raise ArtError('Actual alternate model identifier required')
     return {k:v.strip() if isinstance(v,str) else v for k,v in x.items()}
 
+class NativeProvenanceInvalid(ArtError):
+    """Fixed pre-reservation validation category; never echo provenance."""
+
+def native_preflight_origin(origin):
+    try:
+        actual=provenance(origin)
+        if actual['provider']!='OpenAI ChatGPT' or actual['model']!='imagegen' or not re.fullmatch(r'(?:native-sha256:[0-9a-f]{64}|exec-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})',actual['generation_id']):raise ArtError('Invalid native provenance')
+    except (ArtError,KeyError,TypeError,ValueError):raise NativeProvenanceInvalid('native_provenance_invalid') from None
+
 def request_for(spec,ph,pos,origin,attempt):
     return {'source':MODE,'plan_hash':ph,'start':pos,'end':pos+1,'scene':spec,'origin':provenance(origin),'repair_attempt':attempt}
 
@@ -185,7 +194,7 @@ def cloudflare_intake_guard(doc,ch,v,row,scene,run):
         or attempt.get('art_revision')!=row.get('art_revision') or attempt.get('scene')!=scene or attempt.get('repair_attempt',0)!=row.get('repair_pending',{}).get(scene,0)):raise ArtError('Cloudflare exact candidate reservation unavailable')
     return attempt
 
-def upload(reader,ch,v,scene,body,*,cloudflare_run=None,context_cache=None):
+def upload(reader,ch,v,scene,body,*,cloudflare_run=None,context_cache=None,native_batch=None):
     if set(body)!={'context','png_base64','png_sha256','provenance','confirm'} or body['confirm'] is not True:raise ArtError('Exact owner alternate candidate upload required')
     q,w,row,center,specs,timings,refs,info=context(reader,ch,v,scene,cache=context_cache)
     if info['context']!=body['context']:raise ArtError('Stale scene context')
@@ -194,8 +203,13 @@ def upload(reader,ch,v,scene,body,*,cloudflare_run=None,context_cache=None):
     from hosted_cf_forward_chain import intake_allowed
     from hosted_cf_quality_repair import intake_allowed as quality_repair_allowed
     from hosted_native_fallback import allowed as native_allowed,validate_native_provenance,MODE as NATIVE_MODE
+    from hosted_native_intake_batch import upload_bound,MODE as BATCH_MODE,complete_member
+    if not upload_bound(durable,scene,body,native_batch):raise ArtError('Exact native batch file identity held')
     native=native_allowed(durable,ch,v,row,scene,cloudflare_run)
-    if native:validate_native_provenance(body['provenance'],info,durable['forward_plan_stage'])
+    if native:
+        native_preflight_origin(body['provenance'])
+        try:validate_native_provenance(body['provenance'],info,durable['forward_plan_stage'])
+        except (ArtError,KeyError,TypeError,ValueError):raise NativeProvenanceInvalid('native_provenance_invalid') from None
     if q.forward_priority_blocked(durable,row) and not (candidate_epoch_allowed(durable,ch,v,row,scene,cloudflare_run) or intake_allowed(durable,ch,v,row,scene,cloudflare_run) or quality_repair_allowed(durable,ch,v,row,scene,cloudflare_run) or native):raise ArtError('Chapter 296 has priority; staged plan grants no image work')
     cf=cloudflare_intake_guard(durable,ch,v,row,scene,cloudflare_run)
     if cf is not None and (not isinstance(body.get('provenance'),dict) or body['provenance'].get('provider')!='Cloudflare Workers AI' or body['provenance'].get('model')!=cf.get('model') or body['provenance'].get('generation_id')!='client-'+cloudflare_run):raise ArtError('Cloudflare candidate provenance mismatch')
@@ -231,6 +245,7 @@ def upload(reader,ch,v,scene,body,*,cloudflare_run=None,context_cache=None):
         old=doc.get('art_jobs',{}).get(f'{ch}:{v}')
         if reader.archive.center()!=center or reader.store.catalog()['chapters'].get(str(ch),{}).get('version')!=v or not old or any(old.get(k)!=row.get(k) for k in ('job','art_revision','cue_hash','state','done','candidate_plan_hash','candidate_upload','repair_pending')):raise ArtError('Intake revision changed')
         exact_native=native_allowed(doc,ch,v,old,scene,cloudflare_run)
+        if not upload_bound(doc,scene,body,native_batch):raise ArtError('Exact native batch file identity held')
         if native:
             if not exact_native or digest(canonical(w.inputs.read('visual-inputs-v1',w.inputs.index)))!=info['registry_sha256']:raise ArtError('Exact native fallback stage changed')
             validate_native_provenance(body['provenance'],info,doc['forward_plan_stage'])
@@ -251,6 +266,7 @@ def upload(reader,ch,v,scene,body,*,cloudflare_run=None,context_cache=None):
         if not old or old.get('candidate_upload')!=pending or reader.archive.center()!=center or old.get('art_revision')!=row['art_revision']:raise ArtError('Reserved upload changed')
         cloudflare_intake_guard(doc,ch,v,old,scene,cloudflare_run)
         exact_native=native_allowed(doc,ch,v,old,scene,cloudflare_run)
+        if not upload_bound(doc,scene,body,native_batch):raise ArtError('Exact native batch file identity held')
         if native and (not exact_native or digest(canonical(w.inputs.read('visual-inputs-v1',w.inputs.index)))!=info['registry_sha256']):raise ArtError('Exact native fallback stage changed')
         if attempt:
             if old.get('repair_pending',{}).get(scene)!=attempt:raise ArtError('Repair revision changed')
@@ -260,13 +276,45 @@ def upload(reader,ch,v,scene,body,*,cloudflare_run=None,context_cache=None):
             if any(e['start']==pos for e in entries):raise ArtError('Scene coverage changed')
             entries.append(r);entries.sort(key=lambda e:e['start']);old['done']=len(entries)
         old.pop('candidate_upload');old['updated']=time.time()
-        if exact_native:doc.pop('forward_plan_stage')
+        if exact_native:
+            if (doc.get('forward_plan_stage') or {}).get('kind')==BATCH_MODE:complete_member(doc,old,scene,r,h)
+            else:doc.pop('forward_plan_stage')
         if old['done']==old['total'] and not old.get('repair_pending'):old.update(state='review_required',phase='awaiting_visual_QA')
         return True,{'state':'private_candidate_verified','scene':scene,'done':old['done'],'total':old['total'],'image_sha256':h,'qa_required':True,'published':False}
     return q.ledger.mutate(complete)
 
+def native_upload_status(reader,ch,v,scene):
+    """Read only: authenticate exact staged or stored candidate identity.
+    A missing reserved object is uncertainty, never a retry authorization.
+    """
+    from hosted_native_fallback import allowed as native_allowed,MODE as NATIVE_MODE
+    from hosted_native_complex_fallback import MODE as COMPLEX_MODE
+    q,w,row,center,specs,timings,refs,info=context(reader,ch,v,scene,cache=AlternateContextCache())
+    with q.ledger.lock:doc=q.ledger.read()[0]
+    current=doc.get('art_jobs',{}).get(f'{ch}:{v}')
+    if current!=row or ch!=298 or reader.archive.center()!=center:raise ArtError('Exact native upload status unavailable')
+    base={'scene':scene,'context':info['context'],'repair_pending':info['repair_pending'],'upload_pending':info['upload_pending'],'scene_saved':info['scene_saved'],'provider_called':False,'mutation':False,'retry_authorized':False}
+    stage=doc.get('forward_plan_stage') or {}
+    if info['scene_saved'] and not info['repair_pending']:
+        from hosted_visual_qa import _partial_snapshot_prepared
+        _,_,_,fp,detail,_,_=_partial_snapshot_prepared(ch,v,scene,(q,w,row,center,specs,timings,refs,info))
+        return {**base,'state':'candidate_readback_verified','candidate':fp,'image_sha256':detail['image']['sha256'],'qa_required':True}
+    if stage.get('kind') not in (NATIVE_MODE,COMPLEX_MODE) or not native_allowed(doc,ch,v,row,scene):return {**base,'state':'held_stage_unverified'}
+    pending=row.get('candidate_upload')
+    if not pending:return {**base,'state':'staged_no_upload_reservation'}
+    if pending.get('scene')!=scene or pending.get('repair')!=info['repair_pending']:raise ArtError('Exact reserved native identity changed')
+    rec=pending['receipt'];pos=info['scene_index'];req=request_for(specs[pos],info['identity']['plan_hash'],pos,rec['origin'],pending['repair'])
+    if rec.get('start')!=pos or rec.get('end')!=pos+1 or rec.get('plan_hash')!=info['identity']['plan_hash'] or rec.get('repair_attempt')!=pending['repair'] or rec.get('request_hash')!=digest(canonical(req)):raise ArtError('Exact reserved native identity changed')
+    identity={**base,'png_sha256':rec.get('original_png_sha256'),'provenance_sha256':digest(canonical(rec['origin']))}
+    try:image=verify_alternate(w.storage.read(row,rec),req,rec)
+    except ArchiveMissing:return {**identity,'state':'reserved_object_missing_held'}
+    except (ArtError,ArchiveError,KeyError,TypeError,ValueError,OSError):return {**identity,'state':'reserved_object_unverified_held'}
+    with q.ledger.lock:current_doc=q.ledger.read()[0]
+    if current_doc.get('forward_plan_stage')!=stage or current_doc['art_jobs'].get(f'{ch}:{v}')!=row:raise ArtError('Exact native upload state changed')
+    return {**identity,'state':'reserved_object_readback_verified','image_sha256':digest(image),'qa_required':True}
+
 CSS="""body{font:16px/1.5 system-ui;background:#122025;color:#eaf3ee;max-width:1000px;margin:24px auto;padding:0 16px}h1,h2{line-height:1.2}a{color:#92dfda}section,form{border:1px solid #52706a;padding:16px;margin:16px 0}figure{display:inline-block;vertical-align:top;max-width:360px;margin:12px}img{display:block;max-width:100%;height:auto}label{display:block;margin:10px 0}input:not([type=checkbox]),textarea{display:block;box-sizing:border-box;width:100%;max-width:640px;padding:8px}button{padding:12px;font-weight:bold}pre{white-space:pre-wrap;overflow-wrap:anywhere}#preview{max-width:min(100%,680px)}"""
-JS="""(()=>{'use strict';const batch=document.getElementById('cf-batch');if(batch){const button=document.getElementById('cf-start'),check=document.getElementById('cf-confirm'),resume=document.getElementById('cf-resume'),upgrade=document.getElementById('cf-parallel-upgrade'),notice=document.getElementById('cf-status');button.disabled=true;check.addEventListener('change',()=>button.disabled=!check.checked);resume.addEventListener('change',()=>{upgrade.disabled=!resume.checked;if(!resume.checked)upgrade.checked=false});batch.addEventListener('submit',async e=>{e.preventDefault();if(button.disabled||!check.checked)return;button.disabled=true;check.disabled=true;resume.disabled=true;upgrade.disabled=true;notice.textContent='Requesting one bounded batch grant…';try{const r=await fetch(batch.dataset.endpoint,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':batch.dataset.csrf},body:JSON.stringify({confirm:true,context:batch.dataset.context,resume:resume.checked,parallel_upgrade:upgrade.checked,forward_advance:batch.dataset.forward==='true'&&!resume.checked})});if(!r.ok)throw Error();const d=await r.json();if(d.state!=='batch_authorized')throw Error();notice.textContent='Batch authorized. Up to '+String(d.parallelism||1)+' distinct scenes in flight; only verified missing candidates will be generated, then visual QA is required.'}catch{notice.textContent='Batch outcome unconfirmed or held. Check read-only status before any new action.'}});}const usage=document.getElementById('cf-usage');if(usage){const mode=document.getElementById('cf-usage-mode'),check=document.getElementById('cf-usage-confirm'),button=document.getElementById('cf-usage-submit'),count=document.getElementById('cf-usage-count'),observed=document.getElementById('cf-usage-observed'),total=document.getElementById('cf-usage-total'),status=document.getElementById('cf-usage-status');const controls=()=>{count.disabled=mode.value==='reconcile';observed.disabled=total.disabled=mode.value!=='import-baseline';button.disabled=!check.checked};mode.addEventListener('change',()=>{check.checked=false;controls()});check.addEventListener('change',controls);controls();usage.addEventListener('submit',async e=>{e.preventDefault();if(button.disabled||!check.checked)return;const type=mode.value,body={confirm:true,context:usage.dataset.context};if(type!=='reconcile'){body.expected_external_count=Number(count.value);if(!Number.isSafeInteger(body.expected_external_count)||body.expected_external_count<0||!count.value.trim())return}if(type==='import-baseline'){body.pre_call_readback_confirmed=true;body.observed_at=observed.value.trim();body.external_neurons_decimal=total.value.trim();if(!body.observed_at||!body.external_neurons_decimal)return}button.disabled=true;check.disabled=true;mode.disabled=true;status.textContent='Checking read-only account usage. No image generation requested…';try{const r=await fetch(usage.dataset.base+'/cloudflare-usage-'+type,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':usage.dataset.csrf},body:JSON.stringify(body)});const d=await r.json();if(!r.ok){status.textContent='Usage held: '+String(d.detail??'unconfirmed');return}status.textContent='Usage result: '+String(d.state)+(d.effective_reserved_neurons!==undefined?' · effective reserved '+d.effective_reserved_neurons+' / '+d.budget+' neurons; original receipts preserved.':'')+'. No resume authorized.'}catch{status.textContent='Usage outcome unconfirmed. Check status before another action.'}});}const diag=document.getElementById('cf-credential-diagnostic');if(diag){const button=document.getElementById('cf-credential-submit'),check=document.getElementById('cf-credential-confirm'),status=document.getElementById('cf-credential-status');let eligible=false;check.addEventListener('change',()=>button.disabled=!check.checked||!eligible);fetch('/api/recovery/cloudflare-credential-diagnostic',{credentials:'same-origin',cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>{if(!d)return;eligible=d.eligible===true;status.textContent='Credential diagnostic: '+String(d.state)+(d.category?' · '+d.category:'')+'. Generation hold unchanged.';button.disabled=!check.checked||!eligible}).catch(()=>{});diag.addEventListener('submit',async e=>{e.preventDefault();if(button.disabled||!check.checked||!eligible)return;button.disabled=true;check.disabled=true;try{const r=await fetch('/api/recovery/cloudflare-credential-diagnostic',{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':diag.dataset.csrf},body:JSON.stringify({confirm:true})});const d=await r.json();if(!r.ok||d.generation_still_held!==true)throw Error();status.textContent='Read-only credential check: HTTP '+String(d.http_status??'unverified')+' · '+d.category+'. No inference or hold clearance.'}catch{status.textContent='Diagnostic outcome unconfirmed. Check read-only status; do not repeat.'}});}const $=id=>document.getElementById(id),form=$('candidate-form'),file=$('png'),preview=$('preview'),submit=$('submit'),status=$('status'),msg=s=>status.textContent=s;if(form.hidden)return;let bytes=null,dataURL='',sha='',seq=0,busy=false;const reset=()=>{$('confirmed').checked=false;submit.disabled=true};function ready(){submit.disabled=busy||!bytes||!$('confirmed').checked||!form.checkValidity()}for(const e of form.querySelectorAll('input,textarea'))e.addEventListener('input',ready);file.addEventListener('change',async()=>{let active=++seq;bytes=null;sha='';preview.removeAttribute('src');reset();const f=file.files?.[0];if(!f)return;try{if(f.size<8||f.size>12*1024*1024)throw Error();const b=new Uint8Array(await f.arrayBuffer());if(b.slice(0,8).join(',')!=='137,80,78,71,13,10,26,10')throw Error();const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',b))).map(x=>x.toString(16).padStart(2,'0')).join('');let binary='';for(let i=0;i<b.length;i+=16384)binary+=String.fromCharCode(...b.subarray(i,i+16384));const encoded=btoa(binary),url='data:image/png;base64,'+encoded,im=new Image();im.src=url;await im.decode();if(im.naturalWidth!==1344||im.naturalHeight!==768)throw Error();if(active!==seq)return;bytes=b;sha=digest;dataURL=encoded;preview.src=url;$('hash').textContent=digest;msg('PNG checked locally. Review exact reference and scene, then confirm.');ready()}catch{if(active===seq){bytes=null;sha='';$('hash').textContent='';msg('Choose a static, opaque RGB/RGBA PNG exactly 1344 × 768, at most 12 MiB.');reset()}}});form.addEventListener('submit',async e=>{e.preventDefault();if(submit.disabled||!bytes||busy)return;busy=true;ready();const body={context:form.dataset.context,png_base64:dataURL,png_sha256:sha,provenance:{provider:$('provider').value,model:$('model').value,generation_id:$('generation-id').value,reference_conditioned:true,notes:$('notes').value},confirm:true};msg('Saving private candidate and verifying encrypted Drive readback…');try{const res=await fetch(form.dataset.endpoint,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':form.dataset.csrf},body:JSON.stringify(body)});if(!res.ok)throw Error();const d=await res.json();if(d.state!=='private_candidate_verified'||d.published!==false||d.qa_required!==true)throw Error();msg((d.already_verified?'Already verified: ':'Encrypted Drive candidate verified: ')+d.scene+' · '+d.done+'/'+d.total+' unique saved scenes. Not published; genuine visual QA required.');form.replaceChildren();if(d.done===d.total)$('qa').hidden=false}catch{msg('Upload outcome unconfirmed. Reload this exact scene before retrying with identical file and provenance.');form.querySelectorAll('input,textarea,button').forEach(el=>el.disabled=true)}});})();"""
+JS="""(()=>{'use strict';const batch=document.getElementById('cf-batch');if(batch){const button=document.getElementById('cf-start'),check=document.getElementById('cf-confirm'),resume=document.getElementById('cf-resume'),upgrade=document.getElementById('cf-parallel-upgrade'),notice=document.getElementById('cf-status');button.disabled=true;check.addEventListener('change',()=>button.disabled=!check.checked);resume.addEventListener('change',()=>{upgrade.disabled=!resume.checked;if(!resume.checked)upgrade.checked=false});batch.addEventListener('submit',async e=>{e.preventDefault();if(button.disabled||!check.checked)return;button.disabled=true;check.disabled=true;resume.disabled=true;upgrade.disabled=true;notice.textContent='Requesting one bounded batch grant…';try{const r=await fetch(batch.dataset.endpoint,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':batch.dataset.csrf},body:JSON.stringify({confirm:true,context:batch.dataset.context,resume:resume.checked,parallel_upgrade:upgrade.checked,forward_advance:batch.dataset.forward==='true'&&!resume.checked})});if(!r.ok)throw Error();const d=await r.json();if(d.state!=='batch_authorized')throw Error();notice.textContent='Batch authorized. Up to '+String(d.parallelism||1)+' distinct scenes in flight; only verified missing candidates will be generated, then visual QA is required.'}catch{notice.textContent='Batch outcome unconfirmed or held. Check read-only status before any new action.'}});}const usage=document.getElementById('cf-usage');if(usage){const mode=document.getElementById('cf-usage-mode'),check=document.getElementById('cf-usage-confirm'),button=document.getElementById('cf-usage-submit'),count=document.getElementById('cf-usage-count'),observed=document.getElementById('cf-usage-observed'),total=document.getElementById('cf-usage-total'),status=document.getElementById('cf-usage-status');const controls=()=>{count.disabled=mode.value==='reconcile';observed.disabled=total.disabled=mode.value!=='import-baseline';button.disabled=!check.checked};mode.addEventListener('change',()=>{check.checked=false;controls()});check.addEventListener('change',controls);controls();usage.addEventListener('submit',async e=>{e.preventDefault();if(button.disabled||!check.checked)return;const type=mode.value,body={confirm:true,context:usage.dataset.context};if(type!=='reconcile'){body.expected_external_count=Number(count.value);if(!Number.isSafeInteger(body.expected_external_count)||body.expected_external_count<0||!count.value.trim())return}if(type==='import-baseline'){body.pre_call_readback_confirmed=true;body.observed_at=observed.value.trim();body.external_neurons_decimal=total.value.trim();if(!body.observed_at||!body.external_neurons_decimal)return}button.disabled=true;check.disabled=true;mode.disabled=true;status.textContent='Checking read-only account usage. No image generation requested…';try{const r=await fetch(usage.dataset.base+'/cloudflare-usage-'+type,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':usage.dataset.csrf},body:JSON.stringify(body)});const d=await r.json();if(!r.ok){status.textContent='Usage held: '+String(d.detail??'unconfirmed');return}status.textContent='Usage result: '+String(d.state)+(d.effective_reserved_neurons!==undefined?' · effective reserved '+d.effective_reserved_neurons+' / '+d.budget+' neurons; original receipts preserved.':'')+'. No resume authorized.'}catch{status.textContent='Usage outcome unconfirmed. Check status before another action.'}});}const diag=document.getElementById('cf-credential-diagnostic');if(diag){const button=document.getElementById('cf-credential-submit'),check=document.getElementById('cf-credential-confirm'),status=document.getElementById('cf-credential-status');let eligible=false;check.addEventListener('change',()=>button.disabled=!check.checked||!eligible);fetch('/api/recovery/cloudflare-credential-diagnostic',{credentials:'same-origin',cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>{if(!d)return;eligible=d.eligible===true;status.textContent='Credential diagnostic: '+String(d.state)+(d.category?' · '+d.category:'')+'. Generation hold unchanged.';button.disabled=!check.checked||!eligible}).catch(()=>{});diag.addEventListener('submit',async e=>{e.preventDefault();if(button.disabled||!check.checked||!eligible)return;button.disabled=true;check.disabled=true;try{const r=await fetch('/api/recovery/cloudflare-credential-diagnostic',{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':diag.dataset.csrf},body:JSON.stringify({confirm:true})});const d=await r.json();if(!r.ok||d.generation_still_held!==true)throw Error();status.textContent='Read-only credential check: HTTP '+String(d.http_status??'unverified')+' · '+d.category+'. No inference or hold clearance.'}catch{status.textContent='Diagnostic outcome unconfirmed. Check read-only status; do not repeat.'}});}const $=id=>document.getElementById(id),form=$('candidate-form'),file=$('png'),preview=$('preview'),submit=$('submit'),status=$('status'),msg=s=>status.textContent=s;if(form.hidden)return;let bytes=null,dataURL='',sha='',seq=0,busy=false;const reset=()=>{$('confirmed').checked=false;submit.disabled=true};function provenanceValid(){const vals=[['provider',80],['model',120],['generation-id',120],['notes',500]];return vals.every(([id,max])=>{const v=$(id).value;return Array.from(v.trim()).length>=1&&Array.from(v.trim()).length<=max&&[...v].every(c=>c.codePointAt(0)>=32)})}function ready(){const valid=provenanceValid();submit.disabled=busy||!bytes||!$('confirmed').checked||!form.checkValidity()||!valid;if(bytes&&!valid)msg('Generation provenance invalid: enter all fields; notes max 500 characters, no line breaks or control characters.')}for(const e of form.querySelectorAll('input,textarea'))e.addEventListener('input',ready);file.addEventListener('change',async()=>{let active=++seq;bytes=null;sha='';preview.removeAttribute('src');reset();const f=file.files?.[0];if(!f)return;try{if(f.size<8||f.size>12*1024*1024)throw Error();const b=new Uint8Array(await f.arrayBuffer());if(b.slice(0,8).join(',')!=='137,80,78,71,13,10,26,10')throw Error();const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',b))).map(x=>x.toString(16).padStart(2,'0')).join('');let binary='';for(let i=0;i<b.length;i+=16384)binary+=String.fromCharCode(...b.subarray(i,i+16384));const encoded=btoa(binary),url='data:image/png;base64,'+encoded,im=new Image();im.src=url;await im.decode();if(im.naturalWidth!==1344||im.naturalHeight!==768)throw Error();if(active!==seq)return;bytes=b;sha=digest;dataURL=encoded;preview.src=url;$('hash').textContent=digest;msg('PNG checked locally. Review exact reference and scene, then confirm.');ready()}catch{if(active===seq){bytes=null;sha='';$('hash').textContent='';msg('Choose a static, opaque RGB/RGBA PNG exactly 1344 × 768, at most 12 MiB.');reset()}}});form.addEventListener('submit',async e=>{e.preventDefault();if(submit.disabled||!bytes||busy)return;busy=true;ready();const body={context:form.dataset.context,png_base64:dataURL,png_sha256:sha,provenance:{provider:$('provider').value,model:$('model').value,generation_id:$('generation-id').value,reference_conditioned:true,notes:$('notes').value},confirm:true};msg('Saving private candidate and verifying encrypted Drive readback…');try{const res=await fetch(form.dataset.endpoint,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':form.dataset.csrf},body:JSON.stringify(body)});const d=await res.json();if(!res.ok){if(d.detail==='native_provenance_invalid'){busy=false;ready();msg('native_provenance_invalid: no upload reservation admitted on this submission. Verify all exact provenance fields and current status before correcting. Notes max 500 characters, single line.');return}throw Error();}if(d.state!=='private_candidate_verified'||d.published!==false||d.qa_required!==true)throw Error();msg((d.already_verified?'Already verified: ':'Encrypted Drive candidate verified: ')+d.scene+' · '+d.done+'/'+d.total+' unique saved scenes. Not published; genuine visual QA required.');form.replaceChildren();if(d.done===d.total)$('qa').hidden=false}catch{msg('Upload outcome unconfirmed. Reload this exact scene before retrying with identical file and provenance.');form.querySelectorAll('input,textarea,button').forEach(el=>el.disabled=true)}});})();"""
 
 def review_page(info,csrf,cloudflare_enabled=False):
     esc=lambda x:html.escape(str(x),quote=True)
@@ -291,9 +339,35 @@ def review_page(info,csrf,cloudflare_enabled=False):
 def install(app,reader):
     def guarded(fn,*args):
         try:return fn(*args)
+        except NativeProvenanceInvalid:raise HTTPException(409,'native_provenance_invalid') from None
         except (ArtError,ArchiveError,ValueError,KeyError,TypeError,OSError) as exc:raise HTTPException(409,'Alternate candidate held; no upload or approval assumed confirmed.') from None
     from hosted_cf_298_epoch import install as install_epoch
     install_epoch(app,reader)
+    @app.get('/native-intake-batch/{chapter}/{version}')
+    def native_batch_page(chapter:int,version:str,request:Request):
+        from hosted_native_intake_batch import status
+        guarded(status,reader,chapter,version);csrf=html.escape(request.state.session['csrf'],quote=True);api=f'/api/art/{chapter}/{version}/alternate/native-intake-batch'
+        return HTMLResponse(f'<html><meta charset="utf-8"><title>Private native candidate intake wave</title><link rel="stylesheet" href="/visual-review.css"><body><h1>Save 2–3 already-generated reviewed-scope complex candidates</h1><p>Upload exact private JSON file with existing original rejection attestations and already-generated native PNG/provenance. No generation or approval; each successful encrypted stored image requires an actual fresh review. An ambiguous write holds the entire remaining wave.</p><pre id="native-wave-status">Reading durable state…</pre><form id="native-wave" data-endpoint="{api}" data-csrf="{csrf}"><input id="native-wave-file" type="file" accept=".json,application/json"><label><input id="native-wave-confirm" type="checkbox">Confirm exact actual existing files and source-grounded reviewed complex scope.</label><button id="native-wave-submit" disabled>Authorize one bounded intake wave</button></form><pre id="native-wave-result" role="status"></pre><script src="/native-intake-batch.js" defer></script></body></html>')
+    @app.get('/native-intake-batch.js')
+    def native_batch_js():
+        return Response(r'''(()=>{'use strict';const $=id=>document.getElementById(id),f=$('native-wave'),file=$('native-wave-file'),check=$('native-wave-confirm'),go=$('native-wave-submit'),out=$('native-wave-result');let eligible=false;function update(){go.disabled=!eligible||!file.files[0]||!check.checked}file.onchange=check.onchange=update;fetch(f.dataset.endpoint,{credentials:'same-origin',cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>{eligible=!!d&&d.enabled&&(d.state==='no_batch'||d.state==='complete');$('native-wave-status').textContent=d?JSON.stringify(d,null,2):'Unconfirmed state';update()}).catch(()=>{$('native-wave-status').textContent='Unconfirmed state'});f.onsubmit=async e=>{e.preventDefault();if(go.disabled)return;go.disabled=true;file.disabled=check.disabled=true;try{if(file.files[0].size>25*1024*1024)throw Error();const raw=await file.files[0].text(),d=JSON.parse(raw);if(d.confirm!==true||!Array.isArray(d.candidates)||d.candidates.length<2||d.candidates.length>3)throw Error();const r=await fetch(f.dataset.endpoint,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':f.dataset.csrf},body:raw});out.textContent=JSON.stringify(await r.json(),null,2)+(r.ok?'\nWait for durable status. All saved images need independent QA.':'\nHeld. Read exact status before further action.')}catch{out.textContent='Outcome unconfirmed or invalid input. Do not replay blindly.'}}})();''',media_type='application/javascript')
+    @app.get('/api/art/{chapter}/{version}/alternate/native-intake-batch')
+    def native_batch_status(chapter:int,version:str):
+        from hosted_native_intake_batch import status
+        return guarded(status,reader,chapter,version)
+    @app.post('/api/art/{chapter}/{version}/alternate/native-intake-batch',status_code=202)
+    async def native_batch_start(chapter:int,version:str,request:Request,background_tasks:BackgroundTasks):
+        from hosted_native_intake_batch import grant,execute,MAX_BODY
+        raw=bytearray()
+        async for part in request.stream():
+            raw.extend(part)
+            if len(raw)>MAX_BODY:raise HTTPException(413)
+        try:body=json.loads(raw)
+        except (ValueError,UnicodeError):raise HTTPException(400) from None
+        try:reserved=await run_in_threadpool(grant,reader,chapter,version,body)
+        except (ArtError,ArchiveError,ValueError,KeyError,TypeError,OSError):raise HTTPException(409,'Exact native intake wave unavailable or held') from None
+        background_tasks.add_task(execute,reserved)
+        return {'state':'native_intake_batch_authorized','batch':reserved['wave']['batch'],'scenes':reserved['wave']['member_order'],'qa_required':True,'published':False,'provider_called':False}
     @app.get('/alternate-review.js')
     def javascript():return Response(JS,media_type='application/javascript')
     @app.get('/alternate-review.css')
@@ -305,6 +379,9 @@ def install(app,reader):
         try:Config.from_env(time.time());enabled=True
         except Held:enabled=False
         return HTMLResponse(review_page(info,request.state.session['csrf'],enabled))
+    @app.get('/api/art/{chapter}/{version}/alternate/{scene}/native-upload-status')
+    def native_upload_status_route(chapter:int,version:str,scene:str):
+        return guarded(native_upload_status,reader,chapter,version,scene)
     @app.get('/api/art/{chapter}/{version}/alternate/{scene}/context')
     def selected(chapter:int,version:str,scene:str,request:Request):
         info=guarded(context,reader,chapter,version,scene)[-1]
@@ -397,6 +474,32 @@ def install(app,reader):
         except (ArtError,ArchiveError,ValueError,KeyError,TypeError,OSError):raise HTTPException(409,'cf_batch_held') from None
         background_tasks.add_task(run_batch,reader,grant)
         return {'state':'batch_authorized','total':grant['total'],'parallelism':grant.get('parallelism',1),'qa_required':True,'published':False}
+    @app.get('/repair-cloudflare-simple/{chapter}/{version}/{scene}')
+    def cf_simple_page(chapter:int,version:str,scene:str,request:Request):
+        from hosted_cf_simple_pilot import enabled
+        if not enabled(chapter,version,scene):raise HTTPException(404)
+        info=guarded(context,reader,chapter,version,scene)[-1];csrf=html.escape(request.state.session['csrf'],quote=True);api=f'/api/art/{chapter}/{version}/alternate/{scene}/repair-cloudflare-simple'
+        return HTMLResponse(f'<html><meta charset="utf-8"><title>Private simple-scene correction</title><link rel="stylesheet" href="/visual-review.css"><body><h1>Exact one-shot simple Cloudflare correction {html.escape(scene)}</h1><p>Only this reviewed simple scene; failed broader pilot stays failed. Until both representative simple scenes genuinely pass, no other simple requests. Each later scene requires its own current exact rejection and explicit authorization.</p><form id="simple-correction" data-endpoint="{api}" data-csrf="{csrf}"><input id="simple-file" type="file" accept=".json,application/json"><label><input id="simple-confirm" type="checkbox">I confirm this exact rejected simple scene and one separate corrective request only.</label><button id="simple-submit" disabled>Authorize one exact simple correction</button></form><pre id="simple-status" role="status"></pre></body><script src="/simple-correction.js" defer></script></html>')
+    @app.get('/simple-correction.js')
+    def cf_simple_js():
+        return Response(r'''(()=>{'use strict';const $=id=>document.getElementById(id),f=$('simple-correction'),file=$('simple-file'),check=$('simple-confirm'),go=$('simple-submit'),out=$('simple-status');function update(){go.disabled=!file.files[0]||!check.checked}file.onchange=check.onchange=update;f.onsubmit=async e=>{e.preventDefault();if(go.disabled)return;go.disabled=true;file.disabled=check.disabled=true;try{if(file.files[0].size>8192)throw Error();const d=JSON.parse(await file.files[0].text());if(d.confirm!==true||d.simple_only!==true||!d.attestation)throw Error();const r=await fetch(f.dataset.endpoint,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':f.dataset.csrf},body:JSON.stringify(d)});out.textContent=JSON.stringify(await r.json(),null,2);if(r.ok)out.textContent+=' Wait for exact stored candidate and independent QA.';else out.textContent+=' Held. Verify actual readback before any further action.'}catch{out.textContent='Outcome unconfirmed or invalid; do not repeat blindly.'}}})();''',media_type='application/javascript')
+    @app.post('/api/art/{chapter}/{version}/alternate/{scene}/repair-cloudflare-simple',status_code=202)
+    async def cf_simple_correction(chapter:int,version:str,scene:str,request:Request,background_tasks:BackgroundTasks):
+        from hosted_cf_simple_pilot import enabled
+        from hosted_cf_quality_repair import reserve,execute
+        from hosted_cloudflare_image import Held
+        raw=bytearray()
+        async for part in request.stream():
+            raw.extend(part)
+            if len(raw)>8192:raise HTTPException(413)
+        try:body=json.loads(raw)
+        except (ValueError,UnicodeError):raise HTTPException(400) from None
+        if not enabled(chapter,version,scene) or not isinstance(body,dict) or set(body)!={'confirm','simple_only','attestation'} or body['confirm'] is not True or body['simple_only'] is not True:raise HTTPException(409,'cf_simple_pilot_held')
+        try:reserved=await run_in_threadpool(reserve,reader,chapter,version,scene,body['attestation'],_simple=True)
+        except Held as exc:raise HTTPException(409,exc.code) from None
+        except (ArtError,ArchiveError,ValueError,KeyError,TypeError,OSError):raise HTTPException(409,'cf_simple_pilot_held') from None
+        background_tasks.add_task(execute,reserved)
+        return {'state':'simple_correction_authorized','scene':scene,'attempt':1,'qa_required':True,'published':False,'bulk_unlocked':False}
     @app.post('/api/art/{chapter}/{version}/alternate/{scene}/repair-cloudflare',status_code=202)
     async def cloudflare_repair(chapter:int,version:str,scene:str,request:Request,background_tasks:BackgroundTasks):
         from hosted_cloudflare_image import reserve_repair,execute_repair,Held
@@ -434,4 +537,8 @@ def install(app,reader):
         try:body=json.loads(raw)
         except (ValueError,UnicodeError):raise HTTPException(400) from None
         if not isinstance(body,dict):raise HTTPException(400)
+        origin=body.get('provenance')
+        if chapter==298 and isinstance(origin,dict) and (origin.get('provider')=='OpenAI ChatGPT' or origin.get('model')=='imagegen'):
+            try:native_preflight_origin(origin)
+            except NativeProvenanceInvalid:raise HTTPException(409,'native_provenance_invalid') from None
         return await run_in_threadpool(guarded,upload,reader,chapter,version,scene,body)

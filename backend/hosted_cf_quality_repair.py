@@ -91,7 +91,7 @@ def pilot_gate(doc,e,row,specs,scene,revision):
     if not approvals or pilot.get('approval_proof') is not None and pilot['approval_proof']!=approvals:held('cf_quality_v2_pilot_qa_required')
     return {**pilot,'approval_proof':approvals}
 
-def reserve(reader,ch,v,scene,body,*,clock=time.time,meter_post=None):
+def reserve(reader,ch,v,scene,body,*,clock=time.time,meter_post=None,_simple=False):
     keys={'confirm','correction_reviewed','candidate','image_sha256','review_sha256','defect','correction'}
     if not isinstance(body,dict) or set(body)!=keys or body['confirm'] is not True or body['correction_reviewed'] is not True or not isinstance(body['defect'],str) or body['defect'] not in cf.REPAIR_DEFECTS or not isinstance(body['correction'],str) or not 12<=len(body['correction'].strip())<=400 or any(ord(c)<32 for c in body['correction']) or any(not isinstance(body[k],str) or not re.fullmatch('[0-9a-f]{64}',body[k]) for k in ('candidate','image_sha256','review_sha256')):held('cf_quality_repair_confirmation_required')
     cfg=cf.Config.from_env(clock());cache=AlternateContextCache();prepared=context(reader,ch,v,scene,cache=cache);q,w,row,center,specs,timings,refs,info=prepared
@@ -108,7 +108,13 @@ def reserve(reader,ch,v,scene,body,*,clock=time.time,meter_post=None):
         crop=cf.select_crops(specs[pos],cfg)
     else:
         profile=u['forward_chain']['policy']['crop_profile'];crop={name:profile[name] for name in e['scene_selection'][scene]}
-    parts=cf.reference_inputs(specs[pos],refs,crop);revision=cf.selected_prompt_revision();pilot=pilot_gate(d,e,row,specs,scene,revision);data=cf.fields(specs[pos],parts,info['evidence'],revision=revision);charge=cf.reserve_neurons(parts)
+    parts=cf.reference_inputs(specs[pos],refs,crop);revision=cf.selected_prompt_revision();simple=None
+    if _simple:
+        from hosted_cf_simple_pilot import simple_gate
+        if revision!=cf.PROMPT_REVISION_V2:held('cf_simple_pilot_held')
+        simple=simple_gate(d,e,row,specs,w,scene,body);pilot=None
+    else:pilot=pilot_gate(d,e,row,specs,scene,revision)
+    data=cf.fields(specs[pos],parts,info['evidence'],revision=revision);charge=cf.reserve_neurons(parts)
     matching=[a for a in u['attempts'].values() if a.get('epoch')==e['id'] and a.get('scene')==scene]
     if len(matching)!=1 or matching[0].get('status')!='complete' or matching[0].get('model')!=cf.MODEL or matching[0].get('references')!=cf.reference_receipt(parts) or matching[0].get('provider_media',{}).get('converted_png_sha256')!=prior.get('original_png_sha256') or prior.get('origin',{}).get('generation_id')!='client-'+matching[0]['run']:held('cf_quality_repair_identity_invalid')
     correction=body['correction'].strip();directive=f"ISOLATED REVIEWED VISUAL CORRECTION ({body['defect']}): {correction}\nActual review finding: {old['note']}. Preserve exact source-grounded events, cast, setting, time, costume and style. Correct only the defect; no new story event, duplicate character or changed source identity."
@@ -121,11 +127,17 @@ def reserve(reader,ch,v,scene,body,*,clock=time.time,meter_post=None):
     run=uuid.uuid4().hex;ph=digest(data['prompt'].encode());identity=digest(canonical({'epoch':e['id'],'context':info['context'],'rejected_review_sha256':body['review_sha256'],'prior_receipt_sha256':digest(canonical(prior)),'prompt_sha256':ph,'references':cf.reference_receipt(parts)}))
     stage={'kind':MODE,'chapter':ch,'version':v,'scene':scene,'run':run,'identity':identity,'epoch':e['id']}
     rec={**stage,'status':'reserved','day':today,'neurons':charge,'art_revision':row['art_revision'],'model':cf.MODEL,'references':cf.reference_receipt(parts),'prompt_sha256':ph,'prompt_revision':revision,'seed':specs[pos]['seed'],'at':clock(),'credential_fingerprint':cf.credential_fingerprint(q,cfg),'repair_attempt':1,'rejected_image_sha256':body['image_sha256'],'rejected_review_sha256':body['review_sha256'],'prior_receipt_sha256':digest(canonical(prior)),'defect':body['defect'],'correction_sha256':digest(correction.encode())}
+    if simple is not None:rec.update(simple_pilot_mode=simple['mode'],simple_target_sha256=digest(canonical(simple['targets'][scene])))
     def op(x):
         live=x['cloudflare_image_usage'];current=x['art_jobs'][f'{ch}:{v}']
         if not base_scope(reader,q,x,cfg,e,clock()) or not _settled(live,today) or current!=row or not inputs_equal(w,e,info,timings) or not archive_equal(reader,e,cache) or cf.covered_receipts(live,today)!=covered or live['analytics_reconciliations'][today]!=proofs or identity in live['attempts'] or len(proofs)>=120:held()
-        if pilot_gate(x,e,current,specs,scene,revision)!=pilot:held('cf_quality_v2_pilot_scope_held')
-        if pilot is not None:live.setdefault('quality_prompt_pilots',{})[e['id']]=copy.deepcopy(pilot)
+        if simple is not None:
+            if simple_gate(x,e,current,specs,w,scene,body,read_images=False)!=simple:held('cf_simple_pilot_held')
+            exact=copy.deepcopy(simple);exact['admitted'][scene]={'identity':identity,'run':run,'review_sha256':body['review_sha256']}
+            live.setdefault('simple_quality_pilots',{})[e['id']]=exact
+        else:
+            if pilot_gate(x,e,current,specs,scene,revision)!=pilot:held('cf_quality_v2_pilot_scope_held')
+            if pilot is not None:live.setdefault('quality_prompt_pilots',{})[e['id']]=copy.deepcopy(pilot)
         if proofs[-1]['covered']!=covered or proofs[-1]['neurons_micro']!=proof['neurons_micro']:live['analytics_reconciliations'][today].append(proof)
         live['analytics_verified']={k:snap[k] for k in ('day','count','neurons_micro','checked_at')}
         if cf.effective_spend(live,today,cfg.budget)+charge>cfg.budget:held('cf_quality_repair_meter_held')
@@ -135,7 +147,7 @@ def reserve(reader,ch,v,scene,body,*,clock=time.time,meter_post=None):
         x['forward_plan_stage']=copy.deepcopy(stage);live['days'][today]+=charge;live['attempts'][identity]=copy.deepcopy(rec);live['active']=run
         return True,True
     if not q.ledger.mutate(op):held()
-    return {'reader':reader,'q':q,'w':w,'config':cfg,'epoch':e,'stage':stage,'ch':ch,'v':v,'scene':scene,'run':run,'identity':identity,'repair_attempt':1,'info':info,'timings':timings,'context_cache':cache,'parts':parts,'data':data,'prompt_revision':revision,'charge':charge,'parallel':False}
+    return {'reader':reader,'q':q,'w':w,'config':cfg,'epoch':e,'stage':stage,'ch':ch,'v':v,'scene':scene,'run':run,'identity':identity,'repair_attempt':1,'info':info,'timings':timings,'context_cache':cache,'parts':parts,'data':data,'prompt_revision':revision,'charge':charge,'parallel':False,'simple':simple,'simple_specs':specs}
 
 def finish(res,state,code=None,media=None,*,clock=time.time):
     def op(d):
@@ -155,13 +167,17 @@ def execute(res,*,clock=time.time,post=None):
     import base64
     from hosted_alt_candidate import upload
     q=res['q'];media=None;dispatched=False
+    def simple_current(doc,row):
+        if res.get('simple') is None:return True
+        from hosted_cf_simple_pilot import current
+        return current(doc,res['epoch'],row,res['simple_specs'],res['w'],res['simple'],res['scene'],res['identity'],res['run'])
     try:
         with q.ledger.lock:d=q.ledger.read()[0]
         u=d['cloudflare_image_usage'];row=d['art_jobs'][f"{res['ch']}:{res['v']}"]
-        if not base_scope(res['reader'],q,d,res['config'],res['epoch'],clock(),stage=res['stage']) or not cf.reservation_active(u,res) or not intake_allowed(d,res['ch'],res['v'],row,res['scene'],res['run']) or not inputs_equal(res['w'],res['epoch'],res['info'],res['timings']) or not archive_equal(res['reader'],res['epoch'],res['context_cache']):held()
+        if not simple_current(d,row) or not base_scope(res['reader'],q,d,res['config'],res['epoch'],clock(),stage=res['stage']) or not cf.reservation_active(u,res) or not intake_allowed(d,res['ch'],res['v'],row,res['scene'],res['run']) or not inputs_equal(res['w'],res['epoch'],res['info'],res['timings']) or not archive_equal(res['reader'],res['epoch'],res['context_cache']):held()
         def dispatch(x):
             live=x['cloudflare_image_usage'];a=live['attempts'][res['identity']]
-            if x.get('forward_plan_stage')!=res['stage'] or not cf.reservation_active(live,res) or a.get('dispatched_at') is not None or not base_scope(res['reader'],q,x,res['config'],res['epoch'],clock(),stage=res['stage']) or not archive_equal(res['reader'],res['epoch'],res['context_cache']) or not inputs_equal(res['w'],res['epoch'],res['info'],res['timings']):return False,False
+            if not simple_current(x,x['art_jobs'][f"{res['ch']}:{res['v']}"]) or x.get('forward_plan_stage')!=res['stage'] or not cf.reservation_active(live,res) or a.get('dispatched_at') is not None or not base_scope(res['reader'],q,x,res['config'],res['epoch'],clock(),stage=res['stage']) or not archive_equal(res['reader'],res['epoch'],res['context_cache']) or not inputs_equal(res['w'],res['epoch'],res['info'],res['timings']):return False,False
             a['dispatched_at']=clock();return True,True
         # Never resend a reserved attempt after an uncertain dispatch.
         if not q.ledger.mutate(dispatch):return {'state':'repair_held','qa_required':True,'published':False}

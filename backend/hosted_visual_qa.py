@@ -199,7 +199,8 @@ def review_partial(reader,ch,v,scene,body):
         current=doc.get('art_jobs',{}).get(f'{ch}:{v}')
         from hosted_native_fallback import MODE as NATIVE_MODE
         from hosted_native_complex_fallback import MODE as COMPLEX_MODE
-        if (doc.get('forward_plan_stage') or {}).get('kind') in (NATIVE_MODE,COMPLEX_MODE):raise ArtError('Exact native fallback metadata stage active')
+        from hosted_native_intake_batch import MODE as BATCH_MODE
+        if (doc.get('forward_plan_stage') or {}).get('kind') in (NATIVE_MODE,COMPLEX_MODE,BATCH_MODE):raise ArtError('Exact native fallback metadata stage active')
         if reader.archive.center()!=center or reader.store.catalog()['chapters'].get(str(ch),{}).get('version')!=v or not current or current.get('state') not in ('queued','review_required') or current.get('qa_publish_claim') or scene_fingerprint(current,scene)!=fp:raise ReviewOutcome('not_accepted','candidate_changed')
         inputs=reader.broker.visual_worker.inputs
         if digest(canonical(inputs.read('visual-inputs-v1',inputs.index)))!=detail['registry_sha256']:raise ReviewOutcome('not_accepted','reference_registry_changed')
@@ -238,7 +239,8 @@ def reopen_partial(reader,ch,v,scene,body):
         current=doc.get('art_jobs',{}).get(f'{ch}:{v}')
         from hosted_native_fallback import MODE as NATIVE_MODE
         from hosted_native_complex_fallback import MODE as COMPLEX_MODE
-        if (doc.get('forward_plan_stage') or {}).get('kind') in (NATIVE_MODE,COMPLEX_MODE):raise ArtError('Exact native fallback metadata stage active')
+        from hosted_native_intake_batch import MODE as BATCH_MODE
+        if (doc.get('forward_plan_stage') or {}).get('kind') in (NATIVE_MODE,COMPLEX_MODE,BATCH_MODE):raise ArtError('Exact native fallback metadata stage active')
         if reader.archive.center()!=center or reader.store.catalog()['chapters'].get(str(ch),{}).get('version')!=v or not current or current.get('state') not in ('queued','review_required') or current.get('qa_publish_claim') or scene_fingerprint(current,scene)!=fp:raise ArtError('Selected scene revision changed')
         inputs=reader.broker.visual_worker.inputs
         if digest(canonical(inputs.read('visual-inputs-v1',inputs.index)))!=detail['registry_sha256']:raise ArtError('Selected reference registry changed')

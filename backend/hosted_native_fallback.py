@@ -33,6 +33,8 @@ def allowed(doc,ch,v,row,scene,run=None):
     from hosted_native_complex_fallback import MODE as COMPLEX_MODE,allowed as complex_allowed
     stage=doc.get('forward_plan_stage') or {}
     if stage.get('kind')==COMPLEX_MODE:return complex_allowed(doc,ch,v,row,scene,run)
+    from hosted_native_intake_batch import MODE as BATCH_MODE,allowed as batch_allowed
+    if stage.get('kind')==BATCH_MODE:return batch_allowed(doc,ch,v,row,scene,run)
     if stage.get('kind')!=MODE or stage.get('chapter')!=ch or stage.get('version')!=v or stage.get('scene')!=scene or stage.get('attempt')!=2 or row.get('state')!='queued' or row.get('phase')!='waiting_approved_worker' or row.get('repair_pending')!={scene:2}:return False
     try:
         if gpu_hold(doc)!=stage.get('preserved_gpu_hold'):return False

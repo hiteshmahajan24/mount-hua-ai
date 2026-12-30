@@ -40,7 +40,7 @@ TARGETS={
 
 def eligible_target(ch,scene):return ch==298 and os.getenv(FLAG)=='1' and scene in TARGETS
 
-def proof(doc,ch,v,row,scene,*,specs=None,w=None,info=None,queued=False):
+def proof(doc,ch,v,row,scene,*,specs=None,w=None,info=None,queued=False,_batch_members=None,_verified_v2_proof=None):
     """Validate actual old V2 failures and exact untouched selected original.
     At admission, authenticate source spec/ref/hash and read actual encrypted
     V2 pilot images. Subsequent staged upload only checks immutable proof.
@@ -53,7 +53,7 @@ def proof(doc,ch,v,row,scene,*,specs=None,w=None,info=None,queued=False):
         # A recorded reject may remain held for later independent operator
         # action; publication still requires six-check approvals for all.
         for other,hist in row.get('qa_rejected_history',{}).items():
-            if other==scene or not any(h.get('manual_queue',{}).get('mode')==MODE for h in hist):continue
+            if other==scene or _batch_members is not None and other in _batch_members or not any(h.get('manual_queue',{}).get('mode') in (MODE,'cf_complex_native_intake_batch_v1') for h in hist):continue
             rec=row.get('candidate_repairs',{}).get(other,{})
             qr=row.get('qa_scene_receipts',{}).get(other,{})
             if rec.get('attempt')!=1 or qr.get('decision') not in ('approve','reject') or not exact_review(row,other,qr,scene_fingerprint(row,other),qr['decision']):return None
@@ -83,7 +83,8 @@ def proof(doc,ch,v,row,scene,*,specs=None,w=None,info=None,queued=False):
         if specs is not None:
             spec=specs[pos]
             if digest(canonical(spec))!=target['spec_sha256'] or {x['id'] for x in spec['characters']}!=set(REFS) or info is None or info.get('registry_sha256')!=e['registry_sha256'] or info['identity']['references']!=REFS or w is None:return None
-            old_v2=failed_v2_proof(doc,e,row,specs,w)
+            old_v2=failed_v2_proof(doc,e,row,specs,w,read_images=_verified_v2_proof is None)
+            if _verified_v2_proof is not None and old_v2!=_verified_v2_proof:return None
         else:
             # The original source and encrypted sample bytes were verified
             # during admission. All exact immutable identities rechecked.
