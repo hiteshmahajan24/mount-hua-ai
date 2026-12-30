@@ -16,7 +16,7 @@ import hosted_cloudflare_image as cf
 class EpochTests(unittest.TestCase):
     login=qa.QualityRevisionTests.login;generate=qa.QualityRevisionTests.generate;correct=qa.QualityRevisionTests.correct
     def setUp(self):
-        qa.QualityRevisionTests.setUp(self);r=self.correct();self.assertEqual(r.status_code,200,r.text);self.assertTrue(r.json()['quality_revision']);a=self.client.post(qa.ref.PATH+'/approve',json={'confirm':True,'candidate_sha256':r.json()['candidate_sha256'],'checks':list(base.CHECKS),'review_note':'Actual synthetic corrected reference independently reviewed.'},headers=self.h);self.assertEqual(a.status_code,200,a.text)
+        qa.QualityRevisionTests.setUp(self);r=self.correct();self.assertEqual(r.status_code,200,r.text);self.assertTrue(r.json()['quality_revision']);sheet=self.client.get(qa.ref.PATH+'/composed-sheet');self.assertEqual(sheet.status_code,200);a=self.client.post(qa.ref.PATH+'/approve-composed-sheet',json={'confirm':True,'candidate_sha256':digest(sheet.content),'checks':list(base.CHECKS),'review_note':'Actual synthetic corrected reference independently reviewed.'},headers=self.h);self.assertEqual(a.status_code,200,a.text)
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);root=Path(self.temp.name);raw=[{'start':i,'end':i+.8,'text':f'Synthetic cue {i}'} for i in range(163)];blob=json.dumps(raw).encode();(root/'timestamps.json').write_bytes(blob)
         @contextmanager
         def lease(ch,v):yield root

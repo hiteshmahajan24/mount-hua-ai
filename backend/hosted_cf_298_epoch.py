@@ -23,6 +23,13 @@ def config_now(clock):
     return cfg
 
 def row_key():return f'{CH}:{VERSION}'
+def registered_reference_sha(doc,ref):
+    reg=doc.get('reference_registration',{});comp=reg.get('composition')
+    if comp is None:return ref.get('candidate_sha256')
+    from hosted_cf_reference_generation import composition_proof
+    proof=composition_proof(doc);sha=reg.get('png_sha256')
+    return sha if proof and isinstance(sha,str) and re.fullmatch('[0-9a-f]{64}',sha) and comp=={**proof,'png_sha256':sha} else None
+
 def source_stage(q,doc,row,ch,v,center):
     if ch!=CH or v!=VERSION or center!=CENTER or row.get('chapter')!=CH or row.get('version')!=VERSION or row.get('state') not in ('queued','review_required') or q.store.progress().get('current')!=str(CENTER) or not q.eligible(row) or q.already_approved(ch,v):return False
     rec=row.get('owner_plan_import',{});reg=doc.get('reference_registration',{});u=doc.get('cloudflare_image_usage',{});ref=selected_reference(u.get('reference_generation',{}))
@@ -30,7 +37,7 @@ def source_stage(q,doc,row,ch,v,center):
     historical=rec.get('historical_planner_receipt',{});opaque=independent_298_receipt(row) if not row.get('alternate_intake') else historical
     if rec.get('mode')!=INDEPENDENT_298_MODE or rec.get('state')!='complete' or rec.get('center')!=CENTER or rec.get('scene_review_policy')!=POLICY or rec.get('prior_error')!='planner_attempt_already_used' or not historical or opaque!=historical or rec.get('prior_gpu_evidence')!=independent_gpu_evidence(doc,q.clock()) or row.get('planner_attempted') is not True or row.get('planner_attempt_count',1)!=1 or row.get('visual_input_error')!='planner_attempt_already_used':return False
     if not approved_chapter(q,doc,296,PRIOR_VERSION) or not approved_chapter(q,doc,297,FORWARD[297][0]):return False
-    if reg.get('state')!='complete' or reg.get('character')!='lee_song_baek' or not isinstance(reg.get('png_sha256'),str) or ref.get('state')!='candidate_ready' or reg.get('png_sha256')!=ref.get('candidate_sha256') or not reg.get('record_sha256'):return False
+    if reg.get('state')!='complete' or reg.get('character')!='lee_song_baek' or not isinstance(reg.get('png_sha256'),str) or ref.get('state')!='candidate_ready' or reg.get('png_sha256')!=registered_reference_sha(doc,ref) or not reg.get('record_sha256'):return False
     current=q.store.catalog()['chapters'].get(str(ch),{})
     return current.get('version')==v and current.get('archive',{}).get('state')=='verified' and not row.get('repair_pending') and not row.get('qa_publish_claim') and not row.get('claim') and not any(row.get(k) for k in ('planner_retry_authorized','planner_revision_authorized','planner_503_continuation_authorized','planner_evidence_revision_authorized'))
 
@@ -49,7 +56,7 @@ def reference_proof(q,doc,cfg,now):
     if initial.get('state')!='candidate_ready' or initial_attempt.get('status')!='complete' or initial_attempt.get('credential_fingerprint')!=fp or initial_attempt.get('kind')!='new_character_reference' or initial_attempt.get('day')!=today:return None
     identities=sorted({a['identity'],initial_attempt['identity']})
     if ref is not initial and (ref.get('initial_candidate_sha256')!=initial.get('candidate_sha256') or set(ref.get('review_rejection',{}).get('defects',[]))!={'face_readability','style_detail'}):return None
-    return {'reference_identity':a['identity'],'reference_identities':identities,'reference_run':a['run'],'reference_sha256':ref['candidate_sha256'],'reserved_neurons':a['neurons'],'credential_fingerprint':fp,'preflight_sha256':digest(canonical(p))}
+    return {'reference_identity':a['identity'],'reference_identities':identities,'reference_run':a['run'],'reference_sha256':registered_reference_sha(doc,ref),'reserved_neurons':a['neurons'],'credential_fingerprint':fp,'preflight_sha256':digest(canonical(p))}
 
 def scope_info(prepared,cfg):
     q,w,row,center,specs,_,_,info=prepared

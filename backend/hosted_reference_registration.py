@@ -89,16 +89,22 @@ def context(reader):
     if set(refs)!=OLD_IDS or any(not isinstance(r,dict) or r.get('approved') is not True or r.get('original') is not True for r in refs.values()):fail('registry_unexpected')
     return {'state':'available' if not saved else 'registration_unconfirmed','character':CHARACTER,'art_revision':row.get('art_revision'),'registry_sha256':digest(canonical(refs)),'index_sha256':digest(canonical(idx)),'approved_ids':sorted(refs),'write_eligible':not saved and f'{CH}:{VERSION}' not in idx['plans'] and _scope(q,reader,doc),'publication':False,'provider_called':False}
 
-def register(reader,body):
+def register(reader,body,*,composition=None):
     data,provenance=image_payload(body); q,inputs=_inputs(reader);idx,tag=_index(inputs);refs=idx['refs'];doc=q.ledger.read()[0];row=doc.get('art_jobs',{}).get(f'{CH}:{VERSION}',{})
     if set(refs)!=OLD_IDS or f'{CH}:{VERSION}' in idx['plans'] or doc.get('reference_registration') or not _scope(q,reader,doc) or body['art_revision']!=row.get('art_revision') or body['registry_sha256']!=digest(canonical(refs)) or body['index_sha256']!=digest(canonical(idx)):fail('registration_stale_or_held')
+    def exact_composition(d):
+        if composition is None:return True
+        from hosted_cf_reference_generation import composition_proof
+        return composition=={**(composition_proof(d) or {}),'png_sha256':body['png_sha256']}
+    if not exact_composition(doc):fail('registration_stale_or_held')
     originals=inputs._preflight_references(idx)
     if set(originals)!=OLD_IDS or any(digest(b)!=refs[k].get('sha256') for k,b in originals.items()) or body['png_sha256'] in {digest(b) for b in originals.values()}:fail('registry_invalid_or_duplicate_png')
     # Reuse the durable stage fence which existing alternate, Cloudflare and forward intake already honor.
     revision=uuid.uuid4().hex; fence={'kind':KIND,'chapter':CH,'version':VERSION,'job':row['job'],'revision':revision,'png_sha256':body['png_sha256'],'index_sha256':body['index_sha256'],'prior_gpu_hold':copy.deepcopy(gpu_hold(doc)),'prior_gpu_evidence':independent_gpu_evidence(doc,q.clock())}
     receipt={'state':'reserved','character':CHARACTER,'revision':revision,'png_sha256':body['png_sha256'],'index_sha256':body['index_sha256'],'registry_sha256':body['registry_sha256']}
+    if composition is not None:receipt['composition']=copy.deepcopy(composition)
     def reserve(d):
-        if d.get('reference_registration') or gpu_hold(d)!=fence['prior_gpu_hold'] or independent_gpu_evidence(d,q.clock())!=fence['prior_gpu_evidence'] or not _scope(q,reader,d):return False,False
+        if not exact_composition(d) or d.get('reference_registration') or gpu_hold(d)!=fence['prior_gpu_hold'] or independent_gpu_evidence(d,q.clock())!=fence['prior_gpu_evidence'] or not _scope(q,reader,d):return False,False
         r=d['art_jobs'][f'{CH}:{VERSION}'];
         if r.get('job')!=row['job'] or r.get('art_revision')!=body['art_revision']:return False,False
         d['forward_plan_stage']=copy.deepcopy(fence);d['reference_registration']=copy.deepcopy(receipt);return True,True
@@ -113,6 +119,7 @@ def register(reader,body):
         with tempfile.TemporaryDirectory(prefix='mh-original-ref-') as tmp:
             p=Path(tmp)/'ref.enc';p.write_bytes(cipher(inputs.key,f'visual-reference-v1:{CHARACTER}:{revision}',data));inputs.backend.put(oid,p)
         review={'checks':sorted(CHECKS),'note':body['review_note'].strip(),'png_sha256':body['png_sha256'],'original':True,'provenance':provenance,'reviewed_at':q.clock()}
+        if composition is not None:review['composition']=copy.deepcopy(composition)
         record={'id':oid,'revision':revision,'sha256':body['png_sha256'],'approved':True,'original':True,'review':review,'review_sha256':digest(canonical(review))}
         # Existing reader decrypts and verifies the actual object, not merely write success.
         if inputs._reference(CHARACTER,record)!=data:fail('registration_unconfirmed')
@@ -123,7 +130,7 @@ def register(reader,body):
         actual=inputs.read('visual-inputs-v1',inputs.index)
         if actual!=next_idx or inputs._reference(CHARACTER,actual['refs'][CHARACTER])!=data:fail('registration_unconfirmed')
         def complete(d):
-            if d.get('forward_plan_stage')!=fence or d.get('reference_registration')!={**receipt,'object_id':oid} or not _scope(q,reader,d,fence):return False,False
+            if not exact_composition(d) or d.get('forward_plan_stage')!=fence or d.get('reference_registration')!={**receipt,'object_id':oid} or not _scope(q,reader,d,fence):return False,False
             d['reference_registration'].update(state='complete',record_sha256=digest(canonical(record)),new_registry_sha256=digest(canonical(actual['refs'])));d.pop('forward_plan_stage');return True,True
         if not q.ledger.mutate(complete):fail('registration_unconfirmed')
     except Exception:fail('registration_unconfirmed')
