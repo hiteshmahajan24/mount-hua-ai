@@ -12,6 +12,59 @@ SPEAKER_REARM_COOLDOWN=30*60
 def content_hash(raw,legacy):
     return hashlib.sha256(json.dumps({'source':raw,'legacy':legacy,'model':MODEL,'review_schema':1},sort_keys=True,separators=(',',':'),ensure_ascii=False).encode('utf8')).hexdigest()
 
+MANUAL_OWNER_299='owner_reviewed_299_source_v1'
+KNOWN_299_SOURCE_SHA='eb64f1db97a35236ae243c39754f228f4e11d934eeeff5398927bb16452d6f9b'
+KNOWN_299_AMBIGUOUS_CUE='13435:13496'
+
+def manual_source_identity(source,ch):
+    from hosted_visual_worker import canonical,digest
+    archive=source.get();raw=archive['raw'][str(ch)];raw=raw.get('text') if isinstance(raw,dict) else raw;legacy=archive['plans'][str(ch)];plan=source.plan(ch)
+    if not isinstance(raw,str) or not raw or not isinstance(legacy,list) or not legacy or not isinstance(plan,list) or not plan:raise ArchiveError('Manual source unavailable')
+    identity={'source_sha256':digest(raw.encode('utf-8')),'legacy_plan_sha256':digest(canonical(legacy)),'base_plan_sha256':digest(canonical(plan)),'provider_attempt_identity':content_hash(raw,legacy)}
+    return raw,legacy,plan,identity
+
+def validate_owner_299(source,proof,decisions):
+    from hosted_local_speaker_review import make_local_receipt,apply_local_receipt
+    from hosted_speaker_attribution import canonical as speaker_name,key,VOICE
+    from hosted_cast_review import VOICE as PRESET_MAP
+    from hosted_visual_worker import canonical,digest
+    if not isinstance(proof,dict) or proof.get('state')!='verified' or proof.get('chapter')!=298 or proof.get('version')!='ce9a39725690455cb71592be5f0302e8' or {r.get('speaker') for r in proof.get('roles',[])}!={'Lee Song-Baek','Unnamed tournament audience / crowd'} or any(r.get('state')!='verified' or PRESET_MAP.get(r.get('voice'))!=r.get('qwen_preset') for r in proof['roles']):raise ArchiveError('Prior owner-reviewed voices unverified')
+    prior={key(r['speaker']):r['voice'] for r in proof['roles']};raw,legacy,plan,identity=manual_source_identity(source,299)
+    # Use only stable named voice mappings or the two exact approved prior roles.
+    if not isinstance(decisions,list) or len(decisions)>301:raise ArchiveError('Invalid owner review decisions')
+    for r in decisions:
+        if not isinstance(r,dict) or not isinstance(r.get('speaker'),str):raise ArchiveError('Invalid owner review decision')
+        actor=key(speaker_name(r['speaker']));expected=prior.get(actor,VOICE.get(actor))
+        if expected is None or r.get('voice')!=expected:raise ArchiveError('Owner review voice mapping changed')
+    receipt=make_local_receipt(raw,legacy,plan,decisions,reviewed=True);resolved=apply_local_receipt(raw,legacy,plan,receipt);unresolved=[f"{c['source_start']}:{c['source_end']}" for c in resolved if c['attribution']['confidence']=='unresolved']
+    # This exact source's independently flagged final thought must receive an
+    # explicit source-grounded decision even if a future analyzer labels it
+    # narration. Unreviewed ambiguity cannot silently become renderable.
+    if identity['source_sha256']==KNOWN_299_SOURCE_SHA and KNOWN_299_AMBIGUOUS_CUE not in {r['id'] for r in receipt['decisions']} and KNOWN_299_AMBIGUOUS_CUE not in unresolved:unresolved.append(KNOWN_299_AMBIGUOUS_CUE)
+    return identity,receipt,resolved,unresolved
+
+def apply_owner_299(source,doc,record):
+    from hosted_visual_worker import canonical,digest
+    from hosted_local_speaker_review import apply_local_receipt
+    if not isinstance(record,dict) or record.get('mode')!=MANUAL_OWNER_299 or record.get('state')!='complete' or record.get('chapter')!=299:raise ArchiveError('Owner receipt unverified')
+    raw,legacy,plan,identity=manual_source_identity(source,299)
+    if record.get('identity')!=identity or record.get('receipt_sha256')!=digest(canonical(record.get('receipt'))) or record.get('prior_proof_sha256')!=digest(canonical(record.get('prior_proof'))):raise ArchiveError('Owner receipt identity changed')
+    attempt=doc.get('speaker_attempts',{}).get(identity['provider_attempt_identity'],{})
+    if attempt.get('status')!='unavailable' or attempt.get('chapter')!=299 or attempt.get('groq_attempt') or digest(canonical(attempt))!=record.get('historical_attempt_sha256'):raise ArchiveError('Historical speaker attempt changed')
+    # Revalidate both actual source plans, exact prior archived source-reviewed
+    # mapping snapshot, and every literal source evidence span before rendering.
+    p_raw,_,p_plan,_=manual_source_identity(source,298);proof=record['prior_proof']
+    if digest(p_raw.encode('utf-8'))!=proof.get('source_sha256') or digest(canonical(p_plan))!=proof.get('plan_sha256'):raise ArchiveError('Prior voice source changed')
+    old=record['receipt'];decisions=[{k:v for k,v in row.items() if k not in ('evidence_sha256','individual_identity')} for row in old['decisions']];_,verified,resolved,unresolved=validate_owner_299(source,proof,decisions)
+    if verified!=old or unresolved or digest(canonical(resolved))!=record.get('resolved_plan_sha256'):raise ArchiveError('Owner receipt remains incomplete')
+    cast=record.get('cast_receipt')
+    if cast is not None:
+        from hosted_cast_review import make_cast_receipt,apply_cast_receipt
+        if make_cast_receipt(raw,resolved,cast.get('scenes'),[])!=cast or cast.get('remaining_collisions'):raise ArchiveError('Owner cast receipt unverified')
+        resolved=apply_cast_receipt(raw,resolved,cast)
+    elif nearby_collisions(resolved):raise ArchiveError('Owner cast review incomplete')
+    return resolved
+
 class DurableSpeakerReviewer:
     def __init__(self,ledger,provider,clock=time.time,groq=None):
         self.ledger=ledger;self.provider=provider;self.clock=clock;self.groq=groq
@@ -103,6 +156,12 @@ class DurableSpeakerReviewer:
             return True,dict(row)
         return self.ledger.mutate(op)
     def resolve(self,source,ch):
+        if ch==299:
+            doc=self.ledger.read()[0];manual=doc.get('manual_owner_speaker_reviews',{}).get('299')
+            if manual is not None:
+                try:plan=apply_owner_299(source,doc,manual)
+                except (ArchiveError,ValueError,TypeError,KeyError):return {'plan':None,'deferred':False,'audit':{'review_status':'owner_receipt_unverified','legacy_fallback':False,'manual_owner_receipt':True}}
+                return {'plan':plan,'deferred':False,'audit':{'review_status':'verified_owner_source_receipt','unresolved':0,'total':len(plan),'legacy_fallback':False,'manual_owner_receipt':True,'manual_cast_verified':manual.get('cast_receipt') is not None}}
         if ch<getattr(source,'min_chapter',1):
             return {'plan':source.render_plan(ch),'deferred':False,'audit':{'review_status':'outside_requested_scope','legacy_fallback':False}}
         plan=source.plan(ch)

@@ -221,11 +221,11 @@ class LeasedResponse(FileResponse):
         try:await super().__call__(scope,receive,send)
         finally:self.lease.__exit__(None,None,None)
 
-async def bounded_body(request):
+async def bounded_body(request,limit=16384):
     data=bytearray()
     async for part in request.stream():
         data.extend(part)
-        if len(data)>16384:raise HTTPException(413,'Request too large')
+        if len(data)>limit:raise HTTPException(413,'Request too large')
     return bytes(data)
 
 LOGIN_HTML='''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Private sign-in</title><link rel="stylesheet" href="/login.css"><main><p class="eyebrow">PRIVATE ACCESS</p><h1>Private sign-in</h1><p class="intro">Authorized owner access only.</p><form action="/login" method="post"><label for="password">Password</label><input id="password" type="password" name="password" required autocomplete="current-password"><input type="hidden" name="csrf" value="{csrf}"><button type="submit">Sign in</button></form></main></html>'''
@@ -314,6 +314,48 @@ def prior_voice_proof_298(reader):
             voice,preset=next(iter(pairs));roles.append({'speaker':name,'state':'verified','voice':voice,'qwen_preset':preset,'confidence_categories':sorted(conf),'cue_count':len(relevant),'proof':'archive_checkpoint_plan_and_manifest' if checkpoint_verified else 'validated_prior_source_review_not_rendered_proof'})
         return {'state':'verified' if all(r['state']=='verified' for r in roles) else 'partial' if any(r['state']=='verified' for r in roles) else 'held','chapter':298,'version':VOICE_PROOF_298_VERSION,'source_sha256':digest(raw.encode('utf-8')),'plan_sha256':digest(canonical(rendered_plan)),'manifest_sha256':manifest_sha,'checkpoint_plan_manifest_verified':checkpoint_verified,'validated_review_kinds':review_kind,'roles':roles,'provider_called':False,'writes':False}
     except (ArchiveError,AttributeError,KeyError,TypeError,ValueError,OSError,ImportError):return held('prior_voice_proof_unavailable')
+
+VOICE_REVIEW_299_JS="""(()=>{'use strict';const $=x=>document.getElementById(x),f=$('voice-review'),file=$('voice-file'),confirm=$('voice-confirm'),validate=$('voice-validate'),admit=$('voice-admit'),out=$('voice-result'),api='/api/recovery/voice-review-299';let context=null,validated=null,busy=false;function controls(){validate.disabled=busy||!context||!file.files[0]||!confirm.checked;admit.disabled=busy||!validated||!confirm.checked}async function read(){try{const r=await fetch(api,{credentials:'same-origin',cache:'no-store'});if(!r.ok)throw Error();const d=await r.json();$('voice-context').textContent=JSON.stringify(d,null,2);context=d.state==='review_context_verified'?d.context:null}catch{$('voice-context').textContent='Review context unavailable.'}controls()}for(const el of [file,confirm])el.addEventListener('change',()=>{validated=null;controls()});async function send(kind,body){busy=true;controls();try{const r=await fetch(api+'/'+kind,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':f.dataset.csrf},body:JSON.stringify(body)});const data=await r.json();out.textContent=JSON.stringify(data,null,2);if(kind==='validate'&&r.ok&&data.state==='review_complete_validated'&&data.write_eligible===true)validated=body;else validated=null;if(kind==='admit')context=null}catch{out.textContent='Outcome unconfirmed. Read authoritative status before any further action.';validated=null;context=null}finally{busy=false;controls()}}f.addEventListener('submit',async e=>{e.preventDefault();if(validate.disabled)return;try{const b=file.files[0];if(b.size>200000)throw Error();const d=JSON.parse(await b.text());const body={confirm:true,context,decisions:d.decisions};if('cast_scenes' in d)body.cast_scenes=d.cast_scenes;await send('validate',body)}catch{out.textContent='Invalid review JSON.';validated=null;controls()}});admit.addEventListener('click',()=>{if(!admit.disabled&&validated)void send('admit',validated)});read()})();"""
+
+def owner_voice_review_299(reader,body=None,*,admit=False):
+    from hosted_speaker_auto import manual_source_identity,validate_owner_299,MANUAL_OWNER_299
+    from hosted_visual_worker import canonical,digest
+    from hosted_forward_owner_plan import approved_chapter,quiescent_provider
+    from hosted_gpu_hold import gpu_hold
+    from hosted_cloudflare_image import idle,provider_active
+    from hosted_batch_recovery import readiness_probe_active
+    def held(reason,**extra):return {'state':'held','chapter':299,'reason':reason,'provider_called':False,'queued':False,**extra}
+    try:
+        broker=reader.broker;source=broker.source;ledger=broker.ledger;q=broker.art_queue;doc=ledger.read()[0];row=doc.get('jobs',{}).get('299',{});center=reader.archive.center();raw,legacy,base,identity=manual_source_identity(source,299);proof=prior_voice_proof_298(reader)
+        if center!=295 or reader.store.progress().get('current')!='295' or not broker.eligible(row) or str(299) in reader.store.catalog()['chapters'] or source.has_review(299) or proof.get('state')!='verified' or proof.get('checkpoint_plan_manifest_verified') is not False:return held('current_owner_review_scope_unverified')
+        existing=doc.get('manual_owner_speaker_reviews',{}).get('299')
+        if existing:return {'state':'reviewed_receipt_admitted','chapter':299,'queued':row.get('state')=='queued','receipt_sha256':existing.get('receipt_sha256'),'provider_called':False}
+        attempt=doc.get('speaker_attempts',{}).get(identity['provider_attempt_identity'],{})
+        if row.get('chapter')!=299 or row.get('state')!='failed' or row.get('phase')!='speaker_attribution_review_required' or row.get('audio_checkpoints') or attempt.get('chapter')!=299 or attempt.get('status')!='unavailable' or attempt.get('groq_attempt') or any(k!=identity['provider_attempt_identity'] and isinstance(a,dict) and a.get('chapter')==299 for k,a in doc.get('speaker_attempts',{}).items()):return held('historical_speaker_attempt_unverified')
+        ph=digest(canonical(proof));historical=digest(canonical(attempt));scope={**identity,'center':center,'job':row['job'],'prior_proof_sha256':ph,'historical_attempt_sha256':historical}
+        def allowed(d):
+            u=d.get('cloudflare_image_usage',{});return not d.get('gpu_hold') and not gpu_hold(d) and not d.get('forward_plan_stage') and not readiness_probe_active(d,time.time()) and quiescent_provider(d) and not provider_active(u) and u.get('scene_epoch_298',{}).get('state')=='complete' and idle(d) and approved_chapter(q,d,298,VOICE_PROOF_298_VERSION) and not any(a.get('status')=='reserved' or a.get('groq_attempt',{}).get('status') in ('authorized','reserved') for a in d.get('speaker_attempts',{}).values())
+        if body is None:return {'state':'review_context_verified','chapter':299,'context':scope,'unresolved_ids':[f"{c['source_start']}:{c['source_end']}" for c in base if c['attribution']['confidence']=='unresolved'],'base_cue_count':len(base),'review_cues':[{'id':f"{c['source_start']}:{c['source_end']}",'kind':c['kind'],'speaker':c['speaker'],'voice':c['voice'],'confidence':c['attribution']['confidence']} for c in base if c['kind']!='narration'],'cue_boundaries':[[c['source_start'],c['source_end']] for c in base],'source_length':len(raw),'prior_roles':proof['roles'],'write_eligible':allowed(doc),'provider_called':False,'queued':False}
+        if not isinstance(body,dict) or set(body) not in ({'confirm','context','decisions'},{'confirm','context','decisions','cast_scenes'}) or body['confirm'] is not True or body['context']!=scope:return held('review_confirmation_or_identity_changed')
+        _,receipt,resolved,unresolved=validate_owner_299(source,proof,body['decisions'])
+        if unresolved:return held('review_remains_ambiguous',unresolved_ids=unresolved,validated_decision_count=len(receipt['decisions']))
+        cast_receipt=None
+        if 'cast_scenes' in body:
+            from hosted_cast_review import make_cast_receipt
+            cast_receipt=make_cast_receipt(raw,resolved,body['cast_scenes'],[])
+            if cast_receipt.get('remaining_collisions'):return held('reviewed_cast_collision_remaining')
+        else:
+            from hosted_speaker_auto import nearby_collisions
+            if nearby_collisions(resolved):return held('exact_cast_scene_review_required')
+        if not admit:return {'state':'review_complete_validated','chapter':299,'receipt_sha256':digest(canonical(receipt)),'resolved_plan_sha256':digest(canonical(resolved)),'write_eligible':allowed(doc),'provider_called':False,'queued':False}
+        if not allowed(doc):return held('chapter_298_or_shared_worker_not_settled')
+        record={'mode':MANUAL_OWNER_299,'state':'complete','chapter':299,'identity':identity,'receipt':receipt,'receipt_sha256':digest(canonical(receipt)),'resolved_plan_sha256':digest(canonical(resolved)),'prior_proof':proof,'prior_proof_sha256':ph,'historical_attempt_sha256':historical,'cast_receipt':cast_receipt,'prior_audio_row_sha256':digest(canonical(row)),'owner_reviewed_at':time.time()}
+        def op(d):
+            if d.get('manual_owner_speaker_reviews',{}).get('299') or d.get('jobs',{}).get('299')!=row or digest(canonical(d.get('speaker_attempts',{}).get(identity['provider_attempt_identity'],{})))!=historical or not allowed(d) or reader.archive.center()!=center or reader.store.progress().get('current')!='295' or str(299) in reader.store.catalog()['chapters'] or manual_source_identity(source,299)[3]!=identity:return False,False
+            d.setdefault('manual_owner_speaker_reviews',{})['299']=record;d['jobs']['299'].update(state='queued',phase='owner_source_review_verified',updated=time.time());return True,True
+        if not ledger.mutate(op):return held('review_admission_unconfirmed')
+        return {'state':'reviewed_receipt_admitted','chapter':299,'receipt_sha256':record['receipt_sha256'],'queued':True,'provider_called':False}
+    except (ArchiveError,AttributeError,KeyError,TypeError,ValueError,OSError,ImportError):return held('local_review_validation_failed')
 
 def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
     frontend=Path(frontend).resolve() if frontend is not None else None
@@ -667,6 +709,21 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
         if not isinstance(body,dict) or set(body)!={'confirm','quota_confirmed','center'} or body['confirm'] is not True or body['quota_confirmed'] is not True or type(body['center']) is not int or not 1<=body['center']<=999999:raise HTTPException(400,'Explicit fixed-window and free quota confirmation required')
         if not reader.broker:raise HTTPException(503,'Remote render worker not configured')
         return await run_in_threadpool(reader.broker.authorize_batch_recovery,body['center'],quota_confirmed=True)
+    @app.get('/recovery/voice-review-299')
+    def voice_review_299_page(request:Request):
+        from html import escape
+        csrf=escape(request.state.session['csrf'],quote=True)
+        return HTMLResponse(f"<html><meta charset='utf-8'><title>Private 299 speaker review</title><link rel='stylesheet' href='/assets/recovery.css'><main class='recovery'><h1>Chapter 299 source-reviewed speaker decisions</h1><p>No provider request. Every uncertain cue remains held. Only complete source and cast review may queue speech, after chapter 298 is fully approved.</p><pre id='voice-context'>Reading exact context…</pre><form id='voice-review' data-csrf='{csrf}'><label>Reviewed decisions JSON (optional cast_scenes, no chapter text)<input id='voice-file' type='file' accept='application/json,.json' required></label><label><input id='voice-confirm' type='checkbox'> I reviewed each exact cue and the voice and cast evidence. No ambiguous cue is guessed.</label><button id='voice-validate' type='submit' disabled>Validate read-only</button></form><button id='voice-admit' disabled>Admit fully verified review and queue 299</button><pre id='voice-result' role='status'></pre></main><script src='/recovery/voice-review-299/script.js' defer></script></html>")
+    @app.get('/recovery/voice-review-299/script.js')
+    def voice_review_299_js():return Response(VOICE_REVIEW_299_JS,media_type='application/javascript')
+    @app.get('/api/recovery/voice-review-299')
+    def voice_review_299_context():return owner_voice_review_299(reader)
+    @app.post('/api/recovery/voice-review-299/validate')
+    @app.post('/api/recovery/voice-review-299/admit')
+    async def voice_review_299_submit(request:Request):
+        try:body=json.loads(await bounded_body(request,limit=262144))
+        except (TypeError,ValueError,UnicodeError):raise HTTPException(400) from None
+        return await run_in_threadpool(owner_voice_review_299,reader,body,admit=request.url.path.endswith('/admit'))
     @app.get('/api/recovery/voice-proof-298')
     def voice_proof_298():return prior_voice_proof_298(reader)
     @app.post('/api/render/{chapter}/rearm-speaker',status_code=202)

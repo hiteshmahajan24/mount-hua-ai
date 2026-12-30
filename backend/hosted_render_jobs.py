@@ -377,9 +377,10 @@ class RenderBroker:
                 if str(ch) in self.store.catalog()['chapters']:
                     self._mark(ch,jid,'already_archived',0,0,'complete',claim=claim);continue
                 try:
+                    manual_owner_receipt=False;manual_cast_verified=False
                     if self.reviewer and ch>=getattr(self.source,'min_chapter',1):
                         self._mark(ch,jid,'speaker_review',0,0,claim=claim)
-                        outcome=self.reviewer.resolve(self.source,ch);audit=outcome['audit']
+                        outcome=self.reviewer.resolve(self.source,ch);audit=outcome['audit'];manual_owner_receipt=audit.get('manual_owner_receipt') is True;manual_cast_verified=audit.get('manual_cast_verified') is True
                         if outcome['deferred']:
                             self._mark(ch,jid,'speaker_review_cooldown',0,0,'queued',audit,claim=claim);return
                         plan=outcome['plan']
@@ -389,11 +390,11 @@ class RenderBroker:
                     else:plan=self.source.render_plan(ch)
                     # Only future, verified plans go through new automatic casting.
                     # Reviewed explicit scene receipts already validate their own cast.
-                    if ch>=getattr(self.source,'min_chapter',1) and plan and all('kind' in cue for cue in plan) and str(ch) not in self.source.get().get('cast_reviews',{}):
+                    if ch>=getattr(self.source,'min_chapter',1) and plan and all('kind' in cue for cue in plan) and str(ch) not in self.source.get().get('cast_reviews',{}) and not manual_cast_verified:
                         plan,cast_audit=future_cast(self.ledger,plan,ch)
                         if cast_audit['cast_review_required']:
                             audit={'review_status':'cast_review_required','unresolved':0,'total':len(plan),**cast_audit,'legacy_fallback':False}
-                            if self.source.mode=='shadow' and not self.source.has_review(ch):
+                            if self.source.mode=='shadow' and not self.source.has_review(ch) and not manual_owner_receipt:
                                 audit['legacy_fallback']=True
                                 plan=self.source.get()['plans'][str(ch)]
                                 self._mark(ch,jid,'cast_review_shadow_fallback',0,len(plan),'running',audit,claim=claim)
