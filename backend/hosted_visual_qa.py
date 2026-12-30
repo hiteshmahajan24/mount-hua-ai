@@ -294,6 +294,71 @@ def manual_repair_metadata(row,specs):
             check(repair.get('receipt'),pos,repair['attempt'])
     return signature(row)
 
+MAX_BATCH_REVIEW_BYTES=128*1024
+
+def batch_review_metadata(reader,ch,v):
+    """Read-only exact ledger identities, never claim visual inspection."""
+    center,q,w,row,current=selected_row(reader,ch,v)
+    if not row.get('alternate_intake') or row.get('candidate_upload') or row.get('repair_pending') or row.get('claim'):raise ArtError('Exact complete alternate candidate set required')
+    registry=digest(canonical(w.inputs.read('visual-inputs-v1',w.inputs.index)))
+    out=[]
+    for scene in row['scenes']:
+        name=scene['id'];fp=scene_fingerprint(row,name);old=row.get('qa_scene_receipts',{}).get(name)
+        out.append({'scene':name,'candidate':fp,'receipt_state':'recorded' if old else 'not_recorded',**({'decision':old['decision'],'image_sha256':old['image_sha256'],'receipt_sha256':digest(canonical(old))} if old else {})})
+    return {'state':'metadata_only','chapter':ch,'version':v,'full_candidate':signature(row),'registry_sha256':registry,'checks':CHECKS,'scenes':out,'publication':False}
+
+def review_exact_batch(reader,ch,v,body):
+    """Record genuine individually inspected alternate candidates in one CAS.
+    Read exact registry/plan/audio and all approved references once; decrypt
+    every *selected* current image independently. Structural full coverage
+    remains checked and publication still decrypts all scenes and detects
+    duplicates. No render, repair, publication, or partial batch writes.
+    """
+    keys={'confirm','full_candidate','registry_sha256','decisions'}
+    h64=lambda x:isinstance(x,str) and bool(re.fullmatch('[0-9a-f]{64}',x))
+    if not isinstance(body,dict) or set(body)!=keys or body['confirm'] is not True or not h64(body['full_candidate']) or not h64(body['registry_sha256']) or not isinstance(body['decisions'],list) or not 1<=len(body['decisions'])<=120:raise ReviewOutcome('not_accepted','invalid_review_attestation')
+    decisions=body['decisions'];names=[]
+    for item in decisions:
+        if not isinstance(item,dict) or set(item)!={'candidate','scene','image_sha256','decision','checks','note'} or not isinstance(item['scene'],str) or not re.fullmatch('scene-[0-9]{3}',item['scene']) or not h64(item['candidate']) or not h64(item['image_sha256']) or item['scene'] in names or not isinstance(item['note'],str) or len(item['note'].strip())<12:raise ReviewOutcome('not_accepted','invalid_review_attestation')
+        names.append(item['scene'])
+    from hosted_alt_candidate import context,request_for,verify_alternate
+    # One fresh immutable context validates all original reference bytes.
+    # No provider or public artwork operation; context reads existing source,
+    # exact archive cues, original refs and candidate plan.
+    for attempt in range(2):
+        try:
+            archive=reader.store.catalog()['chapters'].get(str(ch),{})
+            archive_fp=digest(canonical(archive['archive']))
+            q,w,row,center,specs,timings,_,info=context(reader,ch,v,names[0])
+            full=manual_repair_metadata(row,specs)
+            if full!=body['full_candidate'] or info['registry_sha256']!=body['registry_sha256'] or any(n in row.get('qa_scene_receipts',{}) for n in names):raise ReviewOutcome('not_accepted','candidate_changed')
+            if digest(canonical(reader.store.catalog()['chapters'][str(ch)]['archive']))!=archive_fp:raise ReviewOutcome('not_accepted','candidate_changed')
+            records={};seen=set()
+            for item in decisions:
+                name=item['scene'];pos,prior,rep=selected_candidate_receipt(row,name);fp=scene_fingerprint(row,name)
+                if fp!=item['candidate']:raise ReviewOutcome('not_accepted','candidate_changed')
+                req=request_for(specs[pos],row['candidate_plan_hash'],pos,prior['origin'],rep)
+                b=verify_alternate(w.storage.read(row,prior),req,prior)
+                sha=digest(b)
+                if sha!=item['image_sha256'] or sha in seen:raise ReviewOutcome('not_accepted','candidate_changed')
+                seen.add(sha);r=receipt(row,fp,{'id':name,'image':{'sha256':sha}},item);r['scope']='exact_scene_qa_v1';records[name]=r
+            break
+        except MetadataReadChanged:
+            if attempt==0:continue
+            raise ReviewOutcome('not_accepted','metadata_read_changed') from None
+        except ReviewOutcome:raise
+        except (ArtError,ArchiveError,KeyError,TypeError,ValueError,OSError):raise ReviewOutcome('not_accepted','candidate_unavailable') from None
+    def op(doc):
+        current=doc.get('art_jobs',{}).get(f'{ch}:{v}');cat=reader.store.catalog()['chapters'].get(str(ch),{})
+        if reader.archive.center()!=center or cat.get('version')!=v or cat.get('archive',{}).get('state')!='verified' or digest(canonical(cat['archive']))!=archive_fp or not current or not q.eligible(current) or q.already_approved(ch,v) or manual_repair_metadata(current,specs)!=full or any(n in current.get('qa_scene_receipts',{}) or scene_fingerprint(current,n)!=records[n]['candidate'] for n in names):raise ReviewOutcome('not_accepted','candidate_changed')
+        if digest(canonical(w.inputs.read('visual-inputs-v1',w.inputs.index)))!=body['registry_sha256']:raise ReviewOutcome('not_accepted','reference_registry_changed')
+        entries=current.setdefault('qa_scene_receipts',{});entries.update(records)
+        return True,{'state':'batch_recorded','recorded_count':len(records),'full_candidate':full,'receipts':[{'scene':n,'candidate':r['candidate'],'image_sha256':r['image_sha256'],'decision':r['decision'],'receipt_sha256':digest(canonical(r))} for n,r in records.items()],'publication':False,'provider_called':False,'repair_queued':False}
+    def verify(doc):
+        current=doc.get('art_jobs',{}).get(f'{ch}:{v}',{})
+        return bool(current and signature(current)==full and all(current.get('qa_scene_receipts',{}).get(n)==r and scene_fingerprint(current,n)==r['candidate'] for n,r in records.items()))
+    return mutate_exact_review(q,op,verify)
+
 def manual_repair_idle(doc):
     """A provider denial remains held; never race any active/uncertain work."""
     from hosted_alt_candidate import cloudflare_intake_guard
@@ -454,6 +519,31 @@ def install(app,reader,art,verify):
             with lock:return fn(*args)
         except (ArtError,ArchiveError,KeyError,TypeError,ValueError,OSError) as exc:
             raise HTTPException(409,'Visual review held; no review or publication assumed confirmed.') from None
+    @app.get('/review-batch/{chapter}/{version}')
+    def batch_page(chapter:int,version:str,request:Request):
+        guarded(selected_row,reader,chapter,version)
+        csrf=html.escape(request.state.session['csrf'],quote=True);endpoint=f'/api/art/{chapter}/{version}/review/batch'
+        return HTMLResponse(f'<html><meta charset="utf-8"><title>Private reviewed scene receipts</title><link rel="stylesheet" href="/visual-review.css"><body><h1>Record individually inspected scenes</h1><p>Only submit scenes you already genuinely inspected against their source, candidate and reference images. Exact fingerprints and image hashes are required. Approvals require all six checks; rejects require a specific visible defect. This does not render, repair or publish anything. No partial writes.</p><pre id="batch-context">Reading private metadata…</pre><form id="review-batch" data-csrf="{csrf}" data-endpoint="{endpoint}"><label>Exact reviewed JSON file<input id="batch-file" type="file" accept="application/json,.json"></label><label><input id="batch-confirm" type="checkbox">I confirm each submitted decision reflects actual independent visual inspection.</label><button id="batch-submit" disabled>Record exact selected receipts once</button></form><pre id="batch-result" role="status"></pre><script src="/visual-review-batch.js" defer></script></body></html>')
+    @app.get('/visual-review-batch.js')
+    def batch_js():return Response("(()=>{'use strict';const $=x=>document.getElementById(x),f=$('review-batch'),file=$('batch-file'),confirm=$('batch-confirm'),go=$('batch-submit'),out=$('batch-result'),api=f.dataset.endpoint;let current=null,busy=false;function controls(){go.disabled=busy||!current||!file.files[0]||!confirm.checked}file.onchange=confirm.onchange=controls;fetch(api,{credentials:'same-origin',cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>{if(!d||d.state!=='metadata_only')throw Error();current=d;$('batch-context').textContent=JSON.stringify(d,null,2);controls()}).catch(()=>{$('batch-context').textContent='Exact metadata unavailable; no submission authorized.'});f.onsubmit=async e=>{e.preventDefault();if(go.disabled)return;busy=true;controls();try{const chosen=file.files[0];if(chosen.size>131072)throw Error();const d=JSON.parse(await chosen.text());if(d.full_candidate!==current.full_candidate||d.registry_sha256!==current.registry_sha256||!Array.isArray(d.decisions))throw Error();const body={confirm:true,full_candidate:d.full_candidate,registry_sha256:d.registry_sha256,decisions:d.decisions};const r=await fetch(api,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':f.dataset.csrf},body:JSON.stringify(body)});const result=await r.json();out.textContent=JSON.stringify(result,null,2);if(!r.ok)out.textContent+='\\nCheck exact current receipts before any new action.'}catch{out.textContent='Submission outcome unconfirmed or input changed. Read exact current receipts before any action.'}finally{current=null;controls()}}})();",media_type='application/javascript')
+    @app.get('/api/art/{chapter}/{version}/review/batch')
+    def batch_status(chapter:int,version:str):
+        return guarded(batch_review_metadata,reader,chapter,version)
+    @app.post('/api/art/{chapter}/{version}/review/batch')
+    async def batch_submit(chapter:int,version:str,request:Request):
+        raw=bytearray()
+        async for part in request.stream():
+            raw.extend(part)
+            if len(raw)>MAX_BATCH_REVIEW_BYTES:raise HTTPException(413)
+        try:body=json.loads(raw)
+        except (ValueError,UnicodeError):raise HTTPException(400) from None
+        if not isinstance(body,dict):raise HTTPException(400)
+        def run():
+            try:
+                with lock:return review_exact_batch(reader,chapter,version,body)
+            except ReviewOutcome as exc:return JSONResponse({'state':exc.state,'category':exc.category,'publication':False},status_code=409)
+            except Exception:return JSONResponse({'state':'unconfirmed','category':'metadata_readback_unconfirmed','publication':False},status_code=409)
+        return await run_in_threadpool(run)
     @app.get('/visual-scene-review.js')
     def partial_js():return Response(PARTIAL_JS,media_type='application/javascript')
     @app.get('/review-scene/{chapter}/{version}/{scene}')

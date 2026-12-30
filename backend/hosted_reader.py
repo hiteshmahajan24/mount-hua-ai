@@ -368,6 +368,54 @@ def owner_voice_review_299(reader,body=None,*,admit=False):
         return {'state':'reviewed_receipt_admitted','chapter':299,'receipt_sha256':record['receipt_sha256'],'queued':True,'provider_called':False,'worker_wake_requested':woken}
     except (ArchiveError,AttributeError,KeyError,TypeError,ValueError,OSError,ImportError):return held('local_review_validation_failed')
 
+def exact_audio_job_diagnostics(reader,ch,job):
+    """Private sanitized durable metadata only; no wake, source, media or provider check."""
+    from hosted_gpu_hold import gpu_hold
+    from services.private_archive import _id
+    if type(ch) is not int or not 1<=ch<=999999 or not isinstance(job,str) or not re.fullmatch('[0-9a-f]{32}',job):raise HTTPException(400,'Invalid audio job identity')
+    broker=reader.broker
+    if not broker:raise HTTPException(503,'Audio metadata unavailable')
+    with broker.ledger.lock:doc=broker.ledger.read()[0]
+    row=doc.get('jobs',{}).get(str(ch),{})
+    if row.get('chapter')!=ch or row.get('job')!=job or not broker.eligible(row):raise HTTPException(404,'Exact audio job unavailable')
+    states={'queued','running','failed','complete'};phase=row.get('phase')
+    labels={'queued','auto_retry_queued','checkpoint_retry_queued','checking_source','speaker_review','speaker_review_cooldown','speaker_review_rearmed','speaker_attribution_review_required','cast_review_required','speaker_review_shadow_fallback','speaker_review_verified','cast_review_shadow_fallback','source_plan_verified','validating_final_audio','archiving','publishing_catalog','verified_in_drive','already_archived','recovered_after_idle_runtime','checkpoint_crash_recovered','checkpoint_paused'}
+    progress={'Validating remote request':'validating_remote_request','Checking free T4 eligibility':'checking_free_t4_eligibility','Allocating free T4 GPU':'allocating_free_t4_gpu','GPU allocated; starting session':'gpu_allocated_starting_session','Checking secure Colab file transfer':'checking_secure_file_transfer','File transfer verified; uploading render request':'uploading_verified_request','Generating audio on free Colab GPU; this may take several minutes':'generating_audio','Merging verified GPU batches':'merging_verified_batches','Remote audio generated; downloading result ZIP':'downloading_audio_result','Releasing temporary Colab GPU':'releasing_temporary_gpu'}
+    stage=phase if isinstance(phase,str) and phase in labels else progress.get(phase,'other') if isinstance(phase,str) else 'other';batch=None
+    if isinstance(phase,str):
+        m=re.fullmatch(r'(Verified and saved GPU batch|Rendering verified GPU batch) ([0-9]{1,3})/([0-9]{1,3})(?: \(([1-4]) assets\))?',phase)
+        if m and 1<=int(m[2])<=int(m[3])<=76:
+            stage='saved_gpu_batch' if m[1].startswith('Verified') else 'rendering_gpu_batch';batch={'index':int(m[2]),'total':int(m[3])}
+        m=re.fullmatch(r'Restored ([0-9]{1,3}) verified Drive speech cues',phase)
+        if m and 1<=int(m[1])<=301:stage='restored_verified_speech_cues'
+    done=row.get('done');total=row.get('total')
+    if type(done) is not int or type(total) is not int or not 0<=done<=total<=301:done=total=None
+    cp=row.get('audio_checkpoints');counts={'state':'not_initialized','total_batches':None,'verified_batches':None,'verified_cues':None,'reserved_batches':None,'missing_batches':None}
+    if cp is not None:
+        counts['state']='metadata_unverified'
+        try:
+            ctx=cp['context'];parts=ctx['parts'];receipts=cp['receipts'];h64=lambda v:isinstance(v,str) and bool(re.fullmatch('[0-9a-f]{64}',v))
+            if set(ctx)!={'schema','plan_sha256','manifest_sha256','parts'} or ctx['schema']!=1 or not h64(ctx['plan_sha256']) or not h64(ctx['manifest_sha256']) or not isinstance(parts,list) or not 1<=len(parts)<=76 or any(not h64(x) for x in parts) or not isinstance(receipts,dict) or len(receipts)>len(parts) or total is None or not total or len(parts)!=(total+3)//4:raise ValueError()
+            verified=reserved=verified_cues=0;revisions=set()
+            for k,r in receipts.items():
+                if not isinstance(k,str) or not re.fullmatch('0|[1-9][0-9]{0,2}',k):raise ValueError()
+                i=int(k)
+                if not 0<=i<len(parts) or type(r.get('index')) is not int or r['index']!=i or r.get('request_sha256')!=parts[i] or r.get('slots')!=[f'qwen-{j+1:04d}' for j in range(i*4,min(i*4+4,total))]:raise ValueError()
+                _id(r['id'])
+                if r.get('state')=='verified':
+                    rev=r.get('model_revision')
+                    if not h64(r.get('sha256')) or not isinstance(rev,str) or not re.fullmatch('[0-9a-f]{40}',rev) or not rev.startswith('0c0e305'):raise ValueError()
+                    revisions.add(rev);verified+=1;verified_cues+=len(r['slots'])
+                elif r.get('state')=='reserved':reserved+=1
+                else:raise ValueError()
+            if len(revisions)>1:raise ValueError()
+            counts={'state':'authenticated_receipt_metadata','total_batches':len(parts),'verified_batches':verified,'verified_cues':verified_cues,'reserved_batches':reserved,'missing_batches':len(parts)-verified-reserved}
+        except (KeyError,TypeError,AttributeError,ValueError,ArchiveError):pass
+    hold=gpu_hold(doc)
+    # Worker stages are recorded progress, NOT a fresh official runtime query.
+    # Existing account hold is the only persisted official failure evidence.
+    return {'state':row['state'] if row.get('state') in states else 'unknown','chapter':ch,'job':job,'phase':stage,'phase_batch':batch,'done':done,'total':total,'updated':row.get('updated') if type(row.get('updated')) in (int,float) else None,'checkpoints':counts,'official_runtime_checked':False,'current_runtime_count':None,'account_gpu_hold':hold,'worker_woken':False,'provider_called':False,'media_downloaded':False,'checkpoint_scope':'Previously readback-verified receipts only; no fresh audio bytes or runtime verification.'}
+
 def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
     frontend=Path(frontend).resolve() if frontend is not None else None
     if frontend is not None and not (frontend/"index.html").is_file():return create_app()
@@ -552,6 +600,10 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
     def catalog(request:Request):
         rows=reader.catalog()['chapters'];progress=reader.store.progress()
         return {'chapters':[{'chapter':int(ch),**{k:row[k] for k in ('title','version','duration','source_text_authorized')}} for ch,row in sorted(rows.items(),key=lambda k:int(k[0]))],'progress':progress,'csrf':request.state.session['csrf']}
+    @app.get('/api/audio-job/{chapter}/{job}/diagnostics')
+    def audio_job_diagnostics(chapter:int,job:str):
+        try:return exact_audio_job_diagnostics(reader,chapter,job)
+        except (ArchiveError,ValueError,TypeError,KeyError,AttributeError):raise HTTPException(503,'Audio metadata unavailable') from None
     @app.get('/api/work-queue/diagnostics')
     def work_queue_diagnostics():
         if not reader.broker:raise HTTPException(503,'Remote render worker not configured')
