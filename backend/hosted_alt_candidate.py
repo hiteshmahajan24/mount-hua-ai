@@ -51,6 +51,37 @@ def reference_metadata(name,record):
     if not isinstance(record.get('revision'),str) or not re.fullmatch('[0-9a-f]{32}',record['revision']) or not isinstance(record.get('sha256'),str) or not re.fullmatch('[0-9a-f]{64}',record['sha256']):raise ArtError('Approved reference identity invalid')
     _id(record.get('id'));return record['sha256']
 
+def verify_forward_readback(ch,v,center,blob,count,row,doc,index,plan):
+    # The import receipt records historic focus. Keep strict admission for all
+    # unstarted/new plans; allow only the existing fully checkpointed 298 epoch
+    # to be reviewed/repaired after the owner advances within its read window.
+    from hosted_forward_owner_plan import MODE as FORWARD_MODE,INDEPENDENT_298_MODE,POLICY,verify_text_array
+    rec=row.get('owner_plan_import',{})
+    if rec.get('mode') not in (FORWARD_MODE,INDEPENDENT_298_MODE):return
+    if center==295:return verify_text_array(ch,v,center,blob,count)
+    epoch=doc.get('cloudflare_image_usage',{}).get('scene_epoch_298',{})
+    historical=rec.get('center')
+    if (type(center) is not int or not 296<=center<=298 or ch!=298 or not center<=ch<=center+7
+        or type(historical) is not int or historical!=295 or rec.get('state')!='complete'
+        or rec.get('mode')!=INDEPENDENT_298_MODE or rec.get('scene_review_policy')!=POLICY
+        or rec.get('historical_planner_receipt',{}).get('outcome')!='historical_opaque_not_reclassified'
+        or row.get('chapter')!=ch or row.get('version')!=v or row.get('semantic_bound') is not True
+        or row.get('done')!=42 or row.get('total')!=42 or len(row.get('candidate_batches',[]))!=42
+        or row.get('state') not in ('queued','review_required')
+        or row.get('alternate_intake',{}).get('source')!=MODE
+        or row.get('alternate_intake',{}).get('plan_hash')!=row.get('candidate_plan_hash')
+        or rec.get('plan_sha256')!=digest(canonical(plan))
+        or digest(blob)!=row.get('cue_hash')
+        or epoch.get('mode')!='cf_independent_298_epoch_v1' or epoch.get('state')!='complete' or epoch.get('hold')
+        or epoch.get('chapter')!=ch or epoch.get('version')!=v or epoch.get('total')!=42
+        or any(epoch.get(k)!=row.get(k) for k in ('job','art_revision','cue_hash'))
+        or epoch.get('plan_hash')!=row.get('candidate_plan_hash')
+        or epoch.get('registry_sha256')!=digest(canonical(index))):
+        raise ArtError('Forward existing exact audio scope mismatch')
+    # Validate exact original source edition against the authenticated historic
+    # import receipt; current focus remains untouched and is checked above.
+    return verify_text_array(ch,v,historical,blob,count)
+
 def context(reader,ch,v,scene,*,cache=None):
     if type(ch) is not int or not re.fullmatch('[0-9a-f]{32}',v) or not re.fullmatch('scene-[0-9]{3}',scene):raise ArtError('Invalid intake target')
     q=reader.broker.art_queue;w=reader.broker.visual_worker;center=reader.archive.center()
@@ -87,8 +118,7 @@ def context(reader,ch,v,scene,*,cache=None):
             with (folder/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
     if digest(blob)!=row['cue_hash']:raise ArtError('Cue revision changed')
     cues=parse_final_cues(blob);raw=json.loads(blob)
-    from hosted_forward_owner_plan import MODE as FORWARD_MODE,INDEPENDENT_298_MODE,verify_text_array
-    if row.get('owner_plan_import',{}).get('mode') in (FORWARD_MODE,INDEPENDENT_298_MODE):verify_text_array(ch,v,center,blob,len(raw))
+    verify_forward_readback(ch,v,center,blob,len(raw),row,doc,index,plan)
     specs=semantic_scenes([c['id'] for c in cues],plan['beats'])
     timings=[{k:s[k] for k in ('id','first_cue','last_cue')} for s in specs]
     if row.get('semantic_bound') and row['scenes']!=timings:raise ArtError('Bound scene revision changed')
