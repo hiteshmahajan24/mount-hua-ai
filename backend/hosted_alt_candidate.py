@@ -191,7 +191,8 @@ def upload(reader,ch,v,scene,body,*,cloudflare_run=None,context_cache=None):
     with q.ledger.lock:durable=q.ledger.read()[0]
     from hosted_cf_298_epoch import candidate_epoch_allowed
     from hosted_cf_forward_chain import intake_allowed
-    if q.forward_priority_blocked(durable,row) and not (candidate_epoch_allowed(durable,ch,v,row,scene,cloudflare_run) or intake_allowed(durable,ch,v,row,scene,cloudflare_run)):raise ArtError('Chapter 296 has priority; staged plan grants no image work')
+    from hosted_cf_quality_repair import intake_allowed as quality_repair_allowed
+    if q.forward_priority_blocked(durable,row) and not (candidate_epoch_allowed(durable,ch,v,row,scene,cloudflare_run) or intake_allowed(durable,ch,v,row,scene,cloudflare_run) or quality_repair_allowed(durable,ch,v,row,scene,cloudflare_run)):raise ArtError('Chapter 296 has priority; staged plan grants no image work')
     cf=cloudflare_intake_guard(durable,ch,v,row,scene,cloudflare_run)
     if cf is not None and (not isinstance(body.get('provenance'),dict) or body['provenance'].get('provider')!='Cloudflare Workers AI' or body['provenance'].get('model')!=cf.get('model') or body['provenance'].get('generation_id')!='client-'+cloudflare_run):raise ArtError('Cloudflare candidate provenance mismatch')
     data=base64.b64decode(body['png_base64'],validate=True)
@@ -224,7 +225,7 @@ def upload(reader,ch,v,scene,body,*,cloudflare_run=None,context_cache=None):
     def reserve(doc):
         old=doc.get('art_jobs',{}).get(f'{ch}:{v}')
         if reader.archive.center()!=center or reader.store.catalog()['chapters'].get(str(ch),{}).get('version')!=v or not old or any(old.get(k)!=row.get(k) for k in ('job','art_revision','cue_hash','state','done','candidate_plan_hash','candidate_upload','repair_pending')):raise ArtError('Intake revision changed')
-        epoch_allowed=candidate_epoch_allowed(doc,ch,v,old,scene,cloudflare_run) or intake_allowed(doc,ch,v,old,scene,cloudflare_run)
+        epoch_allowed=candidate_epoch_allowed(doc,ch,v,old,scene,cloudflare_run) or intake_allowed(doc,ch,v,old,scene,cloudflare_run) or quality_repair_allowed(doc,ch,v,old,scene,cloudflare_run)
         if old.get('qa_publish_claim') or old.get('state') not in ('queued','failed') or not old.get('alternate_intake') and ((not gpu_hold(doc) and not epoch_allowed) or owner_review_hold(old) or old.get('candidate_batches')):raise ArtError('Alternate intake no longer eligible')
         if q.forward_priority_blocked(doc,old) and not epoch_allowed:raise ArtError('Chapter 296 has priority; staged plan grants no image work')
         cloudflare_intake_guard(doc,ch,v,old,scene,cloudflare_run)
@@ -387,6 +388,8 @@ def install(app,reader):
     @app.post('/api/art/{chapter}/{version}/alternate/{scene}/repair-cloudflare',status_code=202)
     async def cloudflare_repair(chapter:int,version:str,scene:str,request:Request,background_tasks:BackgroundTasks):
         from hosted_cloudflare_image import reserve_repair,execute_repair,Held
+        if 298<=chapter<=302:
+            from hosted_cf_quality_repair import reserve as reserve_repair,execute as execute_repair
         raw=bytearray()
         async for part in request.stream():
             raw.extend(part)
