@@ -537,6 +537,10 @@ class VisualWorker:
             if row.get('candidate_plan_hash',plan_hash)!=plan_hash:self.queue.wait_for_inputs(row,code='visual_plan_invalid');continue
             row=self.queue.bind_semantic(row,timings) if not row.get('semantic_bound') else row
             if not row:continue
+            from hosted_cf_forward_chain import forward_plan_preferred
+            if forward_plan_preferred(self.queue.ledger.read()[0],row):
+                if callable(getattr(self,'cf_forward_wake',None)):self.cf_forward_wake()
+                return False
             self.queue.wait_for_inputs(row,'waiting_free_gpu')
             claim=self.queue.claim_free_colab(job=row['job'],expected_revision=row['art_revision'])
             if not claim:self.queue.wait_for_inputs(row,'waiting_free_gpu');return False

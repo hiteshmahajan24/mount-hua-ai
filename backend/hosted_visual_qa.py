@@ -552,4 +552,14 @@ def install(app,reader,art,verify):
         body=await input_body(request);return await run_in_threadpool(guarded,repair_rejected,reader,chapter,version,body)
     @app.post('/api/art/{chapter}/{version}/review/publish')
     async def publish_set(chapter:int,version:str,request:Request):
-        body=await input_body(request);return await run_in_threadpool(guarded,publish,reader,art,chapter,version,body,verify)
+        body=await input_body(request);result=await run_in_threadpool(guarded,publish,reader,art,chapter,version,body,verify)
+        # Actual verified publication is a genuine dependency event, not a ping.
+        from hosted_cf_forward_chain import FLAG
+        import os
+        if result.get('state')=='approved_verified' and os.getenv(FLAG)=='1':
+            broker=getattr(reader,'broker',None)
+            try:
+                if callable(getattr(broker,'cf_forward_wake',None)):broker.cf_forward_wake()
+                if callable(getattr(broker,'wake',None)):broker.wake()
+            except Exception:pass
+        return result

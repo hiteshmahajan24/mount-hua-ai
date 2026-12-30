@@ -56,13 +56,16 @@ def context(reader,ch,v,scene,*,cache=None):
     q=reader.broker.art_queue;w=reader.broker.visual_worker;center=reader.archive.center()
     if type(center) is not int or not center<=ch<=center+7 or not q or not w:raise ArtError('Outside current reading scope')
     current=reader.store.catalog()['chapters'].get(str(ch),{})
-    doc=q.ledger.read()[0];row=doc.get('art_jobs',{}).get(f'{ch}:{v}')
+    # Serialize the exact strong-ETag snapshot against local parallel lane CAS.
+    with q.ledger.lock:doc=q.ledger.read()[0]
+    row=doc.get('art_jobs',{}).get(f'{ch}:{v}')
     if not row or not q.eligible(row) or current.get('version')!=v or current.get('archive',{}).get('state')!='verified' or q.already_approved(ch,v):raise ArtError('Current verified audio/art revision unavailable')
     # No new fallback while actual Colab is available, but already accepted alternate mode can finish.
     alt=row.get('alternate_intake',{})
     if not alt and not gpu_hold(doc):
         from hosted_cf_298_epoch import source_stage
-        if not source_stage(q,doc,row,ch,v,center):raise ArtError('No confirmed GPU hold or independent reviewed 298 metadata scope')
+        from hosted_cf_forward_chain import context_allowed
+        if not source_stage(q,doc,row,ch,v,center) and not context_allowed(doc,row,ch,v,center):raise ArtError('No confirmed GPU hold or independent reviewed exact image grant')
     if not alt and row.get('state')=='failed' and (row.get('phase')!='candidate_retry_required' or row.get('claim')):raise ArtError('Unresolved failed worker identity')
     if not alt and (row.get('state') not in ('queued','failed') or row.get('done')!=0 or row.get('candidate_batches') or row.get('candidate_upload') or row.get('candidate_plan_hash') or owner_review_hold(row)):raise ArtError('Existing candidates or unresolved plan hold')
     if alt and (row.get('state') not in ('queued','review_required') or row.get('qa_publish_claim')):raise ArtError('Alternate candidate state unavailable')
@@ -167,7 +170,8 @@ def cloudflare_intake_guard(doc,ch,v,row,scene,run):
     if run is None:
         from hosted_forward_owner_plan import forward_stage_busy
         if forward_stage_busy(doc):raise ArtError('Forward metadata stage holds candidate intake briefly')
-        if single or runs or usage.get('batch',{}).get('status')=='running':raise ArtError('Cloudflare batch owns candidate intake')
+        from hosted_cf_forward_chain import manual_intake_blocked
+        if single or runs or usage.get('batch',{}).get('status')=='running' or manual_intake_blocked(doc):raise ArtError('Cloudflare batch owns candidate intake')
         return None
     identity=runs.get(run)
     if single==run:
@@ -184,9 +188,10 @@ def upload(reader,ch,v,scene,body,*,cloudflare_run=None,context_cache=None):
     if set(body)!={'context','png_base64','png_sha256','provenance','confirm'} or body['confirm'] is not True:raise ArtError('Exact owner alternate candidate upload required')
     q,w,row,center,specs,timings,refs,info=context(reader,ch,v,scene,cache=context_cache)
     if info['context']!=body['context']:raise ArtError('Stale scene context')
-    durable=q.ledger.read()[0]
+    with q.ledger.lock:durable=q.ledger.read()[0]
     from hosted_cf_298_epoch import candidate_epoch_allowed
-    if q.forward_priority_blocked(durable,row) and not candidate_epoch_allowed(durable,ch,v,row,scene,cloudflare_run):raise ArtError('Chapter 296 has priority; staged plan grants no image work')
+    from hosted_cf_forward_chain import intake_allowed
+    if q.forward_priority_blocked(durable,row) and not (candidate_epoch_allowed(durable,ch,v,row,scene,cloudflare_run) or intake_allowed(durable,ch,v,row,scene,cloudflare_run)):raise ArtError('Chapter 296 has priority; staged plan grants no image work')
     cf=cloudflare_intake_guard(durable,ch,v,row,scene,cloudflare_run)
     if cf is not None and (not isinstance(body.get('provenance'),dict) or body['provenance'].get('provider')!='Cloudflare Workers AI' or body['provenance'].get('model')!=cf.get('model') or body['provenance'].get('generation_id')!='client-'+cloudflare_run):raise ArtError('Cloudflare candidate provenance mismatch')
     data=base64.b64decode(body['png_base64'],validate=True)
@@ -219,7 +224,7 @@ def upload(reader,ch,v,scene,body,*,cloudflare_run=None,context_cache=None):
     def reserve(doc):
         old=doc.get('art_jobs',{}).get(f'{ch}:{v}')
         if reader.archive.center()!=center or reader.store.catalog()['chapters'].get(str(ch),{}).get('version')!=v or not old or any(old.get(k)!=row.get(k) for k in ('job','art_revision','cue_hash','state','done','candidate_plan_hash','candidate_upload','repair_pending')):raise ArtError('Intake revision changed')
-        epoch_allowed=candidate_epoch_allowed(doc,ch,v,old,scene,cloudflare_run)
+        epoch_allowed=candidate_epoch_allowed(doc,ch,v,old,scene,cloudflare_run) or intake_allowed(doc,ch,v,old,scene,cloudflare_run)
         if old.get('qa_publish_claim') or old.get('state') not in ('queued','failed') or not old.get('alternate_intake') and ((not gpu_hold(doc) and not epoch_allowed) or owner_review_hold(old) or old.get('candidate_batches')):raise ArtError('Alternate intake no longer eligible')
         if q.forward_priority_blocked(doc,old) and not epoch_allowed:raise ArtError('Chapter 296 has priority; staged plan grants no image work')
         cloudflare_intake_guard(doc,ch,v,old,scene,cloudflare_run)

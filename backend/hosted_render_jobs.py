@@ -243,7 +243,8 @@ class RenderBroker:
         return any(r.get('state')=='failed' and r.get('phase') in NON_RETRYABLE_PHASES and self.eligible(r) and int(r['chapter'])<before_chapter for r in doc['jobs'].values())
     def _claim(self):
         def op(doc):
-            if doc.get('forward_plan_stage') or gpu_hold(doc) or any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
+            from hosted_cf_forward_chain import forward_audio_barrier
+            if doc.get('forward_plan_stage') or gpu_hold(doc) or any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc) or forward_audio_barrier(doc,self.art_queue):return False,None
             rows=sorted((r for r in doc['jobs'].values() if r.get('state')=='queued' and self.eligible(r)),key=lambda x:(x['chapter'],x['updated']))
             if not rows:return False,None
             row=rows[0]
@@ -376,6 +377,8 @@ class RenderBroker:
                 if any(r.get('state')=='running' for r in jobs):
                     if not self.recover_checkpointed_stale_claim(doc):return
                     doc=self.ledger.read()[0];jobs=doc['jobs'].values()
+                from hosted_cf_forward_chain import forward_audio_barrier
+                if forward_audio_barrier(doc,self.art_queue):return
                 cf_inflight=cf_epoch_incomplete(doc,self.art_queue)
                 if cf_inflight:
                     # CF inference has its own exact lease; no other art/provider

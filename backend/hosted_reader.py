@@ -519,6 +519,8 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
                     while len(art_manifest_cache)>8:art_manifest_cache.popitem(last=False)
             return verified
         except (ArtError,ArchiveError,OSError):return None
+    from hosted_cf_forward_chain import install as install_forward_chain
+    install_forward_chain(app,reader,verified_story_art)
     from hosted_visual_qa import install as install_visual_qa
     install_visual_qa(app,reader,art,verified_story_art)
     from hosted_reference_registration import install as install_reference_registration
