@@ -308,7 +308,7 @@ class ArtQueue:
             if not old or any(old[k]!=row[k] for k in ('job','art_revision','cue_hash')) or type(verified_cue_count) is not int or not 1<=verified_cue_count<=301 or row.get('cue_count')!=verified_cue_count or ('cue_count' in old and (type(old['cue_count']) is not int or old['cue_count']!=verified_cue_count)):return False,False
             # Only the verified import path may fill the missing legacy metadata field.
             old.setdefault('cue_count',verified_cue_count)
-            from hosted_forward_owner_plan import FORWARD,MODE,INDEPENDENT_298_MODE,POLICY,admission_mode,independent_298_receipt,independent_298_prior,prior_stage_proof
+            from hosted_forward_owner_plan import FORWARD,MODE,INDEPENDENT_298_MODE,POLICY,admission_mode,independent_298_receipt,independent_298_prior,independent_gpu_evidence,prior_stage_proof
             if row['chapter'] in FORWARD:
                 if verified_cue_count!=FORWARD[row['chapter']][1]:return False,False
                 mode=admission_mode(self,row['chapter'],row['version'],center,doc,old)
@@ -318,7 +318,7 @@ class ArtQueue:
                 receipt=independent_298_receipt(old) if independent else None
                 if proof is None or independent and (receipt is None or receipt!=independent_298_receipt(row)):return False,False
                 old['owner_plan_import']={'state':'reserved','mode':mode,'scene_review_policy':POLICY,'center':center,'plan_sha256':plan_hash,'prior_error':old['visual_input_error'],'prior_groq_error':old.get('groq_visual',{}).get('failure_code'),'prior_gpu_hold':gpu_hold(doc),'prior_provider_attempt_count':old.get('planner_attempt_count',1 if independent else None),'prior_296_stage_proof':proof,'at':self.clock()}
-                if independent:old['owner_plan_import']['historical_planner_receipt']=receipt
+                if independent:old['owner_plan_import'].update(historical_planner_receipt=receipt,prior_gpu_evidence=independent_gpu_evidence(doc,self.clock()))
                 doc['forward_plan_stage']={'chapter':row['chapter'],'version':row['version'],'job':row['job'],'plan_sha256':plan_hash,'at':self.clock()}
             else:old['owner_plan_import']={'state':'reserved','center':center,'plan_sha256':plan_hash,'prior_error':'planner_provider_503','prior_groq_error':'groq_provider_denied','at':self.clock()}
             return True,True

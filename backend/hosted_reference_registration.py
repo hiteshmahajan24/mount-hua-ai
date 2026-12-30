@@ -9,7 +9,7 @@ from PIL import Image
 from hosted_catalog import decode,encode,MetadataPreconditionConflict
 from hosted_story_art import ArtError
 from hosted_visual_worker import canonical,digest,cipher,MAX_REF
-from hosted_forward_owner_plan import FORWARD,PRIOR_VERSION,approved_chapter,conditions,quiescent_provider,real_quota_hold
+from hosted_forward_owner_plan import FORWARD,PRIOR_VERSION,approved_chapter,conditions,quiescent_provider,real_quota_hold,independent_gpu_evidence
 from hosted_gpu_hold import gpu_hold
 from services.private_archive import ArchiveError,_id
 
@@ -58,7 +58,7 @@ def _inputs(reader):
     return q,w.inputs
 
 def _quiescent(q,doc):
-    if not real_quota_hold(doc) or not quiescent_provider(doc) or not approved_chapter(q,doc,296,PRIOR_VERSION) or not approved_chapter(q,doc,297,FORWARD[297][0]):return False
+    if independent_gpu_evidence(doc,q.clock()) is None or not quiescent_provider(doc) or not approved_chapter(q,doc,296,PRIOR_VERSION) or not approved_chapter(q,doc,297,FORWARD[297][0]):return False
     for row in doc.get('art_jobs',{}).values():
         if row.get('state')=='complete' and row.get('phase')=='approved_in_drive':continue
         if row.get('state') in ('running','review_required') or row.get('phase')=='planning_visual_evidence' or any(row.get(k) for k in ('claim','candidate_upload','candidate_batches','candidate_plan_hash','repair_pending','qa_publish_claim','qa_scene_receipts','alternate_intake','planner_retry_authorized','planner_revision_authorized','planner_503_continuation_authorized','planner_evidence_revision_authorized')) or row.get('owner_plan_import',{}).get('state') in ('reserved','complete','storage_uncertain') or row.get('owner_plan_supersession',{}).get('status') in ('held','reserved','storage_uncertain') or row.get('groq_visual',{}).get('status') in ('authorized','running','storage_uncertain'):return False
@@ -70,7 +70,7 @@ def _scope(q,reader,doc,fence=None):
     if not HEX(row.get('art_revision'),32):return False
     checks=conditions(q,CH,VERSION,CENTER,doc)
     if fence is not None:
-        checks['metadata_stage_fence_available']=doc.get('forward_plan_stage')==fence and gpu_hold(doc)==fence.get('prior_gpu_hold')
+        checks['metadata_stage_fence_available']=doc.get('forward_plan_stage')==fence and gpu_hold(doc)==fence.get('prior_gpu_hold') and independent_gpu_evidence(doc,q.clock())==fence.get('prior_gpu_evidence')
     return all(checks.values())
 
 def _index(inputs):
@@ -95,10 +95,10 @@ def register(reader,body):
     originals=inputs._preflight_references(idx)
     if set(originals)!=OLD_IDS or any(digest(b)!=refs[k].get('sha256') for k,b in originals.items()) or body['png_sha256'] in {digest(b) for b in originals.values()}:fail('registry_invalid_or_duplicate_png')
     # Reuse the durable stage fence which existing alternate, Cloudflare and forward intake already honor.
-    revision=uuid.uuid4().hex; fence={'kind':KIND,'chapter':CH,'version':VERSION,'job':row['job'],'revision':revision,'png_sha256':body['png_sha256'],'index_sha256':body['index_sha256'],'prior_gpu_hold':copy.deepcopy(gpu_hold(doc))}
+    revision=uuid.uuid4().hex; fence={'kind':KIND,'chapter':CH,'version':VERSION,'job':row['job'],'revision':revision,'png_sha256':body['png_sha256'],'index_sha256':body['index_sha256'],'prior_gpu_hold':copy.deepcopy(gpu_hold(doc)),'prior_gpu_evidence':independent_gpu_evidence(doc,q.clock())}
     receipt={'state':'reserved','character':CHARACTER,'revision':revision,'png_sha256':body['png_sha256'],'index_sha256':body['index_sha256'],'registry_sha256':body['registry_sha256']}
     def reserve(d):
-        if d.get('reference_registration') or gpu_hold(d)!=fence['prior_gpu_hold'] or not _scope(q,reader,d):return False,False
+        if d.get('reference_registration') or gpu_hold(d)!=fence['prior_gpu_hold'] or independent_gpu_evidence(d,q.clock())!=fence['prior_gpu_evidence'] or not _scope(q,reader,d):return False,False
         r=d['art_jobs'][f'{CH}:{VERSION}'];
         if r.get('job')!=row['job'] or r.get('art_revision')!=body['art_revision']:return False,False
         d['forward_plan_stage']=copy.deepcopy(fence);d['reference_registration']=copy.deepcopy(receipt);return True,True
@@ -130,6 +130,8 @@ def register(reader,body):
     return context(reader)
 
 def install(app,reader):
+    from hosted_cf_reference_generation import install as install_generation
+    install_generation(app,reader)
     @app.get(API)
     def reference_context():
         try:return context(reader)

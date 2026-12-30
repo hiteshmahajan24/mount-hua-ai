@@ -27,6 +27,16 @@ def real_quota_hold(doc):
     hold=gpu_hold(doc)
     return isinstance(hold,dict) and hold.get('code')=='colab_allocate_failed_precondition' and hold.get('provider_status')=='FAILED_PRECONDITION' and hold.get('provider_reason')=='QUOTA_EXCEEDED_USAGE_TIME' and type(hold.get('at')) in (int,float) and hold['at']>0
 
+def independent_gpu_evidence(doc,now):
+    """Metadata-only stage after exact quota refusal OR actual official owner resume.
+    A resume is the durable receipt from successful eligible+empty runtime check;
+    it is not fabricated capacity or authorization to allocate a new GPU.
+    """
+    if real_quota_hold(doc):return {'kind':'quota_hold','hold':gpu_hold(doc)}
+    stamp=doc.get('gpu_resumed_at')
+    if gpu_hold(doc) is None and type(stamp) in (int,float) and type(now) in (int,float) and 0<=now-stamp<=86400 and int(stamp//86400)==int(now//86400):return {'kind':'official_idle_resume','at':stamp}
+    return None
+
 def approved_chapter(q,doc,ch,version):
     """Exact earlier approved artwork + immutable individual review/production receipts.
     An indexed draft or queue completion alone is insufficient.
@@ -196,5 +206,5 @@ def conditions(q,ch,version,center,doc,*,reserved=False):
             'queued_unstarted_no_candidates':bool(row) and row.get('state')=='queued' and row.get('phase')=='waiting_approved_visual_inputs' and row.get('done')==0 and row.get('scene_mode')=='pending_semantic' and not row.get('semantic_bound') and allowed_reservation and not any(row.get(k) for k in ('candidate_batches','candidate_upload','candidate_plan_hash','claim','qa_scene_receipts','qa_publish_claim','alternate_intake','owner_plan_supersession')),
             ('independent_298_historical_opaque_receipt_preserved' if independent else 'formal_provider_exhaustion'):checked(lambda:mode is not None and (not independent or not reserved or rec.get('historical_planner_receipt')==independent_298_receipt(row))),
             'shared_worker_idle':checked(lambda:not any(row.get(k) for k in ('planner_retry_authorized','planner_revision_authorized','planner_503_continuation_authorized','planner_evidence_revision_authorized')) and row.get('groq_visual',{}).get('status') not in ('authorized','running','storage_uncertain') and not any(r.get('state')=='running' for r in doc['jobs'].values()) and not active_art(doc) and not any(r.get('phase')=='planning_visual_evidence' or independent and (any(r.get(k) for k in ('planner_retry_authorized','planner_revision_authorized','planner_503_continuation_authorized','planner_evidence_revision_authorized')) or r.get('groq_visual',{}).get('status') in ('authorized','running','storage_uncertain')) for r in doc.get('art_jobs',{}).values()) and not readiness_probe_active(doc,q.clock())),
-            'real_quota_hold_preserved':checked(lambda:real_quota_hold(doc) and (not reserved or rec.get('prior_gpu_hold')==gpu_hold(doc))),
+            ('independent_gpu_evidence_preserved' if independent else 'real_quota_hold_preserved'):checked(lambda:independent_gpu_evidence(doc,q.clock()) is not None and (not reserved or rec.get('prior_gpu_evidence')==independent_gpu_evidence(doc,q.clock())) if independent else real_quota_hold(doc) and (not reserved or rec.get('prior_gpu_hold')==gpu_hold(doc))),
             'no_approved_art':checked(lambda:not q.already_approved(ch,version))}
