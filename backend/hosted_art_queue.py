@@ -50,14 +50,28 @@ def independent_cf_audio_scope(doc,center):
     from hosted_cloudflare_image import active_runs,day
     u=doc.get('cloudflare_image_usage',{});e=u.get('scene_epoch_298',{});r=doc.get('art_jobs',{}).get(f'298:{VERSION}',{})
     try:
-        if e.get('mode')!=MODE or e.get('chapter')!=298 or e.get('version')!=VERSION or e.get('center')!=center or e.get('hold') or e.get('state') not in ('running','paused') or (e.get('state')=='paused' and e.get('reason')!='cf_298_epoch_budget_exhausted') or not isinstance(e.get('runner'),str) or not re.fullmatch('[0-9a-f]{32}',e['runner']) or e.get('day')!=day(time.time()) or u.get('active') or e.get('legacy_sha256')!=legacy_digest(u,e['day']):return None
+        if e.get('mode')!=MODE or e.get('chapter')!=298 or e.get('version')!=VERSION or e.get('center')!=center or e.get('hold') or e.get('state') not in ('running','paused','complete') or (e.get('state')=='paused' and e.get('reason')!='cf_298_epoch_budget_exhausted') or not isinstance(e.get('runner'),str) or not re.fullmatch('[0-9a-f]{32}',e['runner']) or e.get('day')!=day(time.time()) or u.get('active') or e.get('legacy_sha256')!=legacy_digest(u,e['day']):return None
         if not all(isinstance(e.get(k),str) and re.fullmatch('[0-9a-f]{64}',e[k]) for k in ('plan_hash','owner_plan_hash','registry_sha256','legacy_sha256')) or not isinstance(e.get('reference_proof'),dict) or not e['reference_proof']:return None
         if any(e.get(k)!=r.get(k) for k in ('job','art_revision','cue_hash')) or r.get('owner_plan_import',{}).get('plan_sha256')!=e['owner_plan_hash'] or r.get('state') not in ('queued','review_required') or r.get('repair_pending') or r.get('qa_publish_claim'):return None
         runs=active_runs(u);attempts=[a for a in u.get('attempts',{}).values() if a.get('epoch')==e.get('id')]
         if any(a.get('status') not in ('reserved','complete') or a.get('chapter')!=298 or a.get('version')!=VERSION or a.get('art_revision')!=e['art_revision'] for a in attempts) or sum(a.get('status')=='reserved' for a in attempts)!=len(runs):return None
         if any(u['attempts'][ident].get('epoch')!=e.get('id') for ident in runs.values()):return None
+        if e.get('state')=='complete':
+            # Completed generation is distinct from visual approval/publication.
+            # Only a fully checkpointed, quiescent same-day batch may permit the
+            # exact 299 audio lane while the owner reviews private candidates.
+            from hosted_cf_forward_chain import _settled
+            from hosted_cloudflare_image import MODEL
+            if e.get('reason')!='visual_qa_required' or e.get('total')!=42 or r.get('state')!='review_required' or r.get('phase')!='awaiting_visual_QA' or r.get('done')!=42 or r.get('total')!=42 or r.get('candidate_upload') or runs or not _settled(u,e['day']):return None
+            batches=r.get('candidate_batches',[]);scenes=r.get('scenes',[]);original=[a for a in attempts if not a.get('repair_attempt')]
+            if len(batches)!=42 or len(scenes)!=42 or len(original)!=42 or any(a.get('status')!='complete' or a.get('model')!=MODEL for a in attempts):return None
+            by_scene={a.get('scene'):a for a in original}
+            if len(by_scene)!=42:return None
+            for i,(receipt,scene_spec) in enumerate(zip(batches,scenes)):
+                scene=f'scene-{i+1:03d}';a=by_scene.get(scene,{})
+                if scene_spec.get('id')!=scene or receipt.get('start')!=i or receipt.get('end')!=i+1 or receipt.get('plan_hash')!=e['plan_hash'] or receipt.get('source')!='owner_alternate_generation_v1' or receipt.get('origin',{}).get('generation_id')!='client-'+str(a.get('run')) or not a.get('provider_media',{}).get('converted_png_sha256') or a['provider_media']['converted_png_sha256']!=receipt.get('original_png_sha256'):return None
         return {k:e[k] for k in ('id','day','chapter','version','center','job','art_revision','cue_hash','owner_plan_hash','plan_hash')}
-    except (ValueError,KeyError,TypeError,ArchiveError):return None
+    except (ValueError,KeyError,TypeError,AttributeError,ArchiveError):return None
 
 def independent_audio_claim_valid(doc,epoch):
     """An existing exact N+1 Colab claim can coexist with N CF image requests.
