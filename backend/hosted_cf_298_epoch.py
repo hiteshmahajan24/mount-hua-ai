@@ -65,11 +65,24 @@ def scope_info(prepared,cfg):
     if rec.get('approved') is not True or rec.get('original') is not True or rec.get('sha256')!=d.get('png_sha256') or digest(canonical(rec))!=d.get('record_sha256') or not any('lee_song_baek' in [c['id'] for c in s['characters']] for s in specs):hold('cf_298_reference_unverified')
     return {'chapter':CH,'version':VERSION,'center':center,'job':row['job'],'art_revision':row['art_revision'],'cue_hash':row['cue_hash'],'owner_plan_hash':row['owner_plan_import']['plan_sha256'],'plan_hash':info['identity']['plan_hash'],'registry_sha256':info['registry_sha256'],'crop_scope':cf.forward_crop_scope(w,row,specs,cfg),'total':TOTAL}
 
+def _unverified_status(reason):
+    return {'state':'unverified','reason':reason,'done':None,'total':TOTAL,'active_request':None,'active_count':None,'reserved_request_count':None,'provider_held':None,'write_eligible':False,'qa_required':True}
+
 def _public(e,u,row):
-    return {'state':e.get('state','not_started'),'reason':e.get('reason'),'day':e.get('day'),'done':row.get('done',0),'total':TOTAL,'active_request':bool(u.get('active') or u.get('active_runs')),'provider_held':bool(e.get('hold')),'historical_hold_preserved':True,'reserved_neurons':u.get('days',{}).get(e.get('day'),0),'effective_reserved_neurons':cf.effective_spend(u,e['day'],e['budget']) if e else None,'budget':e.get('budget'),'published':False,'qa_required':True}
+    if not e:return {'state':'not_started','reason':None,'day':None,'done':row.get('done',0),'total':TOTAL,'active_request':cf.provider_active(u),'active_count':int(bool(u.get('active')))+len(cf.active_runs(u)),'provider_held':False,'historical_hold_preserved':True,'reserved_neurons':0,'effective_reserved_neurons':None,'budget':None,'published':False,'qa_required':True}
+    runs=cf.active_runs(u);active=int(bool(u.get('active')))+len(runs);attempts=[a for a in u.get('attempts',{}).values() if a.get('epoch')==e.get('id')];reserved=sum(a.get('status')=='reserved' for a in attempts);unknown=sum(a.get('status')=='storage_uncertain' for a in attempts);done=row.get('done',0);batches=row.get('candidate_batches',[])
+    if e.get('mode')!=MODE or e.get('state') not in ('running','paused','complete') or e.get('chapter')!=CH or e.get('version')!=VERSION or e.get('art_revision')!=row.get('art_revision') or e.get('job')!=row.get('job') or type(done) is not int or not 0<=done<=TOTAL or not isinstance(batches,list) or len(batches)!=done or reserved!=len(runs) or u.get('active') or any(a.get('status') not in ('reserved','complete','failed','storage_uncertain') for a in attempts) or e.get('legacy_sha256')!=legacy_digest(u,e['day']):return _unverified_status('cf_298_epoch_state_unverified')
+    return {'state':e['state'],'reason':e.get('reason'),'day':e['day'],'done':done,'total':TOTAL,'runner_started':bool(e.get('runner')),'parallelism':e.get('parallelism'),'candidate_count':len(batches),'active_request':bool(active),'active_count':active,'reserved_request_count':reserved,'failed_request_count':sum(a.get('status')=='failed' for a in attempts),'uncertain_request_count':unknown,'provider_held':bool(e.get('hold')),'historical_hold_preserved':True,'reserved_neurons':u.get('days',{}).get(e['day'],0),'effective_reserved_neurons':cf.effective_spend(u,e['day'],e['budget']),'budget':e.get('budget'),'published':False,'qa_required':True}
 
 def status(reader):
-    q=reader.broker.art_queue;doc=q.ledger.read()[0];u=doc.get('cloudflare_image_usage',{});e=u.get('scene_epoch_298',{});row=doc.get('art_jobs',{}).get(row_key(),{});out=_public(e,u,row)
+    q=reader.broker.art_queue
+    # Strong Drive read checks before/after ETag. Serialize only the snapshot
+    # with local ledger CAS, never hold across provider inference or upload.
+    try:
+        with q.ledger.lock:doc=q.ledger.read()[0]
+    except (ArtError,ArchiveError,ValueError,TypeError,OSError,KeyError):return _unverified_status('cf_298_epoch_ledger_unverified')
+    try:u=doc.get('cloudflare_image_usage',{});e=u.get('scene_epoch_298',{});row=doc.get('art_jobs',{}).get(row_key(),{});out=_public(e,u,row)
+    except (ArtError,ArchiveError,ValueError,TypeError,OSError,KeyError):return _unverified_status('cf_298_epoch_state_unverified')
     if not e:
         try:
             cfg=config_now(time.time);p=context(reader,CH,VERSION,'scene-001');scope=scope_info(p,cfg);out.update(write_eligible=source_stage(q,doc,row,CH,VERSION,CENTER),context=p[-1]['context'],art_revision=scope['art_revision'],plan_hash=scope['plan_hash'],registry_sha256=scope['registry_sha256'],budget=cfg.budget,day=cfg.budget_day)
@@ -107,13 +120,17 @@ def start(reader,body,*,clock=time.time,meter_post=None):
     if not q.ledger.mutate(op):hold('cf_298_epoch_not_eligible')
     return epoch
 
+def epoch_lane_idle(doc,epoch):
+    from hosted_art_queue import independent_audio_claim_valid
+    return independent_audio_claim_valid(doc,epoch)
+
 def reserve(reader,cfg,epoch,scene,cache,*,clock=time.time):
     p=context(reader,CH,VERSION,scene,cache=cache);q,w,row,_,specs,_,refs,info=p;scope=scope_info(p,cfg)
     if any(scope[k]!=epoch[k] for k in scope) or info['scene_saved'] or info['upload_pending'] or info['repair_pending']:hold('cf_298_epoch_scope_changed')
     spec=specs[info['scene_index']];parts=cf.reference_inputs(spec,refs,cf.select_crops(spec,cfg));data=cf.fields(spec,parts,info['evidence']);charge=cf.reserve_neurons(parts);run=uuid.uuid4().hex;identity=digest(canonical({'epoch':epoch['id'],'context':info['context'],'prompt':digest(data['prompt'].encode()),'refs':cf.reference_receipt(parts)}));record={'identity':identity,'run':run,'epoch':epoch['id'],'status':'reserved','day':epoch['day'],'neurons':charge,'chapter':CH,'version':VERSION,'art_revision':row['art_revision'],'scene':scene,'model':cf.MODEL,'references':cf.reference_receipt(parts),'prompt_sha256':digest(data['prompt'].encode()),'seed':spec['seed'],'at':clock(),'credential_fingerprint':cf.credential_fingerprint(q,cfg)}
     def op(d):
         u=d['cloudflare_image_usage'];e=u.get('scene_epoch_298',{});cur=d['art_jobs'][row_key()]
-        if e.get('id')!=epoch['id'] or not _scope_live(reader,q,d,cfg,e,clock()) or not cf.idle(d) or u.get('active') or len(cf.active_runs(u))>=3 or cur.get('candidate_upload') or digest(canonical(w.inputs.read('visual-inputs-v1',w.inputs.index)))!=epoch['registry_sha256'] or any(a.get('chapter')==CH and a.get('version')==VERSION and a.get('art_revision')==row['art_revision'] and a.get('scene')==scene for a in u['attempts'].values()):hold('cf_298_epoch_scope_changed')
+        if e.get('id')!=epoch['id'] or not _scope_live(reader,q,d,cfg,e,clock()) or not epoch_lane_idle(d,e) or u.get('active') or len(cf.active_runs(u))>=3 or cur.get('candidate_upload') or digest(canonical(w.inputs.read('visual-inputs-v1',w.inputs.index)))!=epoch['registry_sha256'] or any(a.get('chapter')==CH and a.get('version')==VERSION and a.get('art_revision')==row['art_revision'] and a.get('scene')==scene for a in u['attempts'].values()):hold('cf_298_epoch_scope_changed')
         if cf.effective_spend(u,epoch['day'],cfg.budget)+charge>cfg.budget:hold('cf_298_epoch_budget_exhausted')
         u['days'][epoch['day']]+=charge;u['attempts'][identity]=record;u.setdefault('active_runs',{})[run]=identity;return True,True
     q.ledger.mutate(op)
@@ -132,8 +149,10 @@ def finish(res,status,code=None,media=None,*,clock=time.time):
     q.ledger.mutate(op)
 
 def request_one(res,*,clock=time.time,post=None):
-    q=res['q'];doc=q.ledger.read()[0];u=doc['cloudflare_image_usage'];e=u.get('scene_epoch_298',{})
-    if e.get('id')!=res['epoch'] or not _scope_live(res['reader'],q,doc,res['config'],e,clock()) or not cf.reservation_active(u,res):hold('cf_298_epoch_scope_changed')
+    q=res['q']
+    with q.ledger.lock:doc=q.ledger.read()[0]
+    u=doc['cloudflare_image_usage'];e=u.get('scene_epoch_298',{})
+    if e.get('id')!=res['epoch'] or not _scope_live(res['reader'],q,doc,res['config'],e,clock()) or not epoch_lane_idle(doc,e) or not cf.reservation_active(u,res):hold('cf_298_epoch_scope_changed')
     try:return cf.request(res['config'],res['data'],res['parts'],post=post)
     except cf.Held as exc:finish(res,'failed',exc.code,clock=clock);raise
 
@@ -165,12 +184,12 @@ def resume(reader,body,*,clock=time.time,meter_post=None):
     """
     if not isinstance(body,dict) or set(body)!={'confirm','utc_day'} or body['confirm'] is not True or body['utc_day']!=cf.day(clock()):hold('cf_298_epoch_confirmation_required')
     cfg=config_now(clock);q=reader.broker.art_queue;doc=q.ledger.read()[0];u=doc['cloudflare_image_usage'];e=u.get('scene_epoch_298',{});covered=cf.covered_receipts(u,cfg.budget_day);old=u.get('analytics_reconciliations',{}).get(cfg.budget_day,[])
-    if e.get('state')!='paused' or e.get('reason')!='cf_298_epoch_budget_exhausted' or e.get('hold') or cf.provider_active(u) or not cf.idle(doc) or not _scope_live(reader,q,doc,cfg,{**e,'state':'running'},clock()) or not old or len(e.get('resume_history',[]))>=4 or any(a['status']!='complete' for a in covered):hold('cf_298_epoch_resume_held')
+    if e.get('state')!='paused' or e.get('reason')!='cf_298_epoch_budget_exhausted' or e.get('hold') or cf.provider_active(u) or not epoch_lane_idle(doc,e) or not _scope_live(reader,q,doc,cfg,{**e,'state':'running'},clock()) or not old or len(e.get('resume_history',[]))>=4 or any(a['status']!='complete' for a in covered):hold('cf_298_epoch_resume_held')
     snap=cf.account_usage_snapshot(cfg,clock=clock,post=meter_post);proof=_proof(snap,covered,u,cfg)
     if snap['neurons_micro']<old[-1]['neurons_micro'] or (snap['neurons_micro']+999999)//1000000>=cfg.budget:hold('cf_298_epoch_resume_held')
     def op(x):
         live=x['cloudflare_image_usage'];ev=live.get('scene_epoch_298',{})
-        if ev!=e or cf.provider_active(live) or not cf.idle(x) or not _scope_live(reader,q,x,cfg,{**ev,'state':'running'},clock()) or cf.covered_receipts(live,cfg.budget_day)!=covered or live.get('analytics_reconciliations',{}).get(cfg.budget_day)!=old or len(old)>=16:hold('cf_298_epoch_resume_held')
+        if ev!=e or cf.provider_active(live) or not epoch_lane_idle(x,ev) or not _scope_live(reader,q,x,cfg,{**ev,'state':'running'},clock()) or cf.covered_receipts(live,cfg.budget_day)!=covered or live.get('analytics_reconciliations',{}).get(cfg.budget_day)!=old or len(old)>=16:hold('cf_298_epoch_resume_held')
         if old[-1]['covered']!=covered or old[-1]['neurons_micro']!=proof['neurons_micro']:live['analytics_reconciliations'][cfg.budget_day].append(proof)
         ev.setdefault('resume_history',[]).append({'runner':ev.get('runner'),'reason':ev['reason'],'finished_at':ev.get('finished_at'),'at':clock()});ev.pop('runner',None);ev.pop('reason',None);ev.pop('finished_at',None);ev['state']='running';return True,copy.deepcopy(ev)
     return q.ledger.mutate(op)
@@ -182,6 +201,13 @@ def run(reader,epoch,*,clock=time.time,post=None,meter_post=None):
         if e.get('id')!=epoch['id'] or e.get('state')!='running' or e.get('runner'):return False,False
         e['runner']=runner;return True,True
     if not q.ledger.mutate(begin):return
+    # Genuine authorized batch start, not periodic pings. The optional worker
+    # may prepare next source and claim only the exact independent audio lease.
+    from hosted_art_queue import independent_cf_audio_scope
+    try:
+        with q.ledger.lock:current=q.ledger.read()[0]
+        if independent_cf_audio_scope(current,reader.archive.center()) and callable(getattr(reader.broker,'wake',None)):reader.broker.wake()
+    except (ArchiveError,ValueError,TypeError,KeyError,OSError):pass
     reason=None;cache=AlternateContextCache();pending={};next_scene=1;boundaries=set()
     try:
         cfg=config_now(clock)

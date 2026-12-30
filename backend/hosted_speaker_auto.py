@@ -15,6 +15,8 @@ def content_hash(raw,legacy):
 MANUAL_OWNER_299='owner_reviewed_299_source_v1'
 KNOWN_299_SOURCE_SHA='eb64f1db97a35236ae243c39754f228f4e11d934eeeff5398927bb16452d6f9b'
 KNOWN_299_AMBIGUOUS_CUE='13435:13496'
+KNOWN_299_AMBIGUOUS_SPANS=((13296,13433),(13498,13620))
+AMBIGUITY_MODE_299='source_intentionally_ambiguous_narrator_neutral_v1'
 
 def manual_source_identity(source,ch):
     from hosted_visual_worker import canonical,digest
@@ -23,7 +25,28 @@ def manual_source_identity(source,ch):
     identity={'source_sha256':digest(raw.encode('utf-8')),'legacy_plan_sha256':digest(canonical(legacy)),'base_plan_sha256':digest(canonical(plan)),'provider_attempt_identity':content_hash(raw,legacy)}
     return raw,legacy,plan,identity
 
-def validate_owner_299(source,proof,decisions):
+def intentional_ambiguity_299(raw,base,decision):
+    """One exact source-reviewed ambiguous thought; preserve speaker unknown and words.
+    This does not turn ordinary unresolved cues into renderable speech.
+    """
+    from hosted_visual_worker import digest
+    from hosted_speaker_attribution import UNKNOWN
+    from copy import deepcopy
+    if decision is None:return base,None
+    required={'confirm_source_uncertainty','mode','cue','source_sha256','cue_sha256','evidence','speaker','kind','voice','delivery'}
+    if not isinstance(decision,dict) or set(decision)!=required or decision['confirm_source_uncertainty'] is not True or decision['mode']!=AMBIGUITY_MODE_299 or decision['cue']!=KNOWN_299_AMBIGUOUS_CUE or decision['source_sha256']!=KNOWN_299_SOURCE_SHA or digest(raw.encode('utf-8'))!=KNOWN_299_SOURCE_SHA or decision['speaker']!=UNKNOWN or decision['kind']!='thought' or decision['voice']!='am_adam' or decision['delivery']!='narrator_neutral':raise ArchiveError('Exact intentionally ambiguous source decision required')
+    start,end=map(int,KNOWN_299_AMBIGUOUS_CUE.split(':'));expected=[{'start':a,'end':b,'sha256':digest(raw[a:b].encode('utf-8'))} for a,b in KNOWN_299_AMBIGUOUS_SPANS]
+    if not 0<=start<end<=len(raw) or decision['cue_sha256']!=digest(raw[start:end].encode('utf-8')) or decision['evidence']!=expected or len(expected)!=2 or not (expected[0]['end']<=start and end<=expected[1]['start']):raise ArchiveError('Exact ambiguity evidence changed')
+    matches=[c for c in base if c.get('source_start')==start and c.get('source_end')==end]
+    if len(matches)!=1:raise ArchiveError('Ambiguous source cue changed')
+    cue=matches[0]
+    if cue.get('kind')!='thought' or cue.get('speaker')!=UNKNOWN or cue.get('voice')!='am_adam' or cue.get('attribution',{}).get('confidence')!='unresolved' or cue.get('text')!=raw[start:end] or not isinstance(cue.get('spoken_text'),str) or not cue['spoken_text'] or cue.get('qwen_voice','Ryan')!='Ryan' or cue.get('emotion')!='neutral':raise ArchiveError('Ambiguous cue already changed or unsupported')
+    revised=deepcopy(base);target=next(c for c in revised if c['source_start']==start and c['source_end']==end)
+    target['attribution']={'confidence':'source_intentionally_ambiguous','method':AMBIGUITY_MODE_299,'individual_identity':'unresolved_intentional','cue_sha256':decision['cue_sha256'],'evidence':deepcopy(expected),'delivery':'narrator_neutral'}
+    # Only annotation, not spoken text, kind, voice, actor or cue timing changes.
+    return revised,deepcopy(decision)
+
+def validate_owner_299(source,proof,decisions,ambiguity=None):
     from hosted_local_speaker_review import make_local_receipt,apply_local_receipt
     from hosted_speaker_attribution import canonical as speaker_name,key,VOICE
     from hosted_cast_review import VOICE as PRESET_MAP
@@ -36,12 +59,12 @@ def validate_owner_299(source,proof,decisions):
         if not isinstance(r,dict) or not isinstance(r.get('speaker'),str):raise ArchiveError('Invalid owner review decision')
         actor=key(speaker_name(r['speaker']));expected=prior.get(actor,VOICE.get(actor))
         if expected is None or r.get('voice')!=expected:raise ArchiveError('Owner review voice mapping changed')
-    receipt=make_local_receipt(raw,legacy,plan,decisions,reviewed=True);resolved=apply_local_receipt(raw,legacy,plan,receipt);unresolved=[f"{c['source_start']}:{c['source_end']}" for c in resolved if c['attribution']['confidence']=='unresolved']
+    receipt=make_local_receipt(raw,legacy,plan,decisions,reviewed=True);resolved=apply_local_receipt(raw,legacy,plan,receipt);resolved,ambiguity_record=intentional_ambiguity_299(raw,resolved,ambiguity);unresolved=[f"{c['source_start']}:{c['source_end']}" for c in resolved if c['attribution']['confidence']=='unresolved']
     # This exact source's independently flagged final thought must receive an
     # explicit source-grounded decision even if a future analyzer labels it
     # narration. Unreviewed ambiguity cannot silently become renderable.
-    if identity['source_sha256']==KNOWN_299_SOURCE_SHA and KNOWN_299_AMBIGUOUS_CUE not in {r['id'] for r in receipt['decisions']} and KNOWN_299_AMBIGUOUS_CUE not in unresolved:unresolved.append(KNOWN_299_AMBIGUOUS_CUE)
-    return identity,receipt,resolved,unresolved
+    if identity['source_sha256']==KNOWN_299_SOURCE_SHA and KNOWN_299_AMBIGUOUS_CUE not in {r['id'] for r in receipt['decisions']} and ambiguity_record is None and KNOWN_299_AMBIGUOUS_CUE not in unresolved:unresolved.append(KNOWN_299_AMBIGUOUS_CUE)
+    return identity,receipt,resolved,unresolved,ambiguity_record
 
 def apply_owner_299(source,doc,record):
     from hosted_visual_worker import canonical,digest
@@ -55,8 +78,8 @@ def apply_owner_299(source,doc,record):
     # mapping snapshot, and every literal source evidence span before rendering.
     p_raw,_,p_plan,_=manual_source_identity(source,298);proof=record['prior_proof']
     if digest(p_raw.encode('utf-8'))!=proof.get('source_sha256') or digest(canonical(p_plan))!=proof.get('plan_sha256'):raise ArchiveError('Prior voice source changed')
-    old=record['receipt'];decisions=[{k:v for k,v in row.items() if k not in ('evidence_sha256','individual_identity')} for row in old['decisions']];_,verified,resolved,unresolved=validate_owner_299(source,proof,decisions)
-    if verified!=old or unresolved or digest(canonical(resolved))!=record.get('resolved_plan_sha256'):raise ArchiveError('Owner receipt remains incomplete')
+    old=record['receipt'];decisions=[{k:v for k,v in row.items() if k not in ('evidence_sha256','individual_identity')} for row in old['decisions']];_,verified,resolved,unresolved,ambiguity_record=validate_owner_299(source,proof,decisions,record.get('ambiguity'))
+    if verified!=old or ambiguity_record!=record.get('ambiguity') or unresolved or digest(canonical(resolved))!=record.get('resolved_plan_sha256'):raise ArchiveError('Owner receipt remains incomplete')
     cast=record.get('cast_receipt')
     if cast is not None:
         from hosted_cast_review import make_cast_receipt,apply_cast_receipt

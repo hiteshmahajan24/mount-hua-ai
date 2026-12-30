@@ -30,6 +30,48 @@ def _jobs(doc):
 def active_art(doc):
     return any(r.get('state')=='running' for r in _jobs(doc).values())
 
+INDEPENDENT_LANE_FLAG='MOUNT_HUA_INDEPENDENT_AUDIO_LANE_ENABLED'
+
+def cf_epoch_incomplete(doc,queue=None):
+    """Without an observed complete approved manifest, do not jump N+2 audio."""
+    e=doc.get('cloudflare_image_usage',{}).get('scene_epoch_298',{})
+    if not e:return False
+    if e.get('mode')!='cf_independent_298_epoch_v1' or e.get('chapter')!=298:return True
+    r=doc.get('art_jobs',{}).get(f"298:{e.get('version')}",{})
+    if e.get('state')!='complete' or r.get('state')!='complete' or r.get('phase')!='approved_in_drive':return True
+    if queue is None:return True
+    from hosted_forward_owner_plan import approved_chapter
+    return not approved_chapter(queue,doc,298,e['version'])
+
+def independent_cf_audio_scope(doc,center):
+    """Only exact N=298, N+1=299 on this reviewed grant; no generalized bypass."""
+    if os.getenv(INDEPENDENT_LANE_FLAG)!='1' or center!=295 or doc.get('gpu_hold') or doc.get('forward_plan_stage') or active_art(doc):return None
+    from hosted_cf_298_epoch import VERSION,MODE,legacy_digest
+    from hosted_cloudflare_image import active_runs,day
+    u=doc.get('cloudflare_image_usage',{});e=u.get('scene_epoch_298',{});r=doc.get('art_jobs',{}).get(f'298:{VERSION}',{})
+    try:
+        if e.get('mode')!=MODE or e.get('chapter')!=298 or e.get('version')!=VERSION or e.get('center')!=center or e.get('hold') or e.get('state') not in ('running','paused') or (e.get('state')=='paused' and e.get('reason')!='cf_298_epoch_budget_exhausted') or not isinstance(e.get('runner'),str) or not re.fullmatch('[0-9a-f]{32}',e['runner']) or e.get('day')!=day(time.time()) or u.get('active') or e.get('legacy_sha256')!=legacy_digest(u,e['day']):return None
+        if not all(isinstance(e.get(k),str) and re.fullmatch('[0-9a-f]{64}',e[k]) for k in ('plan_hash','owner_plan_hash','registry_sha256','legacy_sha256')) or not isinstance(e.get('reference_proof'),dict) or not e['reference_proof']:return None
+        if any(e.get(k)!=r.get(k) for k in ('job','art_revision','cue_hash')) or r.get('owner_plan_import',{}).get('plan_sha256')!=e['owner_plan_hash'] or r.get('state') not in ('queued','review_required') or r.get('repair_pending') or r.get('qa_publish_claim'):return None
+        runs=active_runs(u);attempts=[a for a in u.get('attempts',{}).values() if a.get('epoch')==e.get('id')]
+        if any(a.get('status') not in ('reserved','complete') or a.get('chapter')!=298 or a.get('version')!=VERSION or a.get('art_revision')!=e['art_revision'] for a in attempts) or sum(a.get('status')=='reserved' for a in attempts)!=len(runs):return None
+        if any(u['attempts'][ident].get('epoch')!=e.get('id') for ident in runs.values()):return None
+        return {k:e[k] for k in ('id','day','chapter','version','center','job','art_revision','cue_hash','owner_plan_hash','plan_hash')}
+    except (ValueError,KeyError,TypeError,ArchiveError):return None
+
+def independent_audio_claim_valid(doc,epoch):
+    """An existing exact N+1 Colab claim can coexist with N CF image requests.
+    No other running jobs, no provider allocation or hold changes here.
+    """
+    if active_art(doc):return False
+    running=[a for a in doc.get('jobs',{}).values() if a.get('state')=='running']
+    if not running:return True
+    if len(running)!=1:return False
+    scope=independent_cf_audio_scope(doc,epoch.get('center'))
+    if not scope or scope['id']!=epoch.get('id'):return False
+    row=running[0];lane=row.get('independent_audio_lane',{});manual=doc.get('manual_owner_speaker_reviews',{}).get(str(row.get('chapter')),{})
+    return row.get('chapter')==scope['chapter']+1 and manual.get('mode')=='owner_reviewed_299_source_v1' and manual.get('state')=='complete' and lane=={'mode':'exact_colab_next_audio_v1','epoch':scope,'chapter':row['chapter'],'job':row['job'],'claim':row.get('claim_id'),'worker_epoch':row.get('claim_epoch'),'review_sha256':manual.get('receipt_sha256')} and bool(lane.get('claim')) and bool(lane.get('worker_epoch')) and bool(lane.get('review_sha256'))
+
 def owner_review_hold(row):
     """User's revised scene-coverage policy applies only to the untouched 296 owner draft.
     Do not interrupt active or already generated candidates; those must be separately reviewed.
@@ -176,7 +218,7 @@ class ArtQueue:
             row=_jobs(doc).get(_key(ch,version,explicit=True))
             if doc.get('forward_plan_stage') or not row or row.get('owner_plan_import') or row.get('state')!='queued' or row.get('done')!=0 or not row.get('planner_attempted') or row.get('planner_retry_authorized') or row.get('phase')=='planning_visual_evidence':return False,{'state':'held','reason':'not_rearmable'}
             count=int(row.get('planner_attempt_count',1))
-            if count!=1 or row.get('visual_input_error') not in PLANNER_REARM_CODES:return False,{'state':'held','reason':'not_rearmable'}
+            if count!=1 or row.get('planner_protocol_revision')=='whole-chapter-scene-range-v4' or row.get('visual_input_error') not in PLANNER_REARM_CODES:return False,{'state':'held','reason':'not_rearmable'}
             if not self.eligible(row):return False,{'state':'held','reason':'outside_active_window'}
             if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,{'state':'held','reason':'shared_worker_active'}
             stamp=float(row.get('planner_attempt_finished_at',row.get('updated',0)))
@@ -186,7 +228,7 @@ class ArtQueue:
                 scope=self.window() if self.window is not None else set()
                 if not scope or min(scope)!=batch_center:return False,{'state':'held','reason':'batch_focus_changed'}
                 from hosted_visual_planner import PLANNER_PROTOCOL_REVISION
-                if row.get('visual_input_error') not in ('planner_provider_503','planner_attempt_already_used') or (row.get('visual_input_error')=='planner_attempt_already_used' and row.get('planner_protocol_revision') in (PLANNER_PROTOCOL_REVISION,'evidence-span-checkpoint-v3')):return False,{'state':'held','reason':'batch_failure_not_eligible'}
+                if row.get('visual_input_error') not in ('planner_provider_503','planner_attempt_already_used') or (row.get('visual_input_error')=='planner_attempt_already_used' and row.get('planner_protocol_revision') in (PLANNER_PROTOCOL_REVISION,'evidence-span-checkpoint-v3','whole-chapter-scene-range-v4')):return False,{'state':'held','reason':'batch_failure_not_eligible'}
                 grant=permit(doc,policy_id=batch_policy_id,center=batch_center,ch=ch,kind='art',identity=version,failed_at=stamp,now=self.clock())
                 if not grant:return False,{'state':'held','reason':'batch_readiness_unconfirmed'}
                 consume(grant,identity=version,now=self.clock())
@@ -202,7 +244,7 @@ class ArtQueue:
         def op(doc):
             if doc.get("forward_plan_stage"):return False,{"state":"held","reason":"forward_metadata_stage_active"}
             row=_jobs(doc).get(_key(ch,version,explicit=True))
-            if not row or row.get('state')!='queued' or row.get('done')!=0 or not self.eligible(row) or row.get('phase')=='planning_visual_evidence' or row.get('planner_retry_authorized') or row.get('planner_revision_authorized') or row.get('planner_revision_attempt_count',0) or row.get('planner_revision_history') or row.get('planner_protocol_revision') in (PLANNER_PROTOCOL_REVISION,'evidence-span-checkpoint-v3'):return False,{'state':'held','reason':'not_rearmable'}
+            if not row or row.get('state')!='queued' or row.get('done')!=0 or not self.eligible(row) or row.get('phase')=='planning_visual_evidence' or row.get('planner_retry_authorized') or row.get('planner_revision_authorized') or row.get('planner_revision_attempt_count',0) or row.get('planner_revision_history') or row.get('planner_protocol_revision') in (PLANNER_PROTOCOL_REVISION,'evidence-span-checkpoint-v3','whole-chapter-scene-range-v4'):return False,{'state':'held','reason':'not_rearmable'}
             code=row.get('visual_input_error');count=int(row.get('planner_attempt_count',1 if row.get('planner_attempted') else 0))
             if count!=2 or not isinstance(code,str) or (code!='planner_attempt_failed' and not code.startswith('planner_validation_')) or code not in CODES:return False,{'state':'held','reason':'not_rearmable'}
             if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,{'state':'held','reason':'shared_worker_active'}
@@ -406,9 +448,11 @@ class ArtQueue:
             old=_jobs(doc).get(_key(row['chapter'],row['version'],explicit=True))
             if doc.get('forward_plan_stage') or not old or old.get('owner_plan_import') or old['job']!=row['job'] or old['state']!='queued' or not self.eligible(old):return False,False
             count=int(old.get('planner_attempt_count',1 if old.get('planner_attempted') else 0))
-            from hosted_visual_planner import PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION
+            from hosted_visual_planner import PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION,RANGE_PROTOCOL_REVISION,range_enabled
             selected=protocol or PLANNER_PROTOCOL_REVISION
-            if selected not in (PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION):return False,False
+            if selected not in (PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION,RANGE_PROTOCOL_REVISION):return False,False
+            if selected==RANGE_PROTOCOL_REVISION and (count!=0 or old.get('planner_attempted') or old.get('planner_protocol_revision') not in (None,RANGE_PROTOCOL_REVISION) or not range_enabled()):return False,False
+            if old.get('planner_protocol_revision')==RANGE_PROTOCOL_REVISION and count:return False,False
             evidence=old.get('planner_evidence_revision_history',{})
             evidence_grant=count==2 and old.get('planner_evidence_revision_authorized')==EVIDENCE_PROTOCOL_REVISION and selected==EVIDENCE_PROTOCOL_REVISION and old.get('planner_evidence_revision_count',0)==0 and evidence.get('previous_attempt_count')==2 and evidence.get('previous_protocol')==PLANNER_PROTOCOL_REVISION and evidence.get('previous_failure')=='planner_validation_evidence' and evidence.get('new_protocol')==EVIDENCE_PROTOCOL_REVISION and self.store.progress().get('current')==str(evidence.get('center'))
             revision_grant=count==2 and old.get('planner_revision_authorized')==PLANNER_PROTOCOL_REVISION and old.get('planner_revision_attempt_count',0)==0

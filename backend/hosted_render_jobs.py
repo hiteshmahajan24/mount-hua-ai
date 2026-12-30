@@ -9,7 +9,7 @@ from hosted_sources import SourceArchive
 from hosted_qwen_render import render
 from hosted_audio_checkpoint import AudioCheckpointPaused
 from hosted_speaker_auto import configured_reviewer,future_cast
-from hosted_art_queue import MIN_AUTO_CHAPTER,active_art,configured_queue,has_ready_earlier_art
+from hosted_art_queue import MIN_AUTO_CHAPTER,active_art,configured_queue,has_ready_earlier_art,cf_epoch_incomplete,independent_cf_audio_scope
 from hosted_story_art import ArtError,MAX_CUE_BYTES
 from hosted_visual_worker import configured_visual_worker
 from hosted_gpu_hold import allocation_retry_hold,allocation_details,gpu_hold,safe_hold
@@ -250,8 +250,17 @@ class RenderBroker:
             if self.earlier_review_hold(doc,row['chapter']):return False,None
             # Chapter-first binge priority: finish runnable images for an earlier chapter
             # before starting audio for a later chapter.
-            if has_ready_earlier_art(doc,row['chapter'],getattr(self.art_queue,"eligible",None)):return False,None
-            row.update(state='running',phase='checking_source',updated=time.time(),claim_id=uuid.uuid4().hex,claim_epoch=self.worker_epoch);return True,dict(row)
+            scope=None
+            if cf_epoch_incomplete(doc,self.art_queue):
+                scope=independent_cf_audio_scope(doc,self.archive.center())
+                manual=doc.get('manual_owner_speaker_reviews',{}).get(str(row['chapter']),{})
+                if not scope or row['chapter']!=scope['chapter']+1 or manual.get('mode')!='owner_reviewed_299_source_v1' or manual.get('state')!='complete' or not manual.get('receipt_sha256'):return False,None
+            eligible=getattr(self.art_queue,'eligible',None)
+            if has_ready_earlier_art(doc,row['chapter'],lambda r:(eligible is None or eligible(r)) and (scope is None or r.get('chapter')!=scope['chapter'])):return False,None
+            row.update(state='running',phase='checking_source',updated=time.time(),claim_id=uuid.uuid4().hex,claim_epoch=self.worker_epoch)
+            if scope:row['independent_audio_lane']={'mode':'exact_colab_next_audio_v1','epoch':scope,'chapter':row['chapter'],'job':row['job'],'claim':row['claim_id'],'worker_epoch':row['claim_epoch'],'review_sha256':manual['receipt_sha256']}
+            else:row.pop('independent_audio_lane',None)
+            return True,dict(row)
         return self.ledger.mutate(op)
     def _mark(self,ch,jid,phase,done,total,state='running',audit=None,error=None,provider=None,*,claim=None):
         def op(doc):
@@ -340,6 +349,23 @@ class RenderBroker:
                 result=self.reviewer.rearm_unavailable(ch,provider_ready=True,eligible=self.eligible,batch_policy_id=policy['id'],batch_center=center,batch_center_check=self.archive.center)
                 if result.get('state')=='rearmed':return True
         return False
+    def prepare_independent_next_source(self,scope):
+        """N+2 CPU-only exact source plan preparation on genuine work wake.
+        This metadata is not attribution approval or an audio/render claim.
+        """
+        from hosted_speaker_auto import manual_source_identity
+        ch=scope['chapter']+2
+        try:
+            _,_,plan,identity=manual_source_identity(self.source,ch)
+            unresolved=sum(c['attribution']['confidence']=='unresolved' for c in plan)
+            record={'chapter':ch,'epoch':scope['id'],'source_sha256':identity['source_sha256'],'legacy_plan_sha256':identity['legacy_plan_sha256'],'base_plan_sha256':identity['base_plan_sha256'],'cue_count':len(plan),'unresolved_count':unresolved,'state':'source_review_required' if unresolved else 'source_plan_validated_not_rendered'}
+        except (ArchiveError,ValueError,TypeError,KeyError,AttributeError):record={'chapter':ch,'epoch':scope['id'],'state':'source_plan_unavailable'}
+        def op(d):
+            if independent_cf_audio_scope(d,self.archive.center())!=scope:return False,False
+            old=d.setdefault('independent_source_preparation',{}).get(str(ch))
+            if old==record:return False,True
+            d['independent_source_preparation'][str(ch)]=record;return True,True
+        return self.ledger.mutate(op)
     def _drain(self):
         while True:
             if self.stop_event.is_set() or self.window_preparing is not None:return
@@ -350,10 +376,17 @@ class RenderBroker:
                 if any(r.get('state')=='running' for r in jobs):
                     if not self.recover_checkpointed_stale_claim(doc):return
                     doc=self.ledger.read()[0];jobs=doc['jobs'].values()
-                if self.apply_batch_recovery(doc):
-                    doc=self.ledger.read()[0];jobs=doc['jobs'].values()
-                # Prepare eligible earlier art before claiming later audio. Art-only work must also drain.
-                if self.visual_worker and self.visual_worker.run_one():continue
+                cf_inflight=cf_epoch_incomplete(doc,self.art_queue)
+                if cf_inflight:
+                    # CF inference has its own exact lease; no other art/provider
+                    # recovery starts during its independent audio window.
+                    scope=independent_cf_audio_scope(doc,self.archive.center())
+                    if not scope:return
+                    self.prepare_independent_next_source(scope)
+                    if not any(r.get('state')=='queued' and r.get('chapter')==299 and self.eligible(r) and doc.get('manual_owner_speaker_reviews',{}).get('299',{}).get('state')=='complete' for r in jobs):return
+                else:
+                    if self.apply_batch_recovery(doc):doc=self.ledger.read()[0];jobs=doc['jobs'].values()
+                    if self.visual_worker and self.visual_worker.run_one():continue
                 if gpu_hold(self.ledger.read()[0]):return
                 ready=[r for r in jobs if r.get('state')=='queued' and self.eligible(r)]
                 if not ready or self.earlier_review_hold(doc,min(r['chapter'] for r in ready)):return

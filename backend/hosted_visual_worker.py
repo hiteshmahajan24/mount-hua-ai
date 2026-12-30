@@ -28,12 +28,12 @@ class PlannerCheckpoint:
     All reservations and receipts bind exact audio/art job and planner attempt.
     """
     def __init__(self,queue,metadata,backend,key,row,protocol=None):
-        from hosted_visual_planner import PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION
-        if protocol is not None and protocol not in (PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION):raise InputsNotReady('planner_checkpoint_invalid')
+        from hosted_visual_planner import PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION,RANGE_PROTOCOL_REVISION,range_checkpoint_ready
+        if protocol is not None and protocol not in (PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION,RANGE_PROTOCOL_REVISION):raise InputsNotReady('planner_checkpoint_invalid')
         self.queue=queue;self.metadata=metadata;self.backend=backend;self.key=key;self.row=row;self.protocol=protocol or PLANNER_PROTOCOL_REVISION
     def _entry(self,doc):
         row=doc.get('art_jobs',{}).get(f"{self.row['chapter']}:{self.row['version']}")
-        if not row or row.get('job')!=self.row['job'] or row.get('art_revision')!=self.row['art_revision'] or row.get('cue_hash')!=self.row['cue_hash'] or row.get('state')!='queued' or row.get('phase')!='planning_visual_evidence' or row.get('planner_protocol_revision')!=self.protocol:raise InputsNotReady('planner_checkpoint_invalid')
+        if not row or row.get('job')!=self.row['job'] or row.get('art_revision')!=self.row['art_revision'] or row.get('cue_hash')!=self.row['cue_hash'] or row.get('state')!='queued' or (row.get('phase')!='planning_visual_evidence' and not (self.protocol=='whole-chapter-scene-range-v4' and row.get('planner_batches',{}).get(self.protocol+':0',{}).get('status')=='complete')) or row.get('planner_protocol_revision')!=self.protocol:raise InputsNotReady('planner_checkpoint_invalid')
         return row
     def _slot(self,slot):
         if type(slot) is not int or not 0<=slot<16:raise InputsNotReady('planner_checkpoint_invalid')
@@ -53,7 +53,7 @@ class PlannerCheckpoint:
         def op(doc):
             row=self._entry(doc);attempt=int(row.get('planner_attempt_count',0));batches=row.setdefault('planner_batches',{});old=batches.get(key)
             if not isinstance(context,str) or not re.fullmatch('[0-9a-f]{64}',context) or attempt<1:raise InputsNotReady('planner_checkpoint_invalid')
-            if old and (old.get('context')!=context or old.get('status')=='complete'):raise InputsNotReady('planner_checkpoint_invalid')
+            if old and (self.protocol=='whole-chapter-scene-range-v4' or old.get('context')!=context or old.get('status')=='complete'):raise InputsNotReady('planner_checkpoint_invalid')
             if old and int(old.get('attempt',0))>=attempt:return False,False
             batches[key]={'context':context,'status':'reserved','attempt':attempt};return True,True
         if not self.queue.ledger.mutate(op):raise InputsNotReady('planner_checkpoint_reserved')
@@ -350,8 +350,10 @@ class ApprovedInputs:
         groq_state=row.get('groq_visual',{}).get('status')
         use_groq=not oid and groq_state in ('authorized','running')
         if (groq_state in ('failed','storage_uncertain') and not manual_ready) or oid and groq_state in ('authorized','running'):raise GroqDeferred()
-        if not oid and not use_groq:
-            from hosted_visual_planner import PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION
+        from hosted_visual_planner import range_checkpoint_ready
+        cached_range=not oid and not use_groq and range_checkpoint_ready(row)
+        if not oid and not use_groq and not cached_range:
+            from hosted_visual_planner import PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION,RANGE_PROTOCOL_REVISION,range_checkpoint_ready
             if row.get('planner_attempted') and row.get('planner_retry_authorized') is not True and row.get('planner_revision_authorized')!=PLANNER_PROTOCOL_REVISION and row.get('planner_503_continuation_authorized')!=PLANNER_PROTOCOL_REVISION and row.get('planner_evidence_revision_authorized')!=EVIDENCE_PROTOCOL_REVISION:
                 raise InputsNotReady('planner_attempt_reserved' if row.get('phase')=='planning_visual_evidence' else 'planner_attempt_already_used')
             if self.planner is None:raise InputsNotReady('planner_unavailable')
@@ -374,11 +376,19 @@ class ApprovedInputs:
             # Confirm approved original reference bytes and actual source cue shape before spending a provider attempt.
             preflight_refs=self._preflight_references(index)
             planner=self.groq if use_groq else self.planner
-            if planner is None:raise GroqDeferred() if use_groq else InputsNotReady('planner_unavailable')
-            try:raw_rows=json.loads(blob);planner.preflight(raw_rows,index)
+            if planner is None and not cached_range:raise GroqDeferred() if use_groq else InputsNotReady('planner_unavailable')
+            try:
+                raw_rows=json.loads(blob)
+                if cached_range:
+                    from hosted_visual_planner import range_data
+                    range_data(raw_rows,index)
+                else:planner.preflight(raw_rows,index)
             except VisualInputIssue:raise
             except Exception:raise InputsNotReady('visual_audio_revision_invalid') from None
-            if use_groq:
+            if cached_range:
+                from hosted_visual_planner import restore_range_plan,RANGE_PROTOCOL_REVISION
+                beats=restore_range_plan(raw_rows,index,PlannerCheckpoint(self.queue,self.metadata,self.backend,self.key,row,RANGE_PROTOCOL_REVISION))
+            elif use_groq:
                 from hosted_groq_review import GroqIssue
                 try:
                     checkpoint=GroqCheckpoint(self.queue,self.metadata,self.backend,self.key,row)
@@ -401,6 +411,9 @@ class ApprovedInputs:
             else:
                 from hosted_visual_planner import protocol_for
                 protocol=protocol_for(row)
+                if protocol=='whole-chapter-scene-range-v4':
+                    from hosted_visual_planner import range_request_payload
+                    range_request_payload(raw_rows,index) # complete shape preflight before reserve
                 if self.queue is None or not self.queue.reserve_planner(row,protocol=protocol):
                     if self.queue is not None and self.queue.planner_cooldown():raise InputsNotReady('planner_cooldown')
                     raise InputsNotReady('planner_attempt_already_used')
