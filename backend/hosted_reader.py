@@ -401,6 +401,8 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
         except (ArtError,ArchiveError,OSError):return None
     from hosted_visual_qa import install as install_visual_qa
     install_visual_qa(app,reader,art,verified_story_art)
+    from hosted_reference_registration import install as install_reference_registration
+    install_reference_registration(app,reader)
     @app.get('/api/art/{chapter}/{version}')
     def story_art_index(chapter:int,version:str):
         from hosted_story_art import public_manifest

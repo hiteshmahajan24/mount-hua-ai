@@ -332,6 +332,29 @@ def install(app,reader):
         try:return await run_in_threadpool(diagnose_held_credential,reader,body)
         except Held as exc:raise HTTPException(409,exc.code) from None
         except (ArtError,ArchiveError,ValueError,KeyError,TypeError,OSError):raise HTTPException(409,'cf_credential_diagnostic_unverified') from None
+    @app.get('/recovery/cloudflare-runtime-preflight')
+    def cloudflare_runtime_preflight_page(request:Request):
+        csrf=html.escape(request.state.session['csrf'],quote=True)
+        return HTMLResponse(f"""<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Private Cloudflare runtime preflight</title><link rel="stylesheet" href="/alternate-review.css"><main><h1>Cloudflare runtime read-only preflight</h1><p>Check the newly configured scoped API token's exact model catalog and today's official account meter once. No source text, reference image, inference, hold clearance, or authorization for generation is sent.</p><form id="cf-runtime-preflight" data-csrf="{csrf}"><label><input type="checkbox" id="confirm"> I authorize this one current-day diagnostic only.</label><button id="submit" disabled>Check current credential and meter</button></form><pre id="status" role="status">Checking stored receipt…</pre></main><script src="/cloudflare-runtime-preflight.js" defer></script></html>""")
+    @app.get('/cloudflare-runtime-preflight.js')
+    def cloudflare_runtime_preflight_js():
+        return Response("""(()=>{'use strict';const form=document.getElementById('cf-runtime-preflight'),check=document.getElementById('confirm'),button=document.getElementById('submit'),status=document.getElementById('status'),endpoint='/api/recovery/cloudflare-runtime-preflight';let fresh=false;const show=d=>{status.textContent=JSON.stringify(d,null,2);fresh=d.state==='not_attempted';button.disabled=!fresh||!check.checked};fetch(endpoint,{credentials:'same-origin',cache:'no-store'}).then(r=>{if(!r.ok)throw Error();return r.json()}).then(show).catch(()=>status.textContent='Readback unverified. No check submitted.');check.addEventListener('change',()=>button.disabled=!fresh||!check.checked);form.addEventListener('submit',async e=>{e.preventDefault();if(button.disabled||!fresh||!check.checked)return;fresh=false;button.disabled=true;check.disabled=true;status.textContent='One read-only credential and meter check…';try{const r=await fetch(endpoint,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':form.dataset.csrf},body:JSON.stringify({confirm:true,utc_day:new Date().toISOString().slice(0,10)})});const d=await r.json();status.textContent=JSON.stringify(d,null,2)}catch{status.textContent='Outcome unconfirmed. Reopen read-only status; do not repeat.'}})})();""",media_type='application/javascript')
+    @app.get('/api/recovery/cloudflare-runtime-preflight')
+    def cloudflare_runtime_preflight_status():
+        from hosted_cloudflare_image import runtime_preflight_status
+        return runtime_preflight_status(reader)
+    @app.post('/api/recovery/cloudflare-runtime-preflight')
+    async def cloudflare_runtime_preflight(request:Request):
+        from hosted_cloudflare_image import preflight_runtime_credential,Held
+        raw=bytearray()
+        async for part in request.stream():
+            raw.extend(part)
+            if len(raw)>4096:raise HTTPException(413)
+        try:body=json.loads(raw)
+        except (ValueError,UnicodeError):raise HTTPException(400) from None
+        try:return await run_in_threadpool(preflight_runtime_credential,reader,body)
+        except Held as exc:raise HTTPException(409,exc.code) from None
+        except (ArtError,ArchiveError,ValueError,KeyError,TypeError,OSError,RuntimeError):raise HTTPException(409,'cf_runtime_preflight_unconfirmed') from None
     @app.get('/api/art/{chapter}/{version}/alternate/cloudflare-batch-status')
     def cloudflare_batch_status(chapter:int,version:str):
         from hosted_cloudflare_image import batch_status

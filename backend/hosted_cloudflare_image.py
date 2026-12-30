@@ -905,6 +905,69 @@ def credential_diagnostic_status(reader):
         return {'state':d.get('status','not_attempted'),'http_status':d.get('http_status'),'category':d.get('category'),'generation_still_held':bool(usage.get('hold')),'resume_authorized':False,'eligible':usage.get('hold',{}).get('code') in ('cf_provider_denied','cf_provider_invalid_token','cf_provider_unauthenticated_unverified') and not d and not provider_active(usage) and usage.get('batch',{}).get('status')=='paused'}
     except (ArchiveError,Held,ValueError,TypeError,KeyError,OSError):return {'state':'unverified','eligible':False,'resume_authorized':False}
 
+def runtime_preflight_config():
+    """New scoped API token diagnostics only, independent of generation flags."""
+    account=os.getenv('MOUNT_HUA_CF_ACCOUNT_ID','');token=os.getenv('MOUNT_HUA_CF_TOKEN','')
+    # Prior temporary cfoat OAuth credentials and invalid headers are not allowed.
+    if not re.fullmatch('[0-9a-f]{32}',account) or not valid_bearer(token) or token.startswith('cfoat_'):raise Held('cf_runtime_preflight_unavailable')
+    return account,token
+
+def _runtime_preflight_public(record):
+    return {'state':record.get('state','not_attempted'),'day':record.get('day'),'model':record.get('model'),'catalog_http_status':record.get('catalog_http_status'),'catalog_category':record.get('catalog_category'),'analytics_http_status':record.get('analytics_http_status'),'analytics_category':record.get('analytics_category'),'recorded_count':record.get('recorded_count'),'recorded_neurons_decimal':record.get('recorded_neurons_decimal'),'checked_at':record.get('finished_at'),'generation_authorized':False,'holds_modified':False,'inference_permission_verified':False}
+
+def runtime_preflight_status(reader,*,clock=time.time):
+    q=reader.broker.art_queue
+    try:
+        usage=q.ledger.read()[0].get('cloudflare_image_usage',{});r=usage.get('runtime_preflights',{}).get(day(clock()),{})
+        return _runtime_preflight_public(r)
+    except (ArchiveError,ValueError,TypeError,KeyError,OSError):return _runtime_preflight_public({'state':'unverified'})
+
+def preflight_runtime_credential(reader,body,*,clock=time.time,get=None,post=None):
+    """One owner-authorized read-only catalog and meter check per UTC day.
+    CAS reservation is separate from past denial diagnostics, does not change
+    any hold/budget/attempt/grant, and no inference endpoint is contacted.
+    """
+    from contextlib import contextmanager
+    from hosted_forward_owner_plan import quiescent_provider,forward_stage_busy
+    if not isinstance(body,dict) or set(body)!={'confirm','utc_day'} or body['confirm'] is not True or body['utc_day']!=day(clock()):raise Held('cf_runtime_preflight_confirmation_required')
+    account,token=runtime_preflight_config();today=day(clock());q=reader.broker.art_queue;acct=digest(account.encode());rid=uuid.uuid4().hex
+    config=Config(account,token,MAX_DAILY_NEURONS,today);fingerprint=credential_fingerprint(q,config)
+    def quiet(doc):
+        usage=doc.get('cloudflare_image_usage',{})
+        return usage.get('account')==acct and idle(doc) and quiescent_provider(doc) and not forward_stage_busy(doc) and not any(not isinstance(a,dict) or a.get('status') not in ('complete','failed') or a.get('day')==today for a in usage.get('attempts',{}).values())
+    def reserve(doc):
+        if day(clock())!=today or not quiet(doc):raise Held('cf_runtime_preflight_unavailable')
+        usage=doc['cloudflare_image_usage'];records=usage.setdefault('runtime_preflights',{})
+        if not isinstance(records,dict) or today in records or len(records)>=32:raise Held('cf_runtime_preflight_already_checked')
+        records[today]={'state':'reserved','receipt':rid,'day':today,'account':acct,'model':MODEL,'credential_fingerprint':fingerprint,'prior_hold':usage.get('hold'),'at':clock()}
+        return True,None
+    q.ledger.mutate(reserve)
+    catalog=model_catalog_credential_check(config,get=get)
+    result={'catalog_http_status':catalog['http_status'],'catalog_category':catalog['category'],'analytics_http_status':None,'analytics_category':'not_checked_catalog_unverified'}
+    if catalog=={'http_status':200,'category':'cf_credential_model_catalog_read_ok'} and day(clock())==today:
+        observed={'status':None}
+        if post is None:post=lambda **kw:httpx.stream('POST','https://api.cloudflare.com/client/v4/graphql',**kw)
+        @contextmanager
+        def tracked_post(**kwargs):
+            with post(**kwargs) as response:
+                status=response.status_code
+                if type(status) is int and 100<=status<=599:observed['status']=status
+                yield response
+        try:
+            snapshot=account_usage_snapshot(config,clock=clock,post=tracked_post)
+            if snapshot['day']!=today or snapshot['account']!=acct:raise Held('cf_analytics_unavailable')
+            result.update(analytics_category='cf_analytics_exact_account_day',recorded_count=snapshot['count'],recorded_neurons_decimal=snapshot['neurons_decimal'])
+        except Held:result['analytics_category']='cf_analytics_unverified'
+        result['analytics_http_status']=observed['status']
+    def finish(doc):
+        usage=doc.get('cloudflare_image_usage',{});record=usage.get('runtime_preflights',{}).get(today,{})
+        if not quiet(doc) or day(clock())!=today or record.get('state')!='reserved' or record.get('receipt')!=rid or record.get('credential_fingerprint')!=fingerprint or record.get('prior_hold')!=usage.get('hold'):raise Held('cf_runtime_preflight_unconfirmed')
+        live_account,live_token=runtime_preflight_config()
+        if live_account!=account or not hmac.compare_digest(credential_fingerprint(q,Config(live_account,live_token,MAX_DAILY_NEURONS,today)),fingerprint):raise Held('cf_runtime_preflight_unconfirmed')
+        record.update(state='complete',finished_at=clock(),**result)
+        return True,_runtime_preflight_public(record)
+    return q.ledger.mutate(finish)
+
 def credential_expiry_recovery_evidence(doc,*,account,new_fingerprint,replacement_readback,same_account_refresh_confirmed):
     """Pure prospective eligibility only; no hold reset, no retry or credential use.
     The historical merged denial receipt is deliberately ineligible.

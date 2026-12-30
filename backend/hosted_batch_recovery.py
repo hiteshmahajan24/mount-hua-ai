@@ -10,6 +10,7 @@ def create_policy(ledger,center,*,quota_confirmed=False,clock=time.time,center_c
     now=clock();targets=list(range(center+1,min(999999,center+7)+1))
     if not targets:return {'state':'held','reason':'no_forward_chapters'}
     def op(doc):
+        if doc.get('forward_plan_stage'):return False,{'state':'held','reason':'forward_metadata_stage_active'}
         if center_check is not None and center_check()!=center:return False,{'state':'held','reason':'reading_focus_changed'}
         old=doc.get('batch_recovery_policy')
         if old and old.get('center')==center:return False,{'state':'already_authorized' if now<float(old['expires_at']) else 'expired','center':center,'expires_at':old['expires_at']}
@@ -66,6 +67,7 @@ def ready_after(doc,failed_at,now):
     return marker.get('model')==MODEL and type(stamp) in (int,float) and math.isfinite(stamp) and type(failed_at) in (int,float) and math.isfinite(failed_at) and max(failed_at,last_provider_failure(doc))<stamp<=now and now-stamp<=SUCCESS_SECONDS and now>=max(float(doc.get('visual_planner_next_allowed',0)),float(doc.get('speaker_review_next_allowed',0)))
 
 def permit(doc,*,policy_id,center,ch,kind,identity,failed_at,now):
+    if doc.get('forward_plan_stage'):return None
     p=active_policy(doc,center,now)
     if not p or p.get('id')!=policy_id or ch not in p.get('targets',[]) or kind not in ('art','speaker') or not ready_after(doc,failed_at,now):return None
     marker=doc.get('gemini_verified_success',{});synthetic=marker.get('kind')=='synthetic_readiness'
@@ -85,6 +87,7 @@ def reserve_readiness_probe(ledger,*,policy_id,center,candidate,clock=time.time,
     """One synthetic request per owner grant, only after latest formal 503 cooldown."""
     now=clock();kind,ch,identity=candidate
     def op(doc):
+        if doc.get('forward_plan_stage'):return False,False
         p=active_policy(doc,center,now);failure,code=latest_failure(doc)
         if not p or p.get('id')!=policy_id or p.get('readiness_probe') or (center_check and center_check()!=center) or ch not in p['targets'] or f'{kind}:{ch}' in p['actions'] or len(p['actions'])>=p['max_actions']:return False,False
         if code!='planner_provider_503' or failure<=0 or now<max(failure+1800,float(doc.get('visual_planner_next_allowed',0)),float(doc.get('speaker_review_next_allowed',0))):return False,False

@@ -138,11 +138,11 @@ class ArtQueue:
         return forward_priority_blocked(self,doc,row)
     def pending(self):
         doc=self.ledger.read()[0]
-        if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return []
+        if doc.get('forward_plan_stage') or any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return []
         if not any(r.get('state')=='queued' and not owner_review_hold(r) and not self.forward_priority_blocked(doc,r) and self.eligible(r) for r in _jobs(doc).values()):return []
         self.reconcile_approved()
         current=self.store.catalog()["chapters"];doc=self.ledger.read()[0]
-        if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return []
+        if doc.get('forward_plan_stage') or any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return []
         queued=[int(r.get('chapter',0)) for r in doc['jobs'].values() if r.get('state')=='queued' and self.eligible(r)]
         earliest=min(queued) if queued else None
         held=[int(r['chapter']) for r in _jobs(doc).values() if owner_review_hold(r) and not r.get('alternate_intake') and self.eligible(r)]
@@ -174,7 +174,7 @@ class ArtQueue:
         if current.get('version')!=version:return {'state':'held','reason':'audio_version_changed'}
         def op(doc):
             row=_jobs(doc).get(_key(ch,version,explicit=True))
-            if not row or row.get('state')!='queued' or row.get('done')!=0 or not row.get('planner_attempted') or row.get('planner_retry_authorized') or row.get('phase')=='planning_visual_evidence':return False,{'state':'held','reason':'not_rearmable'}
+            if doc.get('forward_plan_stage') or not row or row.get('owner_plan_import') or row.get('state')!='queued' or row.get('done')!=0 or not row.get('planner_attempted') or row.get('planner_retry_authorized') or row.get('phase')=='planning_visual_evidence':return False,{'state':'held','reason':'not_rearmable'}
             count=int(row.get('planner_attempt_count',1))
             if count!=1 or row.get('visual_input_error') not in PLANNER_REARM_CODES:return False,{'state':'held','reason':'not_rearmable'}
             if not self.eligible(row):return False,{'state':'held','reason':'outside_active_window'}
@@ -200,6 +200,7 @@ class ArtQueue:
         current=self.store.catalog()['chapters'].get(str(ch),{})
         if current.get('version')!=version:return {'state':'held','reason':'audio_version_changed'}
         def op(doc):
+            if doc.get("forward_plan_stage"):return False,{"state":"held","reason":"forward_metadata_stage_active"}
             row=_jobs(doc).get(_key(ch,version,explicit=True))
             if not row or row.get('state')!='queued' or row.get('done')!=0 or not self.eligible(row) or row.get('phase')=='planning_visual_evidence' or row.get('planner_retry_authorized') or row.get('planner_revision_authorized') or row.get('planner_revision_attempt_count',0) or row.get('planner_revision_history') or row.get('planner_protocol_revision') in (PLANNER_PROTOCOL_REVISION,'evidence-span-checkpoint-v3'):return False,{'state':'held','reason':'not_rearmable'}
             code=row.get('visual_input_error');count=int(row.get('planner_attempt_count',1 if row.get('planner_attempted') else 0))
@@ -218,6 +219,7 @@ class ArtQueue:
         current=self.store.catalog()['chapters'].get(str(ch),{})
         if current.get('version')!=version:return {'state':'held','reason':'audio_version_changed'}
         def op(doc):
+            if doc.get("forward_plan_stage"):return False,{"state":"held","reason":"forward_metadata_stage_active"}
             row=_jobs(doc).get(_key(ch,version,explicit=True))
             if not row or row.get('state')!='queued' or row.get('done')!=0 or not self.eligible(row) or row.get('phase')=='planning_visual_evidence' or row.get('planner_retry_authorized') or row.get('planner_revision_authorized') or row.get('planner_503_continuation_authorized') or row.get('planner_503_continuation_count',0) or row.get('planner_503_continuation_history'):return False,{'state':'held','reason':'not_rearmable'}
             history=row.get('planner_revision_history',{});count=int(row.get('planner_attempt_count',0));stamp=row.get('planner_attempt_finished_at')
@@ -234,6 +236,7 @@ class ArtQueue:
         from hosted_batch_recovery import readiness_probe_active
         if provider_ready is not True or plan_absent_verified is not True or protocol!=EVIDENCE_PROTOCOL_REVISION or type(center) is not int or not center<ch<=center+7:return {'state':'held','reason':'evidence_revision_not_confirmed'}
         def op(doc):
+            if doc.get("forward_plan_stage"):return False,{"state":"held","reason":"forward_metadata_stage_active"}
             row=_jobs(doc).get(_key(ch,version,explicit=True));now=self.clock()
             if not row or self.store.progress().get('current')!=str(center) or not self.eligible(row) or self.already_approved(ch,version) or self.store.catalog()['chapters'].get(str(ch),{}).get('version')!=version:return False,{'state':'held','reason':'focus_or_version_changed'}
             if row.get('state')!='queued' or row.get('done')!=0 or row.get('phase')=='planning_visual_evidence' or row.get('semantic_bound') or row.get('planner_attempt_count')!=2 or row.get('planner_protocol_revision')!=PLANNER_PROTOCOL_REVISION or row.get('visual_input_error')!='planner_validation_evidence' or row.get('planner_evidence_revision_history') or row.get('planner_evidence_revision_authorized') or row.get('planner_revision_attempt_count') or row.get('planner_revision_history') or row.get('planner_503_continuation_count') or row.get('planner_503_continuation_history'):return False,{'state':'held','reason':'not_eligible'}
@@ -252,6 +255,7 @@ class ArtQueue:
         from hosted_batch_recovery import readiness_probe_active,latest_failure
         if free_confirmed is not True or plan_absent_verified is not True or type(center) is not int or not center<ch<=center+7:return {'state':'held','reason':'scope_unconfirmed'}
         def op(doc):
+            if doc.get("forward_plan_stage"):return False,{"state":"held","reason":"forward_metadata_stage_active"}
             row=_jobs(doc).get(_key(ch,version,explicit=True));now=self.clock()
             if not row or self.store.progress().get('current')!=str(center) or not self.eligible(row) or self.already_approved(ch,version) or self.store.catalog()['chapters'].get(str(ch),{}).get('version')!=version:return False,{'state':'held','reason':'focus_or_version_changed'}
             if row.get('state')!='queued' or row.get('done')!=0 or row.get('scene_mode')!='pending_semantic' or row.get('phase')=='planning_visual_evidence' or row.get('groq_visual') or row.get('planner_attempt_count')!=4 or row.get('planner_503_continuation_count')!=1 or row.get('planner_revision_attempt_count')!=1 or row.get('planner_protocol_revision')!=PLANNER_PROTOCOL_REVISION or row.get('visual_input_error')!='planner_provider_503':return False,{'state':'held','reason':'not_eligible'}
@@ -304,12 +308,17 @@ class ArtQueue:
             if not old or any(old[k]!=row[k] for k in ('job','art_revision','cue_hash')) or type(verified_cue_count) is not int or not 1<=verified_cue_count<=301 or row.get('cue_count')!=verified_cue_count or ('cue_count' in old and (type(old['cue_count']) is not int or old['cue_count']!=verified_cue_count)):return False,False
             # Only the verified import path may fill the missing legacy metadata field.
             old.setdefault('cue_count',verified_cue_count)
-            from hosted_forward_owner_plan import FORWARD,MODE,POLICY,prior_stage_proof
+            from hosted_forward_owner_plan import FORWARD,MODE,INDEPENDENT_298_MODE,POLICY,admission_mode,independent_298_receipt,independent_298_prior,prior_stage_proof
             if row['chapter'] in FORWARD:
                 if verified_cue_count!=FORWARD[row['chapter']][1]:return False,False
-                proof=prior_stage_proof(self,doc)
-                if proof is None:return False,False
-                old['owner_plan_import']={'state':'reserved','mode':MODE,'scene_review_policy':POLICY,'center':center,'plan_sha256':plan_hash,'prior_error':old['visual_input_error'],'prior_groq_error':old.get('groq_visual',{}).get('failure_code'),'prior_gpu_hold':gpu_hold(doc),'prior_provider_attempt_count':old['planner_attempt_count'],'prior_296_stage_proof':proof,'at':self.clock()}
+                mode=admission_mode(self,row['chapter'],row['version'],center,doc,old)
+                if mode not in (MODE,INDEPENDENT_298_MODE):return False,False
+                independent=mode==INDEPENDENT_298_MODE
+                proof=independent_298_prior(self,doc) if independent else prior_stage_proof(self,doc)
+                receipt=independent_298_receipt(old) if independent else None
+                if proof is None or independent and (receipt is None or receipt!=independent_298_receipt(row)):return False,False
+                old['owner_plan_import']={'state':'reserved','mode':mode,'scene_review_policy':POLICY,'center':center,'plan_sha256':plan_hash,'prior_error':old['visual_input_error'],'prior_groq_error':old.get('groq_visual',{}).get('failure_code'),'prior_gpu_hold':gpu_hold(doc),'prior_provider_attempt_count':old.get('planner_attempt_count',1 if independent else None),'prior_296_stage_proof':proof,'at':self.clock()}
+                if independent:old['owner_plan_import']['historical_planner_receipt']=receipt
                 doc['forward_plan_stage']={'chapter':row['chapter'],'version':row['version'],'job':row['job'],'plan_sha256':plan_hash,'at':self.clock()}
             else:old['owner_plan_import']={'state':'reserved','center':center,'plan_sha256':plan_hash,'prior_error':'planner_provider_503','prior_groq_error':'groq_provider_denied','at':self.clock()}
             return True,True
@@ -318,10 +327,10 @@ class ArtQueue:
         def op(doc):
             old=_jobs(doc).get(_key(row['chapter'],row['version'],explicit=True));record=old.get('owner_plan_import',{}) if old else {}
             if not old or old['job']!=row['job'] or record.get('state')!='reserved' or record.get('plan_sha256')!=plan_hash:return False,False
-            from hosted_forward_owner_plan import MODE,conditions,fence_matches
-            if record.get('mode')==MODE:
+            from hosted_forward_owner_plan import MODE,INDEPENDENT_298_MODE,conditions,fence_matches
+            if record.get('mode') in (MODE,INDEPENDENT_298_MODE):
                 if not fence_matches(doc,row,plan_hash):return False,False
-                if complete and (not all(conditions(self,row['chapter'],row['version'],record['center'],doc,reserved=True).values()) or any(old.get(k)!=row.get(k) for k in ('job','art_revision','cue_hash')) or old.get('planner_attempt_count')!=record.get('prior_provider_attempt_count')):return False,False
+                if complete and (not all(conditions(self,row['chapter'],row['version'],record['center'],doc,reserved=True).values()) or any(old.get(k)!=row.get(k) for k in ('job','art_revision','cue_hash')) or old.get('planner_attempt_count',1 if record.get('mode')==INDEPENDENT_298_MODE else None)!=record.get('prior_provider_attempt_count')):return False,False
                 # Synchronous stage completion/failure is fenced. A crashed
                 # reservation remains durable and cannot auto-expire/retry.
                 doc.pop('forward_plan_stage')
@@ -395,7 +404,7 @@ class ArtQueue:
         # CAS one initial attempt plus at most one owner-approved rearm. No elapsed-only retries.
         def op(doc):
             old=_jobs(doc).get(_key(row['chapter'],row['version'],explicit=True))
-            if not old or old['job']!=row['job'] or old['state']!='queued' or not self.eligible(old):return False,False
+            if doc.get('forward_plan_stage') or not old or old.get('owner_plan_import') or old['job']!=row['job'] or old['state']!='queued' or not self.eligible(old):return False,False
             count=int(old.get('planner_attempt_count',1 if old.get('planner_attempted') else 0))
             from hosted_visual_planner import PLANNER_PROTOCOL_REVISION,EVIDENCE_PROTOCOL_REVISION
             selected=protocol or PLANNER_PROTOCOL_REVISION
@@ -451,7 +460,7 @@ class ArtQueue:
         if free_confirmed is not True or idle_confirmed is not True:return None
         current=self.store.catalog()['chapters']
         def op(doc):
-            if gpu_hold(doc) or any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
+            if doc.get('forward_plan_stage') or gpu_hold(doc) or any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
             queued_audio=[int(r['chapter']) for r in doc['jobs'].values() if r.get('state')=='queued' and self.eligible(r)]
             earliest_audio=min(queued_audio) if queued_audio else None
             held=[int(r['chapter']) for r in _jobs(doc).values() if owner_review_hold(r) and not r.get('alternate_intake') and self.eligible(r)]

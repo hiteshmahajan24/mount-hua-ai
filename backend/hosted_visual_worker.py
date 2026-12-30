@@ -242,6 +242,7 @@ class ApprovedInputs:
         try:conditions=self.queue.owner_import_conditions(ch,version,center,doc)
         except Exception:conditions={'write_conditions_available':False}
         conditions.update(no_indexed_plan=f'{ch}:{version}' not in index.get('plans',{}),approved_references_present=bool(allowed))
+        if ch==298:conditions['approved_lee_original_present']='lee_song_baek' in allowed
         legacy_count='cue_count' not in row
         if legacy_count or ch in FORWARD:
             # Forward editions additionally require the exact witnessed cue-text hash.
@@ -270,6 +271,7 @@ class ApprovedInputs:
         blob,verified_count=self._owner_cue_blob(ch,version,row)
         self._preflight_references(index)
         beats=validate_import_decisions(body['decisions'],json.loads(blob),index)
+        if ch==298 and not any('lee_song_baek' in beat.get('cast',[]) for beat in beats):raise ArtError('Reviewed 298 plan must use the approved Lee reference')
         plan={'approved':True,'chapter':ch,'version':version,'cue_hash':row['cue_hash'],'art_revision':row['art_revision'],'beats':beats,'origin':'owner_grounding_reviewed_visual_draft'}
         from hosted_forward_owner_plan import FORWARD,MODE,POLICY,verify_text_array,conditions
         forward=ch in FORWARD
@@ -295,7 +297,7 @@ class ApprovedInputs:
             try:self.queue.finish_owner_plan_import(row,plan_hash,complete=False)
             except Exception:pass
             raise InputsNotReady('visual_plan_storage_failure') from None
-        result={'state':'validated_draft_imported','chapter':ch,'version':version,'artwork_approved':False,'provider_attempt_count':row['planner_attempt_count']}
+        result={'state':'validated_draft_imported','chapter':ch,'version':version,'artwork_approved':False,'provider_attempt_count':row.get('planner_attempt_count',1 if row.get('planner_attempted') is True else 0)}
         if forward:result.update(metadata_only=True,generation_still_held=True)
         return result
     def supersede_owner_plan(self,ch,version,body):

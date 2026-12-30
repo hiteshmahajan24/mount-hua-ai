@@ -226,13 +226,14 @@ class RenderBroker:
     def resume_gpu(self):
         # This is an explicit owner action only. Eligibility is a prerequisite, never a promise.
         doc,_=self.ledger.read();hold=gpu_hold(doc)
+        if doc.get('forward_plan_stage'):return {'state':'held','reason':'forward_metadata_stage_active','gpu_hold':hold}
         if hold is None:return {'state':'not_held'}
         if any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return {'state':'held','reason':'shared_worker_active','gpu_hold':hold}
         try:ready=eligible_t4() and call('list_runtimes',{}).get('runtimes')==[]
         except Exception:ready=False
         if not ready:return {'state':'held','reason':'free_gpu_or_idle_unconfirmed','gpu_hold':hold}
         def op(current):
-            if gpu_hold(current)!=hold or any(r.get('state')=='running' for r in current['jobs'].values()) or active_art(current):return False,{'state':'held','reason':'ledger_changed'}
+            if current.get('forward_plan_stage') or gpu_hold(current)!=hold or any(r.get('state')=='running' for r in current['jobs'].values()) or active_art(current):return False,{'state':'held','reason':'ledger_changed'}
             current.pop('gpu_hold',None);current['gpu_resumed_at']=max(time.time(),hold['at'])
             return True,{'state':'resumed'}
         result=self.ledger.mutate(op)
@@ -242,7 +243,7 @@ class RenderBroker:
         return any(r.get('state')=='failed' and r.get('phase') in NON_RETRYABLE_PHASES and self.eligible(r) and int(r['chapter'])<before_chapter for r in doc['jobs'].values())
     def _claim(self):
         def op(doc):
-            if gpu_hold(doc) or any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
+            if doc.get('forward_plan_stage') or gpu_hold(doc) or any(r.get('state')=='running' for r in doc['jobs'].values()) or active_art(doc):return False,None
             rows=sorted((r for r in doc['jobs'].values() if r.get('state')=='queued' and self.eligible(r)),key=lambda x:(x['chapter'],x['updated']))
             if not rows:return False,None
             row=rows[0]
@@ -275,6 +276,7 @@ class RenderBroker:
         return create_policy(self.ledger,center,quota_confirmed=quota_confirmed,center_check=self.archive.center)
     def apply_batch_recovery(self,doc):
         # Called only on ordinary worker wake. No keepalive or GPU allocation here. One synthetic probe may be reserved.
+        if doc.get('forward_plan_stage'):return False
         from hosted_batch_recovery import active_policy,ready_after,record_gemini_success,reserve_readiness_probe,finish_readiness_probe,readiness_probe_active,SUCCESS_SECONDS
         if not self.archive or not hasattr(self.archive,'center'):return False
         center=self.archive.center();now=time.time();policy=active_policy(doc,center,now)

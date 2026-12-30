@@ -8,6 +8,7 @@ from hosted_story_art import ArtError
 FORWARD={297:('bdca315eec8d42f0a72dd49ea6692340',164,'df146e2374901e06edcb5dd3d6554f36e34ff0be04407f1fd78cb7820542440f'),298:('ce9a39725690455cb71592be5f0302e8',163,'eafcd2d65e7d56bf28e38bce07dd0bcc1fcb9967a4177a10590519cb3db984ab')}
 PRIOR_VERSION='5ff2f5ba43254c0d9b91dcab56b2eef7'
 MODE='forward_metadata_only_v1'
+INDEPENDENT_298_MODE='forward_owner_independent_legacy_hold_v1'
 POLICY='all_grounded_scene_changes_v1'
 
 def valid_scope(ch,version,center):
@@ -127,7 +128,11 @@ def fence_matches(doc,row,plan_hash):
 
 def forward_priority_blocked(q,doc,row):
     # Staging at a safe partial checkpoint does not grant generation time.
-    if row.get('owner_plan_import',{}).get('mode')!=MODE:return False
+    if forward_stage_busy(doc):return True
+    mode=row.get('owner_plan_import',{}).get('mode')
+    # Independently imported metadata does not authorize a GPU or image provider.
+    if mode==INDEPENDENT_298_MODE:return True
+    if mode!=MODE:return False
     try:return not prior_completed(q,doc) or (row.get('chapter')==298 and not approved_chapter(q,doc,297,FORWARD[297][0]))
     except Exception:return True
 
@@ -146,6 +151,32 @@ def formal_exhausted(row):
     # has no new provider authorization. Any active revision history must instead pass above.
     return count==2 and proto in (None,V2) and not any((h,r,c,row.get('planner_revision_attempt_count'),row.get('planner_503_continuation_count'),row.get('planner_evidence_revision_count')))
 
+def independent_298_receipt(row):
+    """Witness an opaque, historical planner record without calling it terminal.
+    Only metadata intake is eligible; no attempt is rearmed or counted anew.
+    Missing historical fields remain absent, not fabricated.
+    """
+    if row.get('chapter')!=298 or row.get('version')!=FORWARD[298][0] or row.get('state')!='queued' or row.get('phase')!='waiting_approved_visual_inputs' or row.get('planner_attempted') is not True or row.get('visual_input_error')!='planner_attempt_already_used' or type(row.get('planner_attempt_count',1)) is not int or row.get('planner_attempt_count',1)!=1 or row.get('planner_protocol_revision') is not None or row.get('groq_visual'):return None
+    if any(row.get(k) for k in ('planner_retry_authorized','planner_revision_authorized','planner_503_continuation_authorized','planner_evidence_revision_authorized','planner_revision_history','planner_503_continuation_history','planner_evidence_revision_history','planner_revision_attempt_count','planner_503_continuation_count','planner_evidence_revision_count','planner_rearm_reason')):return None
+    names=('planner_attempted','planner_attempt_count','planner_protocol_revision','planner_attempt_started_at','planner_attempt_finished_at','visual_input_error')
+    # Strict JSON preserves missing-vs-present and protects from malformed metadata.
+    for name in ('planner_attempt_started_at','planner_attempt_finished_at'):
+        if name in row and (type(row[name]) not in (int,float) or not 0<row[name]<10**12):return None
+    snapshot={name:row[name] for name in names if name in row}
+    return {'outcome':'historical_opaque_not_reclassified','observed_attempt_count':1,'metadata_sha256':hashlib.sha256(json.dumps(snapshot,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()}
+
+def independent_298_prior(q,doc):
+    """Both prior chapters approved, and no active/unknown provider activity."""
+    if not quiescent_provider(doc) or not approved_chapter(q,doc,296,PRIOR_VERSION) or not approved_chapter(q,doc,297,FORWARD[297][0]):return None
+    usage=doc.get('cloudflare_image_usage',{})
+    if any(a.get('status') not in ('complete','failed') for a in usage.get('attempts',{}).values()):return None
+    return {'mode':'both_previous_approved','chapters':[296,297],'versions':[PRIOR_VERSION,FORWARD[297][0]]}
+
+def admission_mode(q,ch,version,center,doc,row):
+    if formal_exhausted(row):return MODE
+    if valid_scope(ch,version,center) and ch==298 and independent_298_receipt(row) and independent_298_prior(q,doc):return INDEPENDENT_298_MODE
+    return None
+
 def conditions(q,ch,version,center,doc,*,reserved=False):
     from hosted_art_queue import active_art
     from hosted_batch_recovery import readiness_probe_active
@@ -154,13 +185,16 @@ def conditions(q,ch,version,center,doc,*,reserved=False):
         try:return bool(fn())
         except Exception:return False
     current_ok=checked(lambda:bool(row) and q.eligible(row) and (cur:=q.store.catalog()['chapters'].get(str(ch),{})).get('version')==version and cur.get('archive',{}).get('state')=='verified')
-    allowed_reservation= rec.get('state')=='reserved' and rec.get('mode')==MODE and rec.get('center')==center if reserved else not rec
+    mode=admission_mode(q,ch,version,center,doc,row)
+    independent=mode==INDEPENDENT_298_MODE
+    previous=independent_298_prior(q,doc) if independent else prior_stage_proof(q,doc)
+    allowed_reservation= rec.get('state')=='reserved' and rec.get('mode')==mode and rec.get('center')==center if reserved else not rec
     return {'fixed_forward_scope':checked(lambda:valid_scope(ch,version,center) and q.store.progress().get('current')==str(center)),
             'current_verified_rendition':current_ok,
-            'first_priority_296_fully_approved_or_partial_quiescent':checked(lambda:prior_stage_proof(q,doc) is not None and (not reserved or rec.get('prior_296_stage_proof')==prior_stage_proof(q,doc))),
+            ('both_prior_chapters_approved' if independent else 'first_priority_296_fully_approved_or_partial_quiescent'):checked(lambda:previous is not None and (not reserved or rec.get('prior_296_stage_proof')==previous)),
             'metadata_stage_fence_available':checked(lambda:fence_matches(doc,row,rec.get('plan_sha256')) if reserved else not forward_stage_busy(doc)),
             'queued_unstarted_no_candidates':bool(row) and row.get('state')=='queued' and row.get('phase')=='waiting_approved_visual_inputs' and row.get('done')==0 and row.get('scene_mode')=='pending_semantic' and not row.get('semantic_bound') and allowed_reservation and not any(row.get(k) for k in ('candidate_batches','candidate_upload','candidate_plan_hash','claim','qa_scene_receipts','qa_publish_claim','alternate_intake','owner_plan_supersession')),
-            'formal_provider_exhaustion':checked(lambda:formal_exhausted(row)),
-            'shared_worker_idle':checked(lambda:not any(row.get(k) for k in ('planner_retry_authorized','planner_revision_authorized','planner_503_continuation_authorized','planner_evidence_revision_authorized')) and row.get('groq_visual',{}).get('status') not in ('authorized','running','storage_uncertain') and not any(r.get('state')=='running' for r in doc['jobs'].values()) and not active_art(doc) and not any(r.get('phase')=='planning_visual_evidence' for r in doc.get('art_jobs',{}).values()) and not readiness_probe_active(doc,q.clock())),
+            ('independent_298_historical_opaque_receipt_preserved' if independent else 'formal_provider_exhaustion'):checked(lambda:mode is not None and (not independent or not reserved or rec.get('historical_planner_receipt')==independent_298_receipt(row))),
+            'shared_worker_idle':checked(lambda:not any(row.get(k) for k in ('planner_retry_authorized','planner_revision_authorized','planner_503_continuation_authorized','planner_evidence_revision_authorized')) and row.get('groq_visual',{}).get('status') not in ('authorized','running','storage_uncertain') and not any(r.get('state')=='running' for r in doc['jobs'].values()) and not active_art(doc) and not any(r.get('phase')=='planning_visual_evidence' or independent and (any(r.get(k) for k in ('planner_retry_authorized','planner_revision_authorized','planner_503_continuation_authorized','planner_evidence_revision_authorized')) or r.get('groq_visual',{}).get('status') in ('authorized','running','storage_uncertain')) for r in doc.get('art_jobs',{}).values()) and not readiness_probe_active(doc,q.clock())),
             'real_quota_hold_preserved':checked(lambda:real_quota_hold(doc) and (not reserved or rec.get('prior_gpu_hold')==gpu_hold(doc))),
             'no_approved_art':checked(lambda:not q.already_approved(ch,version))}
