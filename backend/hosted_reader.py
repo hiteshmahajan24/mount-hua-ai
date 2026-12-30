@@ -248,6 +248,73 @@ $("owner-plan-context").addEventListener("click",async()=>{const row=selected();
 $("owner-plan-form").addEventListener("submit",e=>{e.preventDefault();const row=selected();if(busy||!row||!$("owner-plan-confirm").checked||!csrf)return;try{const body=JSON.parse($("owner-plan-json").value);if(!body||typeof body!=="object"||Array.isArray(body)||body.center!==focus)throw Error();body.confirm=true;body.source_grounding_reviewed=true;$("owner-plan-json").value="";$("owner-plan-confirm").checked=false;void action("/api/art/"+row.chapter+"/"+row.version+"/owner-plan",body);}catch{$("notice").textContent="Provide a reviewed JSON plan for the exact current identity.";}});
 $("planner-form").addEventListener("submit",e=>{e.preventDefault();const row=selected();if(ps.disabled||!row)return;void action("/api/art/"+row.chapter+"/"+row.version+"/rearm-planner",{confirm:true,provider_ready:true});});$("revision-form").addEventListener("submit",e=>{e.preventDefault();const row=selected();if(rs.disabled||!row)return;void action("/api/art/"+row.chapter+"/"+row.version+"/rearm-planner-revision",{confirm:true,provider_ready:true,planner_revision:"structured-checkpoint-v2"});});rc.addEventListener("change",controls);$("continuation-form").addEventListener("submit",e=>{e.preventDefault();const row=selected();if(cs.disabled||!row)return;void action("/api/art/"+row.chapter+"/"+row.version+"/rearm-planner-503-continuation",{confirm:true,provider_ready:true,planner_revision:"structured-checkpoint-v2"});});cc.addEventListener("change",controls);$("batch-form").addEventListener("submit",e=>{e.preventDefault();if(bs.disabled)return;void action("/api/recovery/batch-policy",{confirm:true,quota_confirmed:true,center:focus});});bc.addEventListener("change",controls);$("gpu-form").addEventListener("submit",e=>{e.preventDefault();if(gs.disabled)return;void action("/api/gpu/resume",{confirm:true});});chapter.addEventListener("change",()=>{pc.checked=false;rc.checked=false;cc.checked=false;controls()});pc.addEventListener("change",controls);gc.addEventListener("change",controls);$("refresh").addEventListener("click",()=>void refresh());$("colab-check").addEventListener("click",()=>void checkColab());void refresh();})();'''
 
+VOICE_PROOF_298_VERSION='ce9a39725690455cb71592be5f0302e8'
+VOICE_PROOF_ROLES=('Lee Song-Baek','Unnamed tournament audience / crowd')
+
+def prior_voice_proof_298(reader):
+    """Read only the approved prior role mapping; never invoke a reviewer or cast mutation."""
+    from hosted_speaker_attribution import key,VALID_VOICES
+    from hosted_cast_review import VOICE,APPROVED,qwen_voice_for
+    from hosted_speaker_review import apply_artifact
+    from hosted_speaker_auto import content_hash
+    from hosted_qwen_render import build_manifest
+    from hosted_visual_worker import canonical,digest
+    from copy import deepcopy
+    def held(reason):return {'state':'held','chapter':298,'version':VOICE_PROOF_298_VERSION,'reason':reason,'roles':[],'provider_called':False,'writes':False}
+    try:
+        broker=reader.broker;source=broker.source;catalog=reader.store.catalog();chapter=catalog['chapters'].get('298',{})
+        if chapter.get('version')!=VOICE_PROOF_298_VERSION or chapter.get('archive',{}).get('state')!='verified':return held('prior_archive_unverified')
+        if 298<source.min_chapter:return held('prior_source_outside_review_scope')
+        doc=broker.ledger.read()[0];archive=source.get();raw=archive['raw']['298'];raw=raw.get('text') if isinstance(raw,dict) else raw;legacy=archive['plans']['298'];plan=source.plan(298)
+        if not isinstance(raw,str) or not raw or not isinstance(plan,list) or not plan:return held('prior_source_unverified')
+        # The authenticated SourceArchive.plan validates its source-local artifacts.
+        # If the rendering broker used the durable provider receipt instead, apply
+        # only that exact already-complete content-bound receipt; no reserve or call.
+        review_kind=[k for k in ('local_speaker_reviews','speaker_reviews','cast_reviews') if '298' in archive.get(k,{})]
+        if not source.has_review(298) and any(c['attribution']['confidence']=='unresolved' for c in plan):
+            att=doc.get('speaker_attempts',{}).get(content_hash(raw,legacy),{})
+            if att.get('chapter')==298:
+                gr=att.get('groq_attempt',{})
+                if gr.get('status')=='complete':
+                    from hosted_groq_review import MODEL as GROQ_MODEL
+                    plan=apply_artifact(raw,legacy,plan,gr['receipt'],model=GROQ_MODEL);review_kind.append('durable_independent_review')
+                elif not gr and att.get('status')=='complete':
+                    plan=apply_artifact(raw,legacy,plan,att['receipt']);review_kind.append('durable_independent_review')
+        if any(c['attribution']['confidence']=='unresolved' for c in plan):return held('prior_source_attribution_incomplete')
+        row=doc.get('jobs',{}).get('298',{});cp=row.get('audio_checkpoints');checkpoint_verified=False;manifest_sha=None;rendered_plan=plan
+        if cp is not None:
+            if row.get('job')!=VOICE_PROOF_298_VERSION or row.get('state')!='complete' or not isinstance(cp,dict) or not isinstance(cp.get('context'),dict):return held('prior_checkpoint_unverified')
+            ctx=cp['context'];variants=[plan];cast=doc.get('speaker_cast_registry',{}).get('jin geum ryong',{})
+            # Only replay an existing validated profile in memory, never call future_cast.
+            if cast.get('voice')=='Aiden' and cast.get('profile')=='elite_prodigy' and type(cast.get('from_chapter')) is int and cast['from_chapter']<=298:
+                alternate=deepcopy(plan)
+                for c in alternate:
+                    if key(c['speaker'])=='jin geum ryong':c['qwen_voice']='Aiden'
+                if alternate!=plan:variants.append(alternate)
+            matches=[]
+            for variant in variants:
+                ph=digest(canonical(variant))
+                if ctx.get('plan_sha256')!=ph:continue
+                mh=digest(canonical(build_manifest(variant,row['job'])))
+                if ctx.get('manifest_sha256')==mh:matches.append((variant,mh))
+            if len(matches)!=1:return held('prior_checkpoint_identity_changed')
+            rendered_plan,manifest_sha=matches[0];checkpoint_verified=True
+        elif not review_kind:return held('prior_approved_review_missing')
+        roles=[]
+        for name in VOICE_PROOF_ROLES:
+            relevant=[cue for cue in rendered_plan if key(cue.get('speaker'))==key(name) and cue.get('kind') in ('dialogue','thought','remembered_dialogue')]
+            if not relevant:roles.append({'speaker':name,'state':'held','reason':'prior_role_not_verified'});continue
+            pairs=set();conf=set();invalid=False
+            for cue in relevant:
+                voice=cue.get('voice');confidence=cue.get('attribution',{}).get('confidence');preset=qwen_voice_for(cue)
+                # Reject unspecified default voice/fallback and any conflicting mapping.
+                if voice not in VALID_VOICES or voice not in VOICE or preset not in APPROVED or confidence not in ('high','corroborated','model_corroborated','local_context_review') or ('qwen_voice' not in cue and VOICE[voice]!=preset):invalid=True;break
+                pairs.add((voice,preset));conf.add(confidence)
+            if invalid or len(pairs)!=1 or not checkpoint_verified and not (conf&{'model_corroborated','local_context_review'}):roles.append({'speaker':name,'state':'held','reason':'prior_role_mapping_unverified_or_conflicting'});continue
+            voice,preset=next(iter(pairs));roles.append({'speaker':name,'state':'verified','voice':voice,'qwen_preset':preset,'confidence_categories':sorted(conf),'cue_count':len(relevant),'proof':'archive_checkpoint_plan_and_manifest' if checkpoint_verified else 'validated_prior_source_review_not_rendered_proof'})
+        return {'state':'verified' if all(r['state']=='verified' for r in roles) else 'partial' if any(r['state']=='verified' for r in roles) else 'held','chapter':298,'version':VOICE_PROOF_298_VERSION,'source_sha256':digest(raw.encode('utf-8')),'plan_sha256':digest(canonical(rendered_plan)),'manifest_sha256':manifest_sha,'checkpoint_plan_manifest_verified':checkpoint_verified,'validated_review_kinds':review_kind,'roles':roles,'provider_called':False,'writes':False}
+    except (ArchiveError,AttributeError,KeyError,TypeError,ValueError,OSError,ImportError):return held('prior_voice_proof_unavailable')
+
 def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
     frontend=Path(frontend).resolve() if frontend is not None else None
     if frontend is not None and not (frontend/"index.html").is_file():return create_app()
@@ -600,6 +667,8 @@ def create_app(config=None,reader=None,frontend=None,theme=None,art=None):
         if not isinstance(body,dict) or set(body)!={'confirm','quota_confirmed','center'} or body['confirm'] is not True or body['quota_confirmed'] is not True or type(body['center']) is not int or not 1<=body['center']<=999999:raise HTTPException(400,'Explicit fixed-window and free quota confirmation required')
         if not reader.broker:raise HTTPException(503,'Remote render worker not configured')
         return await run_in_threadpool(reader.broker.authorize_batch_recovery,body['center'],quota_confirmed=True)
+    @app.get('/api/recovery/voice-proof-298')
+    def voice_proof_298():return prior_voice_proof_298(reader)
     @app.post('/api/render/{chapter}/rearm-speaker',status_code=202)
     async def rearm_speaker(chapter:int,request:Request):
         await confirm_provider_ready(request)
