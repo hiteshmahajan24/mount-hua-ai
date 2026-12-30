@@ -60,7 +60,9 @@ def context(reader,ch,v,scene,*,cache=None):
     if not row or not q.eligible(row) or current.get('version')!=v or current.get('archive',{}).get('state')!='verified' or q.already_approved(ch,v):raise ArtError('Current verified audio/art revision unavailable')
     # No new fallback while actual Colab is available, but already accepted alternate mode can finish.
     alt=row.get('alternate_intake',{})
-    if not alt and not gpu_hold(doc):raise ArtError('No confirmed GPU hold')
+    if not alt and not gpu_hold(doc):
+        from hosted_cf_298_epoch import source_stage
+        if not source_stage(q,doc,row,ch,v,center):raise ArtError('No confirmed GPU hold or independent reviewed 298 metadata scope')
     if not alt and row.get('state')=='failed' and (row.get('phase')!='candidate_retry_required' or row.get('claim')):raise ArtError('Unresolved failed worker identity')
     if not alt and (row.get('state') not in ('queued','failed') or row.get('done')!=0 or row.get('candidate_batches') or row.get('candidate_upload') or row.get('candidate_plan_hash') or owner_review_hold(row)):raise ArtError('Existing candidates or unresolved plan hold')
     if alt and (row.get('state') not in ('queued','review_required') or row.get('qa_publish_claim')):raise ArtError('Alternate candidate state unavailable')
@@ -82,8 +84,8 @@ def context(reader,ch,v,scene,*,cache=None):
             with (folder/'timestamps.json').open('rb') as f:blob=f.read(MAX_CUE_BYTES+1)
     if digest(blob)!=row['cue_hash']:raise ArtError('Cue revision changed')
     cues=parse_final_cues(blob);raw=json.loads(blob)
-    from hosted_forward_owner_plan import MODE as FORWARD_MODE,verify_text_array
-    if row.get('owner_plan_import',{}).get('mode')==FORWARD_MODE:verify_text_array(ch,v,center,blob,len(raw))
+    from hosted_forward_owner_plan import MODE as FORWARD_MODE,INDEPENDENT_298_MODE,verify_text_array
+    if row.get('owner_plan_import',{}).get('mode') in (FORWARD_MODE,INDEPENDENT_298_MODE):verify_text_array(ch,v,center,blob,len(raw))
     specs=semantic_scenes([c['id'] for c in cues],plan['beats'])
     timings=[{k:s[k] for k in ('id','first_cue','last_cue')} for s in specs]
     if row.get('semantic_bound') and row['scenes']!=timings:raise ArtError('Bound scene revision changed')
@@ -183,7 +185,8 @@ def upload(reader,ch,v,scene,body,*,cloudflare_run=None,context_cache=None):
     q,w,row,center,specs,timings,refs,info=context(reader,ch,v,scene,cache=context_cache)
     if info['context']!=body['context']:raise ArtError('Stale scene context')
     durable=q.ledger.read()[0]
-    if q.forward_priority_blocked(durable,row):raise ArtError('Chapter 296 has priority; staged plan grants no image work')
+    from hosted_cf_298_epoch import candidate_epoch_allowed
+    if q.forward_priority_blocked(durable,row) and not candidate_epoch_allowed(durable,ch,v,row,scene,cloudflare_run):raise ArtError('Chapter 296 has priority; staged plan grants no image work')
     cf=cloudflare_intake_guard(durable,ch,v,row,scene,cloudflare_run)
     if cf is not None and (not isinstance(body.get('provenance'),dict) or body['provenance'].get('provider')!='Cloudflare Workers AI' or body['provenance'].get('model')!=cf.get('model') or body['provenance'].get('generation_id')!='client-'+cloudflare_run):raise ArtError('Cloudflare candidate provenance mismatch')
     data=base64.b64decode(body['png_base64'],validate=True)
@@ -216,8 +219,9 @@ def upload(reader,ch,v,scene,body,*,cloudflare_run=None,context_cache=None):
     def reserve(doc):
         old=doc.get('art_jobs',{}).get(f'{ch}:{v}')
         if reader.archive.center()!=center or reader.store.catalog()['chapters'].get(str(ch),{}).get('version')!=v or not old or any(old.get(k)!=row.get(k) for k in ('job','art_revision','cue_hash','state','done','candidate_plan_hash','candidate_upload','repair_pending')):raise ArtError('Intake revision changed')
-        if old.get('qa_publish_claim') or old.get('state') not in ('queued','failed') or not old.get('alternate_intake') and (not gpu_hold(doc) or owner_review_hold(old) or old.get('candidate_batches')):raise ArtError('Alternate intake no longer eligible')
-        if q.forward_priority_blocked(doc,old):raise ArtError('Chapter 296 has priority; staged plan grants no image work')
+        epoch_allowed=candidate_epoch_allowed(doc,ch,v,old,scene,cloudflare_run)
+        if old.get('qa_publish_claim') or old.get('state') not in ('queued','failed') or not old.get('alternate_intake') and ((not gpu_hold(doc) and not epoch_allowed) or owner_review_hold(old) or old.get('candidate_batches')):raise ArtError('Alternate intake no longer eligible')
+        if q.forward_priority_blocked(doc,old) and not epoch_allowed:raise ArtError('Chapter 296 has priority; staged plan grants no image work')
         cloudflare_intake_guard(doc,ch,v,old,scene,cloudflare_run)
         if not old.get('alternate_intake'):
             old.update(alternate_intake={'source':MODE,'plan_hash':ph,'started_at':time.time(),'prior_worker_state':old['state'],'prior_worker_phase':old['phase'],'preserved_gpu_hold':gpu_hold(doc)},semantic_bound=True,scenes=timings,scene_mode='semantic',total=len(specs),candidate_plan_hash=ph,state='queued',phase='waiting_approved_worker')
@@ -270,6 +274,8 @@ def install(app,reader):
     def guarded(fn,*args):
         try:return fn(*args)
         except (ArtError,ArchiveError,ValueError,KeyError,TypeError,OSError) as exc:raise HTTPException(409,'Alternate candidate held; no upload or approval assumed confirmed.') from None
+    from hosted_cf_298_epoch import install as install_epoch
+    install_epoch(app,reader)
     @app.get('/alternate-review.js')
     def javascript():return Response(JS,media_type='application/javascript')
     @app.get('/alternate-review.css')

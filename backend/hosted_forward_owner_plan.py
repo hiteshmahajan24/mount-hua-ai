@@ -45,7 +45,13 @@ def approved_chapter(q,doc,ch,version):
     row=doc.get('art_jobs',{}).get(f'{ch}:{version}',{})
     current=q.store.catalog()['chapters'].get(str(ch),{})
     if current.get('version')!=version or current.get('archive',{}).get('state')!='verified' or row.get('state')!='complete' or row.get('phase')!='approved_in_drive' or row.get('done')!=row.get('total') or not row.get('total') or row.get('owner_plan_import',{}).get('scene_review_policy')!=POLICY:return False
-    if ch in FORWARD and (version!=FORWARD[ch][0] or row.get('owner_plan_import',{}).get('mode')!=MODE or row.get('owner_plan_import',{}).get('state')!='complete' or not formal_exhausted(row)):return False
+    if ch in FORWARD:
+        rec=row.get('owner_plan_import',{})
+        if version!=FORWARD[ch][0] or rec.get('state')!='complete':return False
+        if ch==298 and rec.get('mode')==INDEPENDENT_298_MODE:
+            epoch=doc.get('cloudflare_image_usage',{}).get('scene_epoch_298',{})
+            if epoch.get('mode')!='cf_independent_298_epoch_v1' or epoch.get('state')!='complete' or epoch.get('chapter')!=298 or epoch.get('version')!=version or epoch.get('art_revision')!=row.get('art_revision') or epoch.get('plan_hash')!=row.get('candidate_plan_hash') or epoch.get('total')!=row.get('total') or rec.get('historical_planner_receipt',{}).get('outcome')!='historical_opaque_not_reclassified':return False
+        elif rec.get('mode')!=MODE or not formal_exhausted(row):return False
     pointer=q.approved_art().get(str(ch),{}) if q.approved_art else {}
     if pointer.get('version')!=version or pointer.get('revision')!=row.get('art_revision') or not isinstance(pointer.get('id'),str) or not pointer['id']:return False
     ids=[s['id'] for s in row.get('scenes',[])];reviews=row.get('qa_scene_receipts',{});fp=row.get('qa_publish_claim',{}).get('candidate')
