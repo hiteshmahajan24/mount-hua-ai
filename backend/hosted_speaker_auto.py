@@ -17,6 +17,11 @@ KNOWN_299_SOURCE_SHA='eb64f1db97a35236ae243c39754f228f4e11d934eeeff5398927bb1645
 KNOWN_299_AMBIGUOUS_CUE='13435:13496'
 KNOWN_299_AMBIGUOUS_SPANS=((13296,13433),(13498,13620))
 AMBIGUITY_MODE_299='source_intentionally_ambiguous_narrator_neutral_v1'
+HIGH_CORRECTION_MODE_299='source_explicit_high_speaker_correction_v1'
+KNOWN_299_HIGH_SOURCE_SHA='eb64f1db97a35236ae243c39754f228f4e11d934eeeff5398927bb16452d6f9b'
+KNOWN_299_HIGH_CUE='528:554'
+KNOWN_299_HIGH_CUE_SHA='67d25a8877ba3f9d7876ab587592c8c4d6c2b8d512fc4b83af41131fb767a693'
+KNOWN_299_HIGH_SPANS=((447,526,'94b2ddf453d2969894f981a4ef79f1bf3362c01159181559d69bda66fe45f06c'),(556,618,'48e3e195285d10bfff3c0d0db077b1edf22fbe473ea5f2070d5fb51590a79ef6'))
 
 def manual_source_identity(source,ch):
     from hosted_visual_worker import canonical,digest
@@ -46,7 +51,30 @@ def intentional_ambiguity_299(raw,base,decision):
     # Only annotation, not spoken text, kind, voice, actor or cue timing changes.
     return revised,deepcopy(decision)
 
-def validate_owner_299(source,proof,decisions,ambiguity=None):
+def explicit_high_correction_299(raw,base,proof,decision):
+    """One independently read exact source contradiction, not a generic high override."""
+    from copy import deepcopy
+    from hosted_visual_worker import digest
+    from hosted_cast_review import qwen_voice_for
+    if decision is None:return base,None
+    a,b=map(int,KNOWN_299_HIGH_CUE.split(':'))
+    evidence=[{'start':x,'end':y,'sha256':h} for x,y,h in KNOWN_299_HIGH_SPANS]
+    expected={'confirm_source_correction':True,'mode':HIGH_CORRECTION_MODE_299,'cue':KNOWN_299_HIGH_CUE,'source_sha256':KNOWN_299_HIGH_SOURCE_SHA,'cue_sha256':KNOWN_299_HIGH_CUE_SHA,'evidence':evidence,'from_speaker':'Chung Myung','from_voice':'am_puck','speaker':'Lee Song-Baek','voice':'am_liam','kind':'dialogue'}
+    if not isinstance(decision,dict) or decision.get('confirm_source_correction') is not True or decision!=expected or not 0<=a<b<=len(raw) or digest(raw.encode('utf-8'))!=KNOWN_299_HIGH_SOURCE_SHA or digest(raw[a:b].encode('utf-8'))!=KNOWN_299_HIGH_CUE_SHA or len(evidence)!=2 or not (0<=evidence[0]['start']<evidence[0]['end']<=a<b<=evidence[1]['start']<evidence[1]['end']<=len(raw)) or any(digest(raw[x['start']:x['end']].encode('utf-8'))!=x['sha256'] for x in evidence):raise ArchiveError('Exact named-source high correction required')
+    lee=[r for r in proof.get('roles',[]) if r.get('speaker')=='Lee Song-Baek']
+    if len(lee)!=1 or lee[0].get('state')!='verified' or lee[0].get('voice')!='am_liam' or lee[0].get('qwen_preset')!='Aiden':raise ArchiveError('Exact prior Lee voice unverified')
+    cues=[c for c in base if c.get('source_start')==a and c.get('source_end')==b]
+    if len(cues)!=1:raise ArchiveError('High correction cue identity changed')
+    cue=cues[0]
+    if cue.get('speaker')!='Chung Myung' or cue.get('voice')!='am_puck' or cue.get('kind')!='dialogue' or cue.get('attribution',{}).get('confidence')!='high' or cue.get('text')!=raw[a:b] or cue.get('spoken_text')!=raw[a+1:b-1] or qwen_voice_for(cue)!='Dylan':raise ArchiveError('Current high contradiction cue changed')
+    revised=deepcopy(base);target=next(c for c in revised if c['source_start']==a and c['source_end']==b)
+    target.update(speaker='Lee Song-Baek',voice='am_liam',qwen_voice='Aiden')
+    target['attribution']={'confidence':'local_context_review','method':HIGH_CORRECTION_MODE_299,'prior_speaker':'Chung Myung','prior_voice':'am_puck','prior_confidence':'high','cue_sha256':KNOWN_299_HIGH_CUE_SHA,'evidence':deepcopy(evidence)}
+    # Only named actor + exact approved voice and attribution change, not cue
+    # text, source boundaries, kind, emotion, speed or neighboring dialogue.
+    return revised,deepcopy(decision)
+
+def validate_owner_299(source,proof,decisions,ambiguity=None,high_correction=None):
     from hosted_local_speaker_review import make_local_receipt,apply_local_receipt
     from hosted_speaker_attribution import canonical as speaker_name,key,VOICE
     from hosted_cast_review import VOICE as PRESET_MAP
@@ -57,14 +85,16 @@ def validate_owner_299(source,proof,decisions,ambiguity=None):
     if not isinstance(decisions,list) or len(decisions)>301:raise ArchiveError('Invalid owner review decisions')
     for r in decisions:
         if not isinstance(r,dict) or not isinstance(r.get('speaker'),str):raise ArchiveError('Invalid owner review decision')
+        if identity['source_sha256']==KNOWN_299_HIGH_SOURCE_SHA and r.get('id')==KNOWN_299_HIGH_CUE:raise ArchiveError('Known high contradiction requires separate exact correction')
         actor=key(speaker_name(r['speaker']));expected=prior.get(actor,VOICE.get(actor))
         if expected is None or r.get('voice')!=expected:raise ArchiveError('Owner review voice mapping changed')
-    receipt=make_local_receipt(raw,legacy,plan,decisions,reviewed=True);resolved=apply_local_receipt(raw,legacy,plan,receipt);resolved,ambiguity_record=intentional_ambiguity_299(raw,resolved,ambiguity);unresolved=[f"{c['source_start']}:{c['source_end']}" for c in resolved if c['attribution']['confidence']=='unresolved']
+    receipt=make_local_receipt(raw,legacy,plan,decisions,reviewed=True);resolved=apply_local_receipt(raw,legacy,plan,receipt);resolved,ambiguity_record=intentional_ambiguity_299(raw,resolved,ambiguity);resolved,high_record=explicit_high_correction_299(raw,resolved,proof,high_correction);unresolved=[f"{c['source_start']}:{c['source_end']}" for c in resolved if c['attribution']['confidence']=='unresolved']
     # This exact source's independently flagged final thought must receive an
     # explicit source-grounded decision even if a future analyzer labels it
     # narration. Unreviewed ambiguity cannot silently become renderable.
     if identity['source_sha256']==KNOWN_299_SOURCE_SHA and KNOWN_299_AMBIGUOUS_CUE not in {r['id'] for r in receipt['decisions']} and ambiguity_record is None and KNOWN_299_AMBIGUOUS_CUE not in unresolved:unresolved.append(KNOWN_299_AMBIGUOUS_CUE)
-    return identity,receipt,resolved,unresolved,ambiguity_record
+    if identity['source_sha256']==KNOWN_299_HIGH_SOURCE_SHA and high_record is None and KNOWN_299_HIGH_CUE not in unresolved:unresolved.append(KNOWN_299_HIGH_CUE)
+    return identity,receipt,resolved,unresolved,ambiguity_record,high_record
 
 def apply_owner_299(source,doc,record):
     from hosted_visual_worker import canonical,digest
@@ -78,8 +108,8 @@ def apply_owner_299(source,doc,record):
     # mapping snapshot, and every literal source evidence span before rendering.
     p_raw,_,p_plan,_=manual_source_identity(source,298);proof=record['prior_proof']
     if digest(p_raw.encode('utf-8'))!=proof.get('source_sha256') or digest(canonical(p_plan))!=proof.get('plan_sha256'):raise ArchiveError('Prior voice source changed')
-    old=record['receipt'];decisions=[{k:v for k,v in row.items() if k not in ('evidence_sha256','individual_identity')} for row in old['decisions']];_,verified,resolved,unresolved,ambiguity_record=validate_owner_299(source,proof,decisions,record.get('ambiguity'))
-    if verified!=old or ambiguity_record!=record.get('ambiguity') or unresolved or digest(canonical(resolved))!=record.get('resolved_plan_sha256'):raise ArchiveError('Owner receipt remains incomplete')
+    old=record['receipt'];decisions=[{k:v for k,v in row.items() if k not in ('evidence_sha256','individual_identity')} for row in old['decisions']];_,verified,resolved,unresolved,ambiguity_record,high_record=validate_owner_299(source,proof,decisions,record.get('ambiguity'),record.get('high_correction'))
+    if verified!=old or ambiguity_record!=record.get('ambiguity') or high_record!=record.get('high_correction') or (high_record is not None and record.get('high_correction_sha256')!=digest(canonical(high_record))) or unresolved or digest(canonical(resolved))!=record.get('resolved_plan_sha256'):raise ArchiveError('Owner receipt remains incomplete')
     cast=record.get('cast_receipt')
     if cast is not None:
         from hosted_cast_review import make_cast_receipt,apply_cast_receipt
