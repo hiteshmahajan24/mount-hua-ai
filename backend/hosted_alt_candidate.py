@@ -169,7 +169,8 @@ def cloudflare_intake_guard(doc,ch,v,row,scene,run):
     if not isinstance(runs,dict) or not isinstance(attempts,dict) or single and runs:raise ArtError('Cloudflare candidate state unavailable')
     if run is None:
         from hosted_forward_owner_plan import forward_stage_busy
-        if forward_stage_busy(doc):raise ArtError('Forward metadata stage holds candidate intake briefly')
+        from hosted_native_fallback import allowed as native_allowed
+        if forward_stage_busy(doc) and not native_allowed(doc,ch,v,row,scene):raise ArtError('Forward metadata stage holds candidate intake briefly')
         from hosted_cf_forward_chain import manual_intake_blocked
         if single or runs or usage.get('batch',{}).get('status')=='running' or manual_intake_blocked(doc):raise ArtError('Cloudflare batch owns candidate intake')
         return None
@@ -192,7 +193,10 @@ def upload(reader,ch,v,scene,body,*,cloudflare_run=None,context_cache=None):
     from hosted_cf_298_epoch import candidate_epoch_allowed
     from hosted_cf_forward_chain import intake_allowed
     from hosted_cf_quality_repair import intake_allowed as quality_repair_allowed
-    if q.forward_priority_blocked(durable,row) and not (candidate_epoch_allowed(durable,ch,v,row,scene,cloudflare_run) or intake_allowed(durable,ch,v,row,scene,cloudflare_run) or quality_repair_allowed(durable,ch,v,row,scene,cloudflare_run)):raise ArtError('Chapter 296 has priority; staged plan grants no image work')
+    from hosted_native_fallback import allowed as native_allowed,validate_native_provenance,MODE as NATIVE_MODE
+    native=native_allowed(durable,ch,v,row,scene,cloudflare_run)
+    if native:validate_native_provenance(body['provenance'],info,durable['forward_plan_stage'])
+    if q.forward_priority_blocked(durable,row) and not (candidate_epoch_allowed(durable,ch,v,row,scene,cloudflare_run) or intake_allowed(durable,ch,v,row,scene,cloudflare_run) or quality_repair_allowed(durable,ch,v,row,scene,cloudflare_run) or native):raise ArtError('Chapter 296 has priority; staged plan grants no image work')
     cf=cloudflare_intake_guard(durable,ch,v,row,scene,cloudflare_run)
     if cf is not None and (not isinstance(body.get('provenance'),dict) or body['provenance'].get('provider')!='Cloudflare Workers AI' or body['provenance'].get('model')!=cf.get('model') or body['provenance'].get('generation_id')!='client-'+cloudflare_run):raise ArtError('Cloudflare candidate provenance mismatch')
     data=base64.b64decode(body['png_base64'],validate=True)
@@ -216,6 +220,7 @@ def upload(reader,ch,v,scene,body,*,cloudflare_run=None,context_cache=None):
         try:
             verify_alternate(w.storage.read(row,previous),req,previous);uploaded=True
         except ArchiveMissing:
+            if native:raise ArtError('Native fallback reserved object absent; reconcile without replaying write')
             if hasattr(w.storage.backend,'verify_folder'):w.storage.backend.verify_folder()
             # ZIP timestamps may differ on regeneration; use the reserved deterministic archive below.
             if previous['sha256']!=r['sha256']:raise ArtError('Reserved upload bytes changed')
@@ -225,7 +230,11 @@ def upload(reader,ch,v,scene,body,*,cloudflare_run=None,context_cache=None):
     def reserve(doc):
         old=doc.get('art_jobs',{}).get(f'{ch}:{v}')
         if reader.archive.center()!=center or reader.store.catalog()['chapters'].get(str(ch),{}).get('version')!=v or not old or any(old.get(k)!=row.get(k) for k in ('job','art_revision','cue_hash','state','done','candidate_plan_hash','candidate_upload','repair_pending')):raise ArtError('Intake revision changed')
-        epoch_allowed=candidate_epoch_allowed(doc,ch,v,old,scene,cloudflare_run) or intake_allowed(doc,ch,v,old,scene,cloudflare_run) or quality_repair_allowed(doc,ch,v,old,scene,cloudflare_run)
+        exact_native=native_allowed(doc,ch,v,old,scene,cloudflare_run)
+        if native:
+            if not exact_native or digest(canonical(w.inputs.read('visual-inputs-v1',w.inputs.index)))!=info['registry_sha256']:raise ArtError('Exact native fallback stage changed')
+            validate_native_provenance(body['provenance'],info,doc['forward_plan_stage'])
+        epoch_allowed=candidate_epoch_allowed(doc,ch,v,old,scene,cloudflare_run) or intake_allowed(doc,ch,v,old,scene,cloudflare_run) or quality_repair_allowed(doc,ch,v,old,scene,cloudflare_run) or exact_native
         if old.get('qa_publish_claim') or old.get('state') not in ('queued','failed') or not old.get('alternate_intake') and ((not gpu_hold(doc) and not epoch_allowed) or owner_review_hold(old) or old.get('candidate_batches')):raise ArtError('Alternate intake no longer eligible')
         if q.forward_priority_blocked(doc,old) and not epoch_allowed:raise ArtError('Chapter 296 has priority; staged plan grants no image work')
         cloudflare_intake_guard(doc,ch,v,old,scene,cloudflare_run)
@@ -241,6 +250,8 @@ def upload(reader,ch,v,scene,body,*,cloudflare_run=None,context_cache=None):
         old=doc.get('art_jobs',{}).get(f'{ch}:{v}')
         if not old or old.get('candidate_upload')!=pending or reader.archive.center()!=center or old.get('art_revision')!=row['art_revision']:raise ArtError('Reserved upload changed')
         cloudflare_intake_guard(doc,ch,v,old,scene,cloudflare_run)
+        exact_native=native_allowed(doc,ch,v,old,scene,cloudflare_run)
+        if native and (not exact_native or digest(canonical(w.inputs.read('visual-inputs-v1',w.inputs.index)))!=info['registry_sha256']):raise ArtError('Exact native fallback stage changed')
         if attempt:
             if old.get('repair_pending',{}).get(scene)!=attempt:raise ArtError('Repair revision changed')
             old.setdefault('candidate_repairs',{})[scene]={'attempt':attempt,'receipt':r};old['repair_pending'].pop(scene)
@@ -249,6 +260,7 @@ def upload(reader,ch,v,scene,body,*,cloudflare_run=None,context_cache=None):
             if any(e['start']==pos for e in entries):raise ArtError('Scene coverage changed')
             entries.append(r);entries.sort(key=lambda e:e['start']);old['done']=len(entries)
         old.pop('candidate_upload');old['updated']=time.time()
+        if exact_native:doc.pop('forward_plan_stage')
         if old['done']==old['total'] and not old.get('repair_pending'):old.update(state='review_required',phase='awaiting_visual_QA')
         return True,{'state':'private_candidate_verified','scene':scene,'done':old['done'],'total':old['total'],'image_sha256':h,'qa_required':True,'published':False}
     return q.ledger.mutate(complete)

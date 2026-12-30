@@ -197,6 +197,8 @@ def review_partial(reader,ch,v,scene,body):
     rec=receipt(row,fp,detail,body);rec['scope']='exact_scene_qa_v1'
     def op(doc):
         current=doc.get('art_jobs',{}).get(f'{ch}:{v}')
+        from hosted_native_fallback import MODE as NATIVE_MODE
+        if (doc.get('forward_plan_stage') or {}).get('kind')==NATIVE_MODE:raise ArtError('Exact native fallback metadata stage active')
         if reader.archive.center()!=center or reader.store.catalog()['chapters'].get(str(ch),{}).get('version')!=v or not current or current.get('state') not in ('queued','review_required') or current.get('qa_publish_claim') or scene_fingerprint(current,scene)!=fp:raise ReviewOutcome('not_accepted','candidate_changed')
         inputs=reader.broker.visual_worker.inputs
         if digest(canonical(inputs.read('visual-inputs-v1',inputs.index)))!=detail['registry_sha256']:raise ReviewOutcome('not_accepted','reference_registry_changed')
@@ -233,6 +235,8 @@ def reopen_partial(reader,ch,v,scene,body):
     new={'candidate':fp,'scope':'exact_scene_qa_v1','scene':scene,'image_sha256':detail['image']['sha256'],'decision':'reject','checks':[],'note':body['reason'].strip(),'reviewed_at':time.time(),'supersedes_sha256':digest(canonical(old))}
     def op(doc):
         current=doc.get('art_jobs',{}).get(f'{ch}:{v}')
+        from hosted_native_fallback import MODE as NATIVE_MODE
+        if (doc.get('forward_plan_stage') or {}).get('kind')==NATIVE_MODE:raise ArtError('Exact native fallback metadata stage active')
         if reader.archive.center()!=center or reader.store.catalog()['chapters'].get(str(ch),{}).get('version')!=v or not current or current.get('state') not in ('queued','review_required') or current.get('qa_publish_claim') or scene_fingerprint(current,scene)!=fp:raise ArtError('Selected scene revision changed')
         inputs=reader.broker.visual_worker.inputs
         if digest(canonical(inputs.read('visual-inputs-v1',inputs.index)))!=detail['registry_sha256']:raise ArtError('Selected reference registry changed')
@@ -382,8 +386,10 @@ def manual_repair_rejected(reader,ch,v,scene,body):
     bytes, and validates the complete committed candidate metadata at CAS.
     """
     keys={'confirm','candidate','full_candidate','image_sha256','review_sha256','registry_sha256'}
-    if ch!=296 or not isinstance(body,dict) or set(body)!=keys or body['confirm'] is not True or any(not isinstance(body[k],str) or not re.fullmatch('[0-9a-f]{64}',body[k]) for k in keys-{'confirm'}):raise ReviewOutcome('not_accepted','invalid_review_attestation')
+    if ch not in (296,298) or not isinstance(body,dict) or set(body)!=keys or body['confirm'] is not True or any(not isinstance(body[k],str) or not re.fullmatch('[0-9a-f]{64}',body[k]) for k in keys-{'confirm'}):raise ReviewOutcome('not_accepted','invalid_review_attestation')
     from hosted_alt_candidate import context,AlternateContextCache
+    from hosted_native_fallback import MODE as NATIVE_MODE,proof as native_proof
+    from hosted_gpu_hold import gpu_hold
     for attempt_read in range(2):
         try:
             cache=AlternateContextCache();prepared=context(reader,ch,v,scene,cache=cache);q,w,row,center,specs,timings,refs,info=prepared
@@ -396,6 +402,10 @@ def manual_repair_rejected(reader,ch,v,scene,body):
             if not cache.scope or cache.scope[-1]!=archive_fp:raise ArtError('Exact archive revision changed after scene readback')
             if body['candidate']!=fp or body['full_candidate']!=full or body['image_sha256']!=detail['image']['sha256'] or body['registry_sha256']!=detail['registry_sha256'] or not old or old.get('decision')!='reject' or digest(canonical(old))!=body['review_sha256']:raise ReviewOutcome('not_accepted','candidate_changed')
             pos,prior_receipt,prior_attempt=selected_candidate_receipt(row,scene);attempt=prior_attempt+1
+            native=None
+            if ch==298:
+                native=native_proof(doc,ch,v,row,scene)
+                if not native or prior_attempt!=1 or old.get('scope')!='exact_scene_qa_v1' or len(old.get('note','').strip())<12 or native['registry_sha256']!=detail['registry_sha256']:raise ArtError('Exact genuinely rejected Cloudflare corrective candidate required')
             if not 1<=attempt<=5:raise ArtError('Scene repair bound reached')
             break
         except MetadataReadChanged:
@@ -405,12 +415,19 @@ def manual_repair_rejected(reader,ch,v,scene,body):
         except (ArtError,ArchiveError,KeyError,TypeError,ValueError,OSError):raise ReviewOutcome('not_accepted','candidate_unavailable') from None
     stamp=time.time();previous=row.get('candidate_repairs',{}).get(scene)
     queued={'mode':'exact_scene_manual_repair_v1','scene':scene,'attempt':attempt,'candidate':fp,'full_candidate':full,'image_sha256':body['image_sha256'],'review_sha256':body['review_sha256'],'registry_sha256':body['registry_sha256'],'prior_candidate_receipt_sha256':digest(canonical(prior_receipt)),'queued_at':stamp}
+    native_stage=None
+    if native:
+        queued.update(mode=NATIVE_MODE,reference_hashes=info['identity']['references'])
+        native_stage={'kind':NATIVE_MODE,'chapter':ch,'version':v,'scene':scene,'attempt':2,'queue_sha256':digest(canonical(queued)),'cf_proof':native,'reference_hashes':info['identity']['references'],'preserved_gpu_hold':gpu_hold(doc)}
     history_entry={'review':old,'candidate':previous or prior_receipt,'manual_queue':queued}
     def op(doc):
         manual_repair_idle(doc)
         current=doc.get('art_jobs',{}).get(f'{ch}:{v}');catalog=reader.store.catalog()['chapters'].get(str(ch),{})
         if reader.archive.center()!=center or catalog.get('version')!=v or catalog.get('archive',{}).get('state')!='verified' or digest(canonical(catalog['archive']))!=archive_fp or not current or not q.eligible(current) or q.already_approved(ch,v) or manual_repair_metadata(current,specs)!=full or scene_fingerprint(current,scene)!=fp or current.get('owner_plan_import')!=row.get('owner_plan_import') or current.get('qa_scene_receipts',{}).get(scene)!=old or current.get('qa_rejected_history',{}).get(scene,[])!=row.get('qa_rejected_history',{}).get(scene,[]):raise ReviewOutcome('not_accepted','candidate_changed')
         if digest(canonical(w.inputs.read('visual-inputs-v1',w.inputs.index)))!=detail['registry_sha256']:raise ReviewOutcome('not_accepted','reference_registry_changed')
+        if native_stage:
+            if native_proof(doc,ch,v,current,scene)!=native or gpu_hold(doc)!=native_stage['preserved_gpu_hold'] or doc.get('forward_plan_stage'):raise ReviewOutcome('not_accepted','candidate_changed')
+            doc['forward_plan_stage']=native_stage
         entries=current['qa_scene_receipts'];history=current.setdefault('qa_rejected_history',{}).setdefault(scene,[])
         if any(h.get('manual_queue',{}).get('attempt')==attempt for h in history):raise ReviewOutcome('check_receipt','receipt_already_exists')
         history.append(history_entry);siblings=current.setdefault('qa_prior_candidate_signatures',[])
@@ -419,7 +436,7 @@ def manual_repair_rejected(reader,ch,v,scene,body):
         return True,{'state':'queued_rejected_scene_only','scene':scene,'attempt':attempt,'manual_only':True,'publication':False,'provider_called':False,'queue_receipt_sha256':digest(canonical(queued))}
     def verify(doc):
         current=doc.get('art_jobs',{}).get(f'{ch}:{v}',{});history=current.get('qa_rejected_history',{}).get(scene,[])
-        return bool(current.get('state')=='queued' and current.get('phase')=='waiting_approved_worker' and signature(current)==full and current.get('repair_pending')=={scene:attempt} and not current.get('candidate_upload') and scene not in current.get('qa_scene_receipts',{}) and history and history[-1]==history_entry and full in current.get('qa_prior_candidate_signatures',[]) and current.get('owner_plan_import')==row.get('owner_plan_import'))
+        return bool(current.get('state')=='queued' and current.get('phase')=='waiting_approved_worker' and signature(current)==full and current.get('repair_pending')=={scene:attempt} and not current.get('candidate_upload') and scene not in current.get('qa_scene_receipts',{}) and history and history[-1]==history_entry and full in current.get('qa_prior_candidate_signatures',[]) and current.get('owner_plan_import')==row.get('owner_plan_import') and (not native_stage or doc.get('forward_plan_stage')==native_stage))
     return mutate_exact_review(q,op,verify)
 
 def repair_rejected(reader,ch,v,body):
@@ -497,7 +514,7 @@ def partial_page(ch,v,scene,fp,detail,row,csrf,ref_bytes,candidate_bytes):
         controls='<p>Recorded: '+esc(actual['decision'])+' — '+esc(actual['note'])+'. Rejected revisions can be repaired after the complete set is available.</p>'
         if actual['decision']=='approve':
             controls+=f'<form id="partial-correction" data-endpoint="{esc(base+"/reopen")}" data-candidate="{fp}" data-scene="{esc(scene)}" data-image="{detail["image"]["sha256"]}" data-csrf="{esc(csrf)}"><h2>Document a newly identified actual defect</h2><p>Supersede the current approval with a rejection. Prior immutable receipt remains in audit history; no generation or publication starts here.</p><label>Specific actual visible defect<textarea id="defect" maxlength="500" rows="4"></textarea></label><label><input type="checkbox" id="defect-confirm"> Confirm actual newly identified defect and reopen this exact approved scene.</label><button type="button" id="reopen">Record correction and reject this exact scene</button></form>'
-        if actual.get('decision')=='reject' and ch==296 and row.get('state')=='review_required' and row.get('done')==row.get('total'):
+        if actual.get('decision')=='reject' and (ch==296 or ch==298 and row.get('candidate_repairs',{}).get(scene,{}).get('attempt')==1) and row.get('state')=='review_required' and row.get('done')==row.get('total'):
             controls+=f'<form id="manual-repair" data-endpoint="{esc(base+"/manual-repair")}" data-csrf="{esc(csrf)}" data-candidate="{fp}" data-full="{signature(row)}" data-image="{detail["image"]["sha256"]}" data-review="{digest(canonical(actual))}" data-registry="{detail["registry_sha256"]}"><h2>Manual replacement only</h2><p>Queue only this exact rejected scene for a privately supplied replacement. No provider request, quota change, or publication. The original and sibling approvals remain. New candidate needs independent QA.</p><label><input type="checkbox" id="manual-repair-confirm"> Confirm this exact rejected scene for manual replacement only.</label><button type="submit" id="manual-repair-submit" disabled>Queue one manual replacement</button><p id="manual-repair-status" role="status">No manual replacement queued.</p></form>'
         if actual.get('decision')=='reject' and (ch==296 or 298<=ch<=302) and row.get('state')=='review_required' and row.get('done')==row.get('total'):
             from hosted_cloudflare_image import REPAIR_DEFECTS
