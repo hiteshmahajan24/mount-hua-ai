@@ -30,7 +30,9 @@ def proof(doc,ch,v,row,scene,*,queued=False):
 def allowed(doc,ch,v,row,scene,run=None):
     """Only exact native staged attempt2. No arbitrary manual upload exemption."""
     if run is not None or ch!=298 or v!=VERSION:return False
+    from hosted_native_complex_fallback import MODE as COMPLEX_MODE,allowed as complex_allowed
     stage=doc.get('forward_plan_stage') or {}
+    if stage.get('kind')==COMPLEX_MODE:return complex_allowed(doc,ch,v,row,scene,run)
     if stage.get('kind')!=MODE or stage.get('chapter')!=ch or stage.get('version')!=v or stage.get('scene')!=scene or stage.get('attempt')!=2 or row.get('state')!='queued' or row.get('phase')!='waiting_approved_worker' or row.get('repair_pending')!={scene:2}:return False
     try:
         if gpu_hold(doc)!=stage.get('preserved_gpu_hold'):return False
