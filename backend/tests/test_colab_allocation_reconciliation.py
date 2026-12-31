@@ -65,4 +65,53 @@ class OwnerRouteTests(unittest.TestCase):
             self.assertEqual(self.client.get('/api/audio-job/299/'+'f'*32+'/allocation-reconciliation').status_code,409);self.client.cookies.clear();self.assertEqual(self.client.get(self.url).status_code,401);self.login()
             def op(d):d['jobs']['299']['state']='running';return True,None
             self.q.ledger.mutate(op);self.assertEqual(self.client.get(self.url).status_code,409);provider.assert_not_called()
+    def test_exact_readonly_held_job_survives_focus_advance(self):
+        with patch('hosted_colab_reconciliation.inspect_named_runtime',return_value={'reconciliation':'unknown'}) as provider:
+            for center in (295,296,297,298,299):
+                with self.subTest(center=center):
+                    self.reader.archive.center=lambda:center
+                    r=self.client.get(self.url);self.assertEqual(r.status_code,200,r.text)
+                    d=r.json();self.assertEqual(d['state'],'read_only_evidence');self.assertEqual(d['job'],JOB)
+                    self.assertFalse(any(d[k] for k in ('worker_woken','allocation_called','hold_cleared','retry_authorized')))
+                    self.assertEqual(self.q.ledger.read()[0],self.before)
+            self.assertEqual(provider.call_count,5)
+    def test_outside_current_read_window_never_queries_provider(self):
+        with patch('hosted_colab_reconciliation.inspect_named_runtime') as provider:
+            for center in (291,300,False,296.0):
+                with self.subTest(center=center):
+                    self.reader.archive.center=lambda:center
+                    self.assertEqual(self.client.get(self.url).status_code,409)
+            provider.assert_not_called()
+        self.assertEqual(self.q.ledger.read()[0],self.before)
+    def test_in_window_focus_changes_during_query_return_unknown(self):
+        self.reader.archive.center=lambda:296
+        def read(job):
+            self.assertEqual(job,JOB);self.reader.archive.center=lambda:297
+            return {'reconciliation':'exact_named_operation_terminal_error_runtime_not_found'}
+        before=self.q.ledger.read()[0]
+        with patch('hosted_colab_reconciliation.inspect_named_runtime',side_effect=read):
+            d=self.client.get(self.url).json();self.assertEqual(d['state'],'metadata_changed');self.assertEqual(d['reconciliation'],'unknown')
+            self.assertFalse(any(d[k] for k in ('worker_woken','allocation_called','hold_cleared')))
+        self.assertEqual(self.q.ledger.read()[0],before)
+    def test_changed_hold_or_lane_fences_still_prevent_official_reads(self):
+        self.reader.archive.center=lambda:296
+        cases=[
+          lambda d:d['jobs']['299'].update(phase='source_plan_verified'),
+          lambda d:d['jobs']['299'].update(failure_code='provider_transport'),
+          lambda d:d['jobs']['299'].update(updated=90),
+          lambda d:d['gpu_hold'].update(provider_status='UNAVAILABLE'),
+          lambda d:d.update(forward_plan_stage={'kind':'other'}),
+          lambda d:d['jobs'].update({'300':{'chapter':300,'state':'running'}}),
+          lambda d:d['art_jobs'].update({'300:fixture':{'chapter':300,'state':'running'}}),
+        ]
+        import copy
+        with patch('hosted_colab_reconciliation.inspect_named_runtime') as provider:
+            for case in cases:
+                def seed(d):
+                    d.clear();d.update(copy.deepcopy(self.before));case(d);return True,None
+                self.q.ledger.mutate(seed);held=self.q.ledger.read()[0]
+                self.assertEqual(self.client.get(self.url).status_code,409)
+                self.assertEqual(self.q.ledger.read()[0],held)
+            provider.assert_not_called()
+
 if __name__=='__main__':unittest.main()

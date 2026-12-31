@@ -130,8 +130,12 @@ def exact_failed_job_reconciliation(reader,ch,job,*,inspect=None):
     def snapshot():
         with q.lock:d=q.read()[0]
         row=d.get('jobs',{}).get(str(ch),{});h=gpu_hold(d)
-        if row.get('chapter')!=ch or row.get('job')!=job or row.get('state')!='failed' or row.get('phase')!='Allocating free T4 GPU' or row.get('failure_code')!='colab_allocate_unknown' or not h or h.get('code')!='colab_allocate_unknown' or h.get('provider_status')!='UNKNOWN' or type(row.get('updated')) not in (int,float) or abs(row['updated']-h['at'])>2 or not broker.eligible(row) or reader.archive.center()!=295 or d.get('forward_plan_stage') or any(r.get('state')=='running' for r in d.get('jobs',{}).values()) or any(r.get('state')=='running' for r in d.get('art_jobs',{}).values()):raise ArchiveError('Exact held job unavailable')
-        return row,h
+        center=reader.archive.center()
+        # The exact UNKNOWN allocation is independent of subsequent reading
+        # focus advances; only its existing in-window held job is queryable.
+        if type(center) is not int or not 1<=center<=ch<=center+7:raise ArchiveError('Exact held job unavailable')
+        if row.get('chapter')!=ch or row.get('job')!=job or row.get('state')!='failed' or row.get('phase')!='Allocating free T4 GPU' or row.get('failure_code')!='colab_allocate_unknown' or not h or h.get('code')!='colab_allocate_unknown' or h.get('provider_status')!='UNKNOWN' or type(row.get('updated')) not in (int,float) or abs(row['updated']-h['at'])>2 or not broker.eligible(row) or d.get('forward_plan_stage') or any(r.get('state')=='running' for r in d.get('jobs',{}).values()) or any(r.get('state')=='running' for r in d.get('art_jobs',{}).values()):raise ArchiveError('Exact held job unavailable')
+        return row,h,center
     before=snapshot();evidence=(inspect or inspect_named_runtime)(job)
     if snapshot()!=before:return {'state':'metadata_changed','reconciliation':'unknown','hold_cleared':False,'worker_woken':False,'allocation_called':False}
     return {'state':'read_only_evidence','chapter':ch,'job':job,'gpu_hold':before[1],'evidence':evidence,'worker_woken':False,'allocation_called':False,'hold_cleared':False,'retry_authorized':False}
